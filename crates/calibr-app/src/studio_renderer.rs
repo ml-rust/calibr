@@ -809,6 +809,40 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     );
     hash_f64_slice(&mut dom_h, &sim.load_force_n);
     dom_h.update(&[u8::from(sim.iso_clip_enabled)]);
+    dom_h.update(&[
+        u8::from(sim.materials_section_open),
+        u8::from(sim.supports_section_open),
+        u8::from(sim.loads_section_open),
+    ]);
+    dom_h.update(
+        &sim.expanded_material_body
+            .map_or(u64::MAX, |b| b.0)
+            .to_le_bytes(),
+    );
+    dom_h.update(&sim.expanded_support_id.unwrap_or(u64::MAX).to_le_bytes());
+    dom_h.update(&sim.expanded_load_id.unwrap_or(u64::MAX).to_le_bytes());
+    dom_h.update(
+        &sim.material_modal_target_body
+            .map_or(u64::MAX, |b| b.0)
+            .to_le_bytes(),
+    );
+    dom_h.update(&(sim.body_materials.len() as u64).to_le_bytes());
+    for (bid, mat) in &sim.body_materials {
+        dom_h.update(&bid.0.to_le_bytes());
+        hash_str(&mut dom_h, &mat.material_id);
+        hash_str(&mut dom_h, &mat.material_name);
+        hash_f64_slice(
+            &mut dom_h,
+            &[
+                mat.youngs_modulus_mpa,
+                mat.poissons_ratio,
+                mat.yield_strength_mpa,
+                mat.density_kg_m3,
+                mat.thermal_conductivity,
+                mat.cte,
+            ],
+        );
+    }
     let mat_modal = &state.material_library_modal;
     dom_h.update(&[u8::from(mat_modal.open)]);
     hash_str(&mut dom_h, &mat_modal.category);
@@ -2789,14 +2823,18 @@ mod tests {
         for sem_id in [
             "sim.tab.setup",
             "sim.tab.results",
+            "sim.materials.toggle",
+            "sim.material",
+            "sim.supports.toggle",
             "sim.support.add",
             "sim.support.item.0",
             "sim.support.item.1",
-            "sim.support.kind",
-            "sim.fixed_set",
+            "sim.support.toggle.0",
+            "sim.loads.toggle",
             "sim.load.add",
             "sim.load.item.0",
             "sim.load.item.1",
+            "sim.load.toggle.0",
             "sim.load_kind",
             "sim.load_target_kind",
             "sim.load_set",
@@ -2811,6 +2849,35 @@ mod tests {
                 "missing SimSetup Setup-tab semantic id '{sem_id}'"
             );
         }
+        assert!(
+            renderer.element_rect_physical("sim.support.kind").is_none(),
+            "inactive support form must auto-collapse while a load row is expanded"
+        );
+        assert!(
+            renderer.element_rect_physical("sim.fixed_set").is_none(),
+            "inactive support collector must auto-collapse while a load row is expanded"
+        );
+
+        let sel_sup_0: StudioAction = serde_json::from_value(serde_json::json!({
+            "action": "sim_select_support",
+            "index": 0
+        }))
+        .map_err(|e| format!("parse SimSelectSupport: {e}"))?;
+        let res_sel_sup = state
+            .dispatch_human_action(&sel_sup_0)
+            .map_err(|e| format!("SimSelectSupport error: {e}"))?;
+        assert!(res_sel_sup.ok);
+        let _ = renderer.render_frame(&state, false, None)?;
+        assert!(
+            renderer.element_rect_physical("sim.support.kind").is_some()
+                && renderer.element_rect_physical("sim.fixed_set").is_some(),
+            "selecting support must expand support form and collector"
+        );
+        assert!(
+            renderer.element_rect_physical("sim.load_kind").is_none()
+                && renderer.element_rect_physical("sim.load_set").is_none(),
+            "selecting support must auto-collapse inactive load form"
+        );
 
         let (has_mc_setup, _) = collect_sim_dom_text_and_mode_chip(&renderer);
         assert!(
@@ -2852,6 +2919,15 @@ mod tests {
         );
 
         state.sim_setup.active_tab = crate::state::SimSetupTab::Setup;
+        let sel_load_0: StudioAction = serde_json::from_value(serde_json::json!({
+            "action": "sim_select_load",
+            "index": 0
+        }))
+        .map_err(|e| format!("parse SimSelectLoad: {e}"))?;
+        let res_sel_ld = state
+            .dispatch_human_action(&sel_load_0)
+            .map_err(|e| format!("SimSelectLoad error: {e}"))?;
+        assert!(res_sel_ld.ok);
         state.sim_setup.loads[0].target = SimTargetRegion::CircularPatch {
             face: "Z-max".to_owned(),
             center_mm: [12.0, 4.0, 10.0],
@@ -2871,6 +2947,171 @@ mod tests {
         assert!(
             renderer.element_rect_physical("sim.load_set").is_some(),
             "sim.load_set collector must remain visible for CircularPatch host face"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sim_setup_collapsible_layer_tree_and_per_body_materials() -> Result<(), String> {
+        use crate::state::SimBodyMaterial;
+        use calibr::model::{BodyId, CstDocument};
+        use calibr_axp::StudioAction;
+
+        fn collect_dom_text(renderer: &PersistentStudioRenderer) -> String {
+            let inner = renderer.doc.inner.borrow();
+            let mut text = String::new();
+            inner.visit(|_id, node| {
+                if let Some(t) = node.text_data() {
+                    text.push_str(&t.content);
+                    text.push(' ');
+                }
+            });
+            text
+        }
+
+        // 1. Single-body study still renders `MATERIALS (1)` as a collapsible layer tree.
+        let mut single_state = StudioState::default();
+        single_state.set_workspace(WorkspaceMode::Sim);
+        single_state.open_sim_setup_inspector();
+        let mut renderer = PersistentStudioRenderer::new(&single_state, 1600, 1200, 1.0)?;
+        for sem_id in [
+            "sim.materials.toggle",
+            "sim.material.row.1",
+            "sim.material.expand.1",
+            "sim.material",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "single-body SimSetup must render layer tree id '{sem_id}'"
+            );
+        }
+        let text_single = collect_dom_text(&renderer);
+        assert!(
+            text_single.contains("Materials (1)"),
+            "single-body header must read Materials (1); got: {text_single}"
+        );
+        assert!(
+            !text_single.contains("68.9 GPa"),
+            "collapsed body material row must hide E/ν/σy telemetry until chevron expanded"
+        );
+
+        let vp = compute_layout(&single_state, 1600, 1200).viewport_rect;
+        let h_before_expand = state_render_digests(&single_state, vp).0;
+        single_state.sim_setup.expanded_material_body = Some(BodyId(1));
+        let h_after_expand = state_render_digests(&single_state, vp).0;
+        assert_ne!(
+            h_before_expand, h_after_expand,
+            "expanded_material_body must invalidate dom_h"
+        );
+        let _ = renderer.render_frame(&single_state, false, None)?;
+        let text_expanded = collect_dom_text(&renderer);
+        assert!(
+            text_expanded.contains("68.9 GPa"),
+            "expanded body material row must show E 68.9 GPa telemetry; got: {text_expanded}"
+        );
+
+        // Collapsing the Materials section hides its child rows and invalidates dom_h.
+        single_state.sim_setup.materials_section_open = false;
+        let h_after_collapse = state_render_digests(&single_state, vp).0;
+        assert_ne!(
+            h_after_expand, h_after_collapse,
+            "materials_section_open toggle must invalidate dom_h"
+        );
+        let _ = renderer.render_frame(&single_state, false, None)?;
+        assert!(
+            renderer.element_rect_physical("sim.material").is_none(),
+            "collapsing MATERIALS section must hide body material rows"
+        );
+
+        // 2. Multi-body study renders one layer row per solid body and targets Body 2 via modal.
+        let two_body_src = concat!(
+            "calibr 1\nunits mm\nlifecycle in_work\n",
+            "body 1 \"Bracket\"\n",
+            "feature 1 sketch \"Sk1\" {\n    plane = xy\n    width = 20 mm\n    height = 20 mm\n}\n",
+            "feature 2 extrude \"Pad1\" body=1 deps=1 {\n",
+            "    plane = xy\n    width = 20 mm\n    height = 20 mm\n    distance = 10 mm\n",
+            "}\n",
+            "body 2 \"Connector\"\n",
+            "feature 3 sketch \"Sk2\" {\n    plane = xy\n    width = 20 mm\n    height = 20 mm\n}\n",
+            "feature 4 extrude \"Pad2\" body=2 deps=3 {\n",
+            "    plane = xy\n    width = 20 mm\n    height = 20 mm\n    distance = 10 mm\n",
+            "}\n",
+        );
+        let mut multi_state = StudioState::default();
+        multi_state.history.doc = CstDocument::parse(two_body_src).map_err(|e| e.to_string())?;
+        multi_state.active_config_id = None;
+        let _ = multi_state
+            .evaluate_and_sync_scene()
+            .map_err(|e| e.to_string())?;
+        multi_state.set_workspace(WorkspaceMode::Sim);
+        multi_state.open_sim_setup_inspector();
+        let mut multi_renderer = PersistentStudioRenderer::new(&multi_state, 1600, 1200, 1.0)?;
+        for sem_id in [
+            "sim.material",
+            "sim.material.row.1",
+            "sim.material.row.2",
+            "sim.material.body.2",
+        ] {
+            assert!(
+                multi_renderer.element_rect_physical(sem_id).is_some(),
+                "two-body SimSetup must render '{sem_id}'"
+            );
+        }
+        let text_two = collect_dom_text(&multi_renderer);
+        assert!(
+            text_two.contains("Materials (2)")
+                && text_two.contains("Bracket")
+                && text_two.contains("Connector"),
+            "two-body Materials tree must display both body names; got: {text_two}"
+        );
+
+        let vp2 = compute_layout(&multi_state, 1600, 1200).viewport_rect;
+        let h_modal_0 = state_render_digests(&multi_state, vp2).0;
+        multi_state.sim_setup.material_modal_target_body = Some(BodyId(2));
+        multi_state.material_library_modal.open = true;
+        multi_state.material_library_modal.preview_slug = "abs_fdm".to_owned();
+        let h_modal_1 = state_render_digests(&multi_state, vp2).0;
+        assert_ne!(
+            h_modal_0, h_modal_1,
+            "material_modal_target_body change must invalidate dom_h"
+        );
+        let _ = multi_renderer.render_frame(&multi_state, false, None)?;
+        let modal_text = collect_dom_text(&multi_renderer);
+        assert!(
+            modal_text.contains("Material Library — Connector"),
+            "Material Library modal header must show target body name; got: {modal_text}"
+        );
+
+        let apply_abs = StudioAction::SimApplyMaterial {
+            slug: "abs_fdm".to_owned(),
+        };
+        let res_abs = multi_state
+            .dispatch_human_action(&apply_abs)
+            .map_err(|e| format!("SimApplyMaterial error: {e}"))?;
+        assert!(res_abs.ok);
+        assert_eq!(multi_state.sim_setup.material_id, "al_6061_t6");
+        assert_eq!(
+            multi_state
+                .sim_setup
+                .effective_material_for_body(BodyId(2))
+                .material_id,
+            "abs_fdm"
+        );
+        let h_after_body_mat = state_render_digests(&multi_state, vp2).0;
+        assert_ne!(h_modal_1, h_after_body_mat);
+
+        // Verify direct body_materials mutation also invalidates dom_h.
+        let h_before_mut = state_render_digests(&multi_state, vp2).0;
+        if let Some(steel) = SimBodyMaterial::from_slug("steel_1045") {
+            multi_state
+                .sim_setup
+                .body_materials
+                .insert(BodyId(2), steel);
+        }
+        assert_ne!(
+            h_before_mut,
+            state_render_digests(&multi_state, vp2).0,
+            "body_materials map edit must invalidate dom_h"
         );
         Ok(())
     }

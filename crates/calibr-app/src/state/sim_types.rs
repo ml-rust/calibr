@@ -1,11 +1,14 @@
 //! Simulation study kinds and setup state.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use calibr::model::BodyId;
 use calibr::sim::{
-    BearingProfile, ContactPairResult, ElementOrder, ForceDistribution, HAdaptiveStep, LoadCsys,
-    RemoteCoupling, StaticFeaResult, StressProbeResult, TetMesh, TorqueCoupling,
+    BearingProfile, ContactPairResult, ElementOrder, ForceDistribution, HAdaptiveStep,
+    IsotropicMaterial, LoadCsys, RemoteCoupling, StaticFeaResult, StressProbeResult, TetMesh,
+    TorqueCoupling,
 };
 use calibr::view::FeaPlotMode;
 use matlr::{ElasticLaw, FailureCriterion, MaterialCategory, MaterialRegistry, SolidMaterial};
@@ -1214,6 +1217,78 @@ pub enum SimCollectorTarget {
     BoltPreload,
 }
 
+/// Per-body engineering material assignment and property overrides in [`SimSetupState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimBodyMaterial {
+    /// Canonical `matlr` material slug (for example `"al_6061_t6"`).
+    pub material_id: String,
+    /// Human-readable material preset name.
+    pub material_name: String,
+    /// Young's modulus in MPa (`> 0`).
+    pub youngs_modulus_mpa: f64,
+    /// Poisson's ratio in `(0.0, 0.5)`.
+    pub poissons_ratio: f64,
+    /// Material yield strength in MPa (`> 0`).
+    pub yield_strength_mpa: f64,
+    /// Mass density in `kg/m^3`.
+    pub density_kg_m3: f64,
+    /// Thermal conductivity in `W/(m*K)`.
+    pub thermal_conductivity: f64,
+    /// Linear coefficient of thermal expansion in `1/K`.
+    pub cte: f64,
+}
+
+impl SimBodyMaterial {
+    /// Builds a [`SimBodyMaterial`] from a `matlr` [`SolidMaterial`] record.
+    #[must_use]
+    pub fn from_matlr_solid(mat: &SolidMaterial) -> Self {
+        let (e_mpa, nu, yield_mpa, _) = matlr_elastic_and_yield(mat);
+        Self {
+            material_id: mat.id.as_str().to_string(),
+            material_name: mat.name.clone(),
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: nu,
+            yield_strength_mpa: yield_mpa,
+            density_kg_m3: mat.density_kg_m3,
+            thermal_conductivity: mat.thermal.conductivity_w_mk,
+            cte: mat.thermal.thermal_expansion_1_k,
+        }
+    }
+
+    /// Builds a [`SimBodyMaterial`] from a built-in `matlr` slug.
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let reg = MaterialRegistry::with_builtin_presets();
+        reg.solid_by_str(slug).map(Self::from_matlr_solid)
+    }
+
+    /// Captures the study default material fields from `setup`.
+    #[must_use]
+    pub fn from_setup_default(setup: &SimSetupState) -> Self {
+        Self {
+            material_id: setup.material_id.clone(),
+            material_name: setup.material_name.clone(),
+            youngs_modulus_mpa: setup.youngs_modulus_mpa,
+            poissons_ratio: setup.poissons_ratio,
+            yield_strength_mpa: setup.yield_mpa,
+            density_kg_m3: setup.density_kg_m3,
+            thermal_conductivity: setup.thermal_conductivity_w_mk,
+            cte: setup.cte_per_k,
+        }
+    }
+
+    /// Converts into [`IsotropicMaterial`] clamped to valid FEA solver bounds.
+    #[must_use]
+    pub fn to_isotropic_material(&self) -> IsotropicMaterial {
+        IsotropicMaterial {
+            youngs_modulus_mpa: self.youngs_modulus_mpa.max(1.0),
+            poisson_ratio: self.poissons_ratio.clamp(0.01, 0.49),
+            density_kg_m3: self.density_kg_m3.max(1.0),
+            thermal_conductivity_w_mk: self.thermal_conductivity.max(0.01),
+        }
+    }
+}
+
 /// Configurable structural simulation setup parameters and live post-processing state for FEA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimSetupState {
@@ -1240,6 +1315,30 @@ pub struct SimSetupState {
     pub thermal_conductivity_w_mk: f64,
     /// Linear coefficient of thermal expansion in `1/K`.
     pub cte_per_k: f64,
+    /// Per-body material overrides keyed by [`BodyId`].
+    #[serde(default)]
+    pub body_materials: BTreeMap<BodyId, SimBodyMaterial>,
+    /// Target [`BodyId`] when opening the 2-pane Material Library modal (`None` applies to study default / first body).
+    #[serde(default)]
+    pub material_modal_target_body: Option<BodyId>,
+    /// Whether the collapsible `MATERIALS` section is expanded in `SimSetup`.
+    #[serde(default = "default_true")]
+    pub materials_section_open: bool,
+    /// Whether the collapsible `SUPPORTS` section is expanded in `SimSetup`.
+    #[serde(default = "default_true")]
+    pub supports_section_open: bool,
+    /// Whether the collapsible `LOADS` section is expanded in `SimSetup`.
+    #[serde(default = "default_true")]
+    pub loads_section_open: bool,
+    /// Body row whose inline material properties/inputs are currently expanded in `MATERIALS`.
+    #[serde(default)]
+    pub expanded_material_body: Option<BodyId>,
+    /// Support item ID whose inline editor is currently expanded in `SUPPORTS`.
+    #[serde(default)]
+    pub expanded_support_id: Option<u64>,
+    /// Load item ID whose inline editor is currently expanded in `LOADS`.
+    #[serde(default)]
+    pub expanded_load_id: Option<u64>,
     /// Applied temperature rise `delta_T` in degrees Celsius for `ThermoMech` studies.
     pub delta_temp_c: f64,
     /// Named boundary region or selected face set for fixed Dirichlet support (`"X-min"`, `"Y-min"`, `"Z-min"`, or `"Face N (Body M)"`).
@@ -1434,6 +1533,14 @@ impl PartialEq for SimSetupState {
             && self.density_kg_m3 == other.density_kg_m3
             && self.thermal_conductivity_w_mk == other.thermal_conductivity_w_mk
             && self.cte_per_k == other.cte_per_k
+            && self.body_materials == other.body_materials
+            && self.material_modal_target_body == other.material_modal_target_body
+            && self.materials_section_open == other.materials_section_open
+            && self.supports_section_open == other.supports_section_open
+            && self.loads_section_open == other.loads_section_open
+            && self.expanded_material_body == other.expanded_material_body
+            && self.expanded_support_id == other.expanded_support_id
+            && self.expanded_load_id == other.expanded_load_id
             && self.delta_temp_c == other.delta_temp_c
             && self.fixed_set == other.fixed_set
             && self.load_set == other.load_set
@@ -1669,13 +1776,29 @@ impl SimSetupState {
         }
         if self.supports.is_empty() {
             self.active_support_idx = 0;
-        } else if self.active_support_idx >= self.supports.len() {
-            self.active_support_idx = self.supports.len() - 1;
+            self.expanded_support_id = None;
+        } else {
+            if self.active_support_idx >= self.supports.len() {
+                self.active_support_idx = self.supports.len() - 1;
+            }
+            if let Some(exp_id) = self.expanded_support_id
+                && !self.supports.iter().any(|s| s.id == exp_id)
+            {
+                self.expanded_support_id = None;
+            }
         }
         if self.loads.is_empty() {
             self.active_load_idx = 0;
-        } else if self.active_load_idx >= self.loads.len() {
-            self.active_load_idx = self.loads.len() - 1;
+            self.expanded_load_id = None;
+        } else {
+            if self.active_load_idx >= self.loads.len() {
+                self.active_load_idx = self.loads.len() - 1;
+            }
+            if let Some(exp_id) = self.expanded_load_id
+                && !self.loads.iter().any(|l| l.id == exp_id)
+            {
+                self.expanded_load_id = None;
+            }
         }
         self.last_synced_legacy = Some(self.capture_legacy_snapshot());
     }
@@ -1790,6 +1913,14 @@ impl SimSetupState {
             density_kg_m3,
             thermal_conductivity_w_mk,
             cte_per_k,
+            body_materials: BTreeMap::new(),
+            material_modal_target_body: None,
+            materials_section_open: true,
+            supports_section_open: true,
+            loads_section_open: true,
+            expanded_material_body: None,
+            expanded_support_id: None,
+            expanded_load_id: None,
             delta_temp_c: 45.0,
             fixed_set: String::new(),
             load_set: String::new(),
@@ -1873,20 +2004,89 @@ impl SimSetupState {
 
     /// Applies a `matlr` built-in solid preset by canonical slug while preserving BCs and mesh order.
     pub fn apply_matlr_preset(&mut self, slug: &str) -> bool {
-        let reg = MaterialRegistry::with_builtin_presets();
-        let Some(mat) = reg.solid_by_str(slug) else {
+        self.apply_matlr_preset_for_body(None, None, slug)
+    }
+
+    /// Returns the effective material for `bid`, falling back to the study default material.
+    #[must_use]
+    pub fn effective_material_for_body(&self, bid: BodyId) -> SimBodyMaterial {
+        self.body_materials
+            .get(&bid)
+            .cloned()
+            .unwrap_or_else(|| SimBodyMaterial::from_setup_default(self))
+    }
+
+    /// Synchronizes the primary/default material fields from `mat`.
+    pub fn sync_primary_material_from(&mut self, mat: &SimBodyMaterial) {
+        self.material_id = mat.material_id.clone();
+        self.material_name = mat.material_name.clone();
+        self.youngs_modulus_mpa = mat.youngs_modulus_mpa;
+        self.poissons_ratio = mat.poissons_ratio;
+        self.yield_mpa = mat.yield_strength_mpa;
+        self.density_kg_m3 = mat.density_kg_m3;
+        self.thermal_conductivity_w_mk = mat.thermal_conductivity;
+        self.cte_per_k = mat.cte;
+    }
+
+    /// Applies a `matlr` built-in solid preset to `target_body` (or to the primary material and
+    /// `first_body` when `target_body` is `None`), keeping primary material fields synced with
+    /// `first_body`.
+    pub fn apply_matlr_preset_for_body(
+        &mut self,
+        target_body: Option<BodyId>,
+        first_body: Option<BodyId>,
+        slug: &str,
+    ) -> bool {
+        let Some(body_mat) = SimBodyMaterial::from_slug(slug) else {
             return false;
         };
-        let next = Self::from_matlr_solid(mat);
-        self.material_id = next.material_id;
-        self.material_name = next.material_name;
-        self.youngs_modulus_mpa = next.youngs_modulus_mpa;
-        self.poissons_ratio = next.poissons_ratio;
-        self.yield_mpa = next.yield_mpa;
-        self.density_kg_m3 = next.density_kg_m3;
-        self.thermal_conductivity_w_mk = next.thermal_conductivity_w_mk;
-        self.cte_per_k = next.cte_per_k;
+        if let Some(bid) = target_body {
+            self.body_materials.insert(bid, body_mat.clone());
+            let is_primary = first_body.map_or_else(
+                || self.body_materials.keys().next().copied() == Some(bid),
+                |fb| fb == bid,
+            );
+            if is_primary {
+                self.sync_primary_material_from(&body_mat);
+            }
+        } else {
+            self.sync_primary_material_from(&body_mat);
+            if let Some(fbid) = first_body {
+                self.body_materials.insert(fbid, body_mat);
+            }
+        }
         true
+    }
+
+    /// Updates inline elastic/yield overrides for `bid`, syncing primary fields when `bid` is the
+    /// primary/first body.
+    pub fn update_body_material_props(
+        &mut self,
+        bid: BodyId,
+        first_body: Option<BodyId>,
+        e_mpa: Option<f64>,
+        nu: Option<f64>,
+        yield_mpa: Option<f64>,
+    ) {
+        let fallback = SimBodyMaterial::from_setup_default(self);
+        let entry = self.body_materials.entry(bid).or_insert(fallback);
+        if let Some(e) = e_mpa {
+            entry.youngs_modulus_mpa = e;
+        }
+        if let Some(v) = nu {
+            entry.poissons_ratio = v;
+        }
+        if let Some(y) = yield_mpa {
+            entry.yield_strength_mpa = y;
+        }
+        let cloned = entry.clone();
+        let is_primary = first_body.map_or_else(
+            || self.body_materials.keys().next().copied() == Some(bid),
+            |fb| fb == bid,
+        );
+        if is_primary {
+            self.sync_primary_material_from(&cloned);
+        }
     }
 
     /// Standard 6061-T6 aluminum alloy preset populated from `matlr`.

@@ -452,7 +452,13 @@ impl StudioState {
             return;
         };
 
-        let yield_mpa = self.sim_setup.yield_mpa.max(1.0);
+        let yield_mpa = self
+            .sim_setup
+            .body_materials
+            .values()
+            .map(|m| m.yield_strength_mpa)
+            .fold(self.sim_setup.yield_mpa, f64::min)
+            .max(1.0);
         let (nodal_fos, min_fos) = compute_nodal_fos(&res, yield_mpa);
         self.sim_setup.min_fos = Some(min_fos);
         let sf_badge = Some(min_fos.clamp(0.01, 99.9) as f32);
@@ -561,7 +567,13 @@ impl StudioState {
     pub fn probe_stress_at_point(&mut self, point_mm: [f64; 3]) -> Option<StressProbeResult> {
         let mesh = self.sim_setup.last_fea_mesh.as_ref()?;
         let result = self.sim_setup.last_fea_result.as_ref()?;
-        let yield_mpa = self.sim_setup.yield_mpa.max(1.0);
+        let yield_mpa = self
+            .sim_setup
+            .body_materials
+            .values()
+            .map(|m| m.yield_strength_mpa)
+            .fold(self.sim_setup.yield_mpa, f64::min)
+            .max(1.0);
         let probe = probe_point_stress(mesh, result, point_mm, Some(yield_mpa))?;
         self.sim_setup.last_probe = Some(probe);
         let fos_label = probe
@@ -621,6 +633,9 @@ impl StudioState {
         };
         self.sim_setup.fixed_set = next_set.clone();
         self.sim_setup.sync_legacy_to_items();
+        self.sim_setup.supports_section_open = true;
+        self.sim_setup.expanded_support_id = self.sim_setup.supports.first().map(|s| s.id);
+        self.sim_setup.expanded_load_id = None;
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         self.sketch_dof_label = format!("Fixed Support: {next_set}");
@@ -642,6 +657,9 @@ impl StudioState {
             };
         }
         self.sim_setup.sync_legacy_to_items();
+        self.sim_setup.loads_section_open = true;
+        self.sim_setup.expanded_load_id = self.sim_setup.loads.first().map(|l| l.id);
+        self.sim_setup.expanded_support_id = None;
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         let f = self.sim_setup.load_force_n;
@@ -686,6 +704,9 @@ impl StudioState {
         if let Some(trimmed) = trimmed_face_set {
             self.sim_setup.fixed_set = trimmed.to_owned();
             self.sim_setup.sync_legacy_to_items();
+            self.sim_setup.supports_section_open = true;
+            self.sim_setup.expanded_support_id = self.sim_setup.supports.first().map(|s| s.id);
+            self.sim_setup.expanded_load_id = None;
             self.inspector = InspectorPanel::SimSetup;
             self.update_sim_overlay_arrows();
             self.sketch_dof_label = format!("Fixed Support: {trimmed}");
@@ -747,6 +768,9 @@ impl StudioState {
             return Ok(());
         }
         self.sim_setup.sync_legacy_to_items();
+        self.sim_setup.loads_section_open = true;
+        self.sim_setup.expanded_load_id = self.sim_setup.loads.first().map(|l| l.id);
+        self.sim_setup.expanded_support_id = None;
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         let f = self.sim_setup.load_force_n;
@@ -787,10 +811,14 @@ impl StudioState {
             .sim_setup
             .active_support_idx
             .min(self.sim_setup.supports.len() - 1);
+        let sup_id = self.sim_setup.supports[idx].id;
         self.sim_setup.supports[idx]
             .target
             .set_primary_face(label.clone());
         self.sim_setup.sync_items_to_legacy();
+        self.sim_setup.supports_section_open = true;
+        self.sim_setup.expanded_support_id = Some(sup_id);
+        self.sim_setup.expanded_load_id = None;
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         self.sketch_dof_label = format!("Fixed Support: {label}");
@@ -821,10 +849,14 @@ impl StudioState {
             .sim_setup
             .active_load_idx
             .min(self.sim_setup.loads.len() - 1);
+        let load_id = self.sim_setup.loads[idx].id;
         self.sim_setup.loads[idx]
             .target
             .set_primary_face(label.clone());
         self.sim_setup.sync_items_to_legacy();
+        self.sim_setup.loads_section_open = true;
+        self.sim_setup.expanded_load_id = Some(load_id);
+        self.sim_setup.expanded_support_id = None;
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         let f = self.sim_setup.loads[idx].force_n;

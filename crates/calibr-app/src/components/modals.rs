@@ -19,6 +19,7 @@ pub fn AppModals() -> Element {
     let (
         material_library_modal,
         sim_material_id,
+        material_modal_title,
         design_table_modal,
         design_table_configs,
         design_table_params,
@@ -26,9 +27,26 @@ pub fn AppModals() -> Element {
         active_config_name,
     ) = {
         let app = state.read();
+        let target_body = app.sim_setup.material_modal_target_body;
+        let sim_mat_id = target_body.map_or_else(
+            || app.sim_setup.material_id.clone(),
+            |bid| app.sim_setup.effective_material_for_body(bid).material_id,
+        );
+        let modal_title = match target_body {
+            Some(bid) => {
+                let body_lbl = app
+                    .bodies
+                    .iter()
+                    .find(|b| b.id == bid.0)
+                    .map_or_else(|| format!("Body {}", bid.0), |b| b.label.clone());
+                format!("Material Library — {body_lbl}")
+            }
+            None => "Material Library".to_owned(),
+        };
         (
             app.material_library_modal.clone(),
-            app.sim_setup.material_id.clone(),
+            sim_mat_id,
+            modal_title,
             app.design_table_modal.clone(),
             app.history
                 .doc
@@ -81,7 +99,7 @@ pub fn AppModals() -> Element {
                             class: "modal-card material-modal-card",
                             onmousedown: move |evt| evt.stop_propagation(),
                             div { class: "modal-header material-modal-header",
-                                span { class: "modal-title", "Material Library" }
+                                span { class: "modal-title", "{material_modal_title}" }
                                 input {
                                     id: "sim.material.search",
                                     class: "field-input material-search-input",
@@ -111,6 +129,7 @@ pub fn AppModals() -> Element {
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         app.material_library_modal.open = false;
+                                        app.sim_setup.material_modal_target_body = None;
                                         app.text_input_focused = false;
                                     },
                                     "×"
@@ -262,6 +281,7 @@ pub fn AppModals() -> Element {
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         app.material_library_modal.open = false;
+                                        app.sim_setup.material_modal_target_body = None;
                                         app.text_input_focused = false;
                                     },
                                     "Cancel"

@@ -18,8 +18,8 @@ use serde_json::json;
 
 use super::{
     CopilotPlaybookKind, CopilotTab, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
-    SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshControlItem, SimStudyKind, SimSupportItem,
-    SimSupportKind, SimTargetRegion, StudioState, WorkspaceMode, WorkspaceProfile,
+    SimBodyMaterial, SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshControlItem, SimStudyKind,
+    SimSupportItem, SimSupportKind, SimTargetRegion, StudioState, WorkspaceMode, WorkspaceProfile,
 };
 use crate::automation::build_studio_automation_state;
 use crate::components::icons::CadIcon;
@@ -1883,26 +1883,43 @@ impl StudioState {
                 )
             }
             StudioAction::SimApplyMaterial { slug } => {
-                if !self.sim_setup.apply_matlr_preset(slug) {
+                let first_body = self
+                    .bodies
+                    .iter()
+                    .find(|b| !self.hole_bodies.contains(&b.id) && !b.is_open_surface)
+                    .map(|b| BodyId(b.id))
+                    .or_else(|| {
+                        self.last_eval
+                            .as_ref()
+                            .and_then(|e| e.bodies.keys().next().copied())
+                    });
+                let target_body = self.sim_setup.material_modal_target_body;
+                if !self
+                    .sim_setup
+                    .apply_matlr_preset_for_body(target_body, first_body, slug)
+                {
                     return Err(AppError::Render(format!(
                         "unknown matlr material preset '{slug}'"
                     )));
                 }
+                let applied = target_body.map_or_else(
+                    || SimBodyMaterial::from_setup_default(&self.sim_setup),
+                    |bid| self.sim_setup.effective_material_for_body(bid),
+                );
+                self.sim_setup.material_modal_target_body = None;
                 self.material_library_modal.open = false;
                 self.text_input_focused = false;
                 self.bump_sketch_revision();
-                self.toast = Some((false, format!("Material: {}", self.sim_setup.material_name)));
+                self.toast = Some((false, format!("Material: {}", applied.material_name)));
                 (
-                    format!(
-                        "Applied FEA material preset '{}'",
-                        self.sim_setup.material_name
-                    ),
+                    format!("Applied FEA material preset '{}'", applied.material_name),
                     json!({
-                        "material_id": self.sim_setup.material_id,
-                        "material_name": self.sim_setup.material_name,
-                        "youngs_modulus_mpa": self.sim_setup.youngs_modulus_mpa,
-                        "poissons_ratio": self.sim_setup.poissons_ratio,
-                        "yield_mpa": self.sim_setup.yield_mpa,
+                        "material_id": applied.material_id,
+                        "material_name": applied.material_name,
+                        "youngs_modulus_mpa": applied.youngs_modulus_mpa,
+                        "poissons_ratio": applied.poissons_ratio,
+                        "yield_mpa": applied.yield_strength_mpa,
+                        "body_id": target_body.map(|b| b.0),
                     }),
                 )
             }
@@ -2884,6 +2901,9 @@ impl StudioState {
                 });
                 let idx = self.sim_setup.supports.len() - 1;
                 self.sim_setup.active_support_idx = idx;
+                self.sim_setup.supports_section_open = true;
+                self.sim_setup.expanded_support_id = Some(id);
+                self.sim_setup.expanded_load_id = None;
                 self.sim_setup.sync_items_to_legacy();
                 self.inspector = InspectorPanel::SimSetup;
                 self.update_sim_overlay_arrows();
@@ -2940,6 +2960,9 @@ impl StudioState {
                     )));
                 }
                 self.sim_setup.active_support_idx = *index;
+                self.sim_setup.supports_section_open = true;
+                self.sim_setup.expanded_support_id = Some(self.sim_setup.supports[*index].id);
+                self.sim_setup.expanded_load_id = None;
                 self.inspector = InspectorPanel::SimSetup;
                 self.bump_sketch_revision();
                 (
@@ -3071,6 +3094,9 @@ impl StudioState {
                 });
                 let idx = self.sim_setup.loads.len() - 1;
                 self.sim_setup.active_load_idx = idx;
+                self.sim_setup.loads_section_open = true;
+                self.sim_setup.expanded_load_id = Some(id);
+                self.sim_setup.expanded_support_id = None;
                 self.sim_setup.sync_items_to_legacy();
                 self.inspector = InspectorPanel::SimSetup;
                 self.update_sim_overlay_arrows();
@@ -3127,6 +3153,9 @@ impl StudioState {
                     )));
                 }
                 self.sim_setup.active_load_idx = *index;
+                self.sim_setup.loads_section_open = true;
+                self.sim_setup.expanded_load_id = Some(self.sim_setup.loads[*index].id);
+                self.sim_setup.expanded_support_id = None;
                 self.inspector = InspectorPanel::SimSetup;
                 self.bump_sketch_revision();
                 (

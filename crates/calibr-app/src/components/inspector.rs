@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use calibr::assembly::{BomKind, MateId};
 use calibr::draw::{ProjectionStandard, SheetSize};
 use calibr::features::{HoleStandardSystem, standard_sizes};
-use calibr::model::{Dimension, Unit};
+use calibr::model::{BodyId, Dimension, Unit};
 use calibr::sim::{BearingProfile, ContactStatus, ElementOrder, TorqueCoupling};
 use calibr::view::FeaPlotMode;
 use calibr_axp::StudioAction;
@@ -43,7 +43,7 @@ pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
-    let mut sim_mat_editing = use_signal(|| false);
+    let mut sim_mat_editing = use_signal(|| Option::<BodyId>::None);
     let (
         panel,
         sim_setup,
@@ -58,6 +58,7 @@ pub fn Inspector() -> Element {
         explode_draft_axis,
         explode_draft_distance_text,
         scene_bodies,
+        sim_body_rows,
         assembly_bom_kind,
         assembly_last_bom,
         assembly_last_interference,
@@ -76,6 +77,18 @@ pub fn Inspector() -> Element {
             .iter()
             .map(|(bid, b)| (bid.0, b.name.clone()))
             .collect();
+        let mut sim_body_rows: Vec<(u64, String)> = app
+            .bodies
+            .iter()
+            .filter(|b| !b.is_open_surface && !app.hole_bodies.contains(&b.id))
+            .map(|b| (b.id, b.label.clone()))
+            .collect();
+        if sim_body_rows.is_empty() {
+            sim_body_rows = body_list.clone();
+        }
+        if sim_body_rows.is_empty() {
+            sim_body_rows.push((1, "Body 1".to_owned()));
+        }
         let measure_mass = app.active_measure_mass_properties();
         let mut sketch_names: Vec<String> = app
             .active_sketches_map()
@@ -116,6 +129,7 @@ pub fn Inspector() -> Element {
             app.explode_draft_axis.clone(),
             app.explode_draft_distance_text.clone(),
             body_list,
+            sim_body_rows,
             app.assembly_bom_kind,
             app.assembly_last_bom.clone(),
             app.assembly_last_interference.clone(),
@@ -1364,71 +1378,6 @@ pub fn Inspector() -> Element {
                                     .with_semantic_id(format!("sim.load_direction.{}", dir.slug()))
                             })
                             .collect();
-                        let active_sup_idx = if sim_setup.supports.is_empty() {
-                            0
-                        } else {
-                            sim_setup
-                                .active_support_idx
-                                .min(sim_setup.supports.len() - 1)
-                        };
-                        let active_sup = sim_setup.supports.get(active_sup_idx).cloned();
-                        let active_sup_kind = active_sup
-                            .as_ref()
-                            .map_or(SimSupportKind::Fixed, |s| s.kind);
-                        let active_sup_face = active_sup
-                            .as_ref()
-                            .map_or_else(|| sim_setup.fixed_set.clone(), |s| s.target.primary_label());
-
-                        let active_ld_idx = if sim_setup.loads.is_empty() {
-                            0
-                        } else {
-                            sim_setup.active_load_idx.min(sim_setup.loads.len() - 1)
-                        };
-                        let active_ld = sim_setup.loads.get(active_ld_idx).cloned();
-                        let active_ld_kind =
-                            active_ld.as_ref().map_or(sim_setup.load_kind, |l| l.kind);
-                        let active_ld_dir = active_ld
-                            .as_ref()
-                            .map_or(sim_setup.load_direction, |l| l.direction);
-                        let active_ld_force = active_ld
-                            .as_ref()
-                            .map_or(sim_setup.load_force_n, |l| l.force_n);
-                        let active_ld_press = active_ld
-                            .as_ref()
-                            .map_or(sim_setup.load_pressure_mpa, |l| l.pressure_mpa);
-                        let active_ld_torque = active_ld
-                            .as_ref()
-                            .map_or(sim_setup.load_torque_nm, |l| l.torque_nm);
-                        let active_ld_target = active_ld.as_ref().map_or_else(
-                            || SimTargetRegion::Faces(if sim_setup.load_set.trim().is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![sim_setup.load_set.clone()]
-                            }),
-                            |l| l.target.clone(),
-                        );
-                        let active_ld_face = active_ld_target.primary_label();
-                        let active_ld_target_label = sim_target_kind_label(&active_ld_target);
-                        let show_load_collector = matches!(
-                            active_ld_target,
-                            SimTargetRegion::Faces(_)
-                                | SimTargetRegion::CircularPatch { .. }
-                                | SimTargetRegion::RectPatch { .. }
-                        );
-                        let load_dir_enabled = matches!(
-                            active_ld_kind,
-                            SimLoadKind::DistributedForce
-                                | SimLoadKind::PointForce
-                                | SimLoadKind::RemoteForce
-                        );
-                        let load_mag_value = format_active_load_magnitude(
-                            active_ld_kind,
-                            active_ld_dir,
-                            active_ld_force,
-                            active_ld_press,
-                            active_ld_torque,
-                            active_ld.as_ref(),
-                        );
                         let auto_patch_count = sim_setup
                             .supports
                             .iter()
@@ -1476,18 +1425,12 @@ pub fn Inspector() -> Element {
                                 Unit::Dimensionless,
                             ),
                         };
-                        let is_catalog_mat = SimSetupState::material_catalog().iter().any(|m| {
-                            m.slug == sim_setup.material_id
-                                && (m.youngs_modulus_mpa - sim_setup.youngs_modulus_mpa).abs()
-                                    < 1e-2
-                                && (m.poissons_ratio - sim_setup.poissons_ratio).abs() < 1e-4
-                                && (m.yield_mpa - sim_setup.yield_mpa).abs() < 1e-2
-                        });
+                        let first_body_id = sim_body_rows.first().map(|(id, _)| BodyId(*id));
                         rsx! {
                             if sim_active_tab == SimSetupTab::Setup {
                             div { class: "inspector-card sim-setup-card",
                                 div { class: "sim-section-head",
-                                    span { "Study & Material" }
+                                    span { "Study" }
                                 }
                                 div { class: "field-row",
                                     span { class: "field-label", "Study" }
@@ -1509,32 +1452,6 @@ pub fn Inspector() -> Element {
                                                 sync_bridge(&bridge.read(), &app);
                                             }
                                         },
-                                    }
-                                }
-                                div { class: "field-row",
-                                    span { class: "field-label", "Material" }
-                                    button {
-                                        id: "sim.material",
-                                        class: "material-picker-trigger",
-                                        onmounted: move |evt| {
-                                            register_mounted_node(
-                                                mounted_nodes,
-                                                state,
-                                                "sim.material",
-                                                evt.data(),
-                                            );
-                                        },
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            app.open_popover_id = None;
-                                            app.material_library_modal.open = true;
-                                            app.material_library_modal.category = "all".to_owned();
-                                            app.material_library_modal.search.clear();
-                                            app.material_library_modal.preview_slug =
-                                                app.sim_setup.material_id.clone();
-                                        },
-                                        span { class: "material-picker-value", "{sim_setup.material_name}" }
-                                        span { class: "material-picker-cue", "▾" }
                                     }
                                 }
                                 div { class: "field-row",
@@ -1592,1216 +1509,839 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                 }
-                            if is_catalog_mat && !*sim_mat_editing.read() {
-                                div { class: "sim-mat-telemetry-row",
-                                    span {
-                                        class: "sim-mat-telemetry mono",
-                                        {format!(
-                                            "E {:.1} GPa · ν {:.2} · σy {:.0} MPa",
-                                            sim_setup.youngs_modulus_mpa / 1000.0,
-                                            sim_setup.poissons_ratio,
-                                            sim_setup.yield_mpa
-                                        )}
-                                    }
-                                    button {
-                                        class: "sim-mat-edit-btn",
-                                        title: "Edit material properties",
-                                        onclick: move |_| sim_mat_editing.set(true),
-                                        "Edit"
-                                    }
-                                }
-                            } else {
-                                if is_catalog_mat {
-                                    div { class: "sim-mat-telemetry-row",
-                                        span { class: "sim-mat-telemetry", "Custom Overrides" }
-                                        button {
-                                            class: "sim-mat-edit-btn",
-                                            onclick: move |_| sim_mat_editing.set(false),
-                                            "Done"
-                                        }
-                                    }
-                                }
-                                UnitExprInput {
-                                    label: "E".to_owned(),
-                                    value: format!("{:.0}", sim_setup.youngs_modulus_mpa),
-                                    unit: "MPa".to_owned(),
-                                    on_input: move |raw: String| {
-                                        let mut app = state.write();
-                                        if let Ok(v) = app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::PRESSURE),
-                                            Unit::MegaPascal,
-                                        ) && v > 0.0
-                                        {
-                                            app.sim_setup.youngs_modulus_mpa = v;
-                                        }
-                                    },
-                                    on_commit: move |raw: String| {
-                                        let mut app = state.write();
-                                        match app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::PRESSURE),
-                                            Unit::MegaPascal,
-                                        ) {
-                                            Ok(v) if v > 0.0 => {
-                                                app.sim_setup.youngs_modulus_mpa = v;
-                                            }
-                                            Ok(v) => {
-                                                app.toast = Some((
-                                                    true,
-                                                    format!("Young's modulus must be positive, got {v}"),
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                app.toast = Some((true, format!("{err}")));
-                                            }
-                                        }
-                                    },
-                                }
-                                UnitExprInput {
-                                    label: "Poisson ν".to_owned(),
-                                    value: format!("{:.3}", sim_setup.poissons_ratio),
-                                    unit: "ratio".to_owned(),
-                                    on_input: move |raw: String| {
-                                        let mut app = state.write();
-                                        if let Ok(v) = app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::DIMENSIONLESS),
-                                            Unit::Dimensionless,
-                                        ) && (0.01..0.49).contains(&v)
-                                        {
-                                            app.sim_setup.poissons_ratio = v;
-                                        }
-                                    },
-                                    on_commit: move |raw: String| {
-                                        let mut app = state.write();
-                                        match app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::DIMENSIONLESS),
-                                            Unit::Dimensionless,
-                                        ) {
-                                            Ok(v) if (0.01..0.49).contains(&v) => {
-                                                app.sim_setup.poissons_ratio = v;
-                                            }
-                                            Ok(v) => {
-                                                app.toast = Some((
-                                                    true,
-                                                    format!("Poisson ratio must be in (0.01, 0.49), got {v}"),
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                app.toast = Some((true, format!("{err}")));
-                                            }
-                                        }
-                                    },
-                                }
-                                UnitExprInput {
-                                    label: "Yield".to_owned(),
-                                    value: format!("{:.1}", sim_setup.yield_mpa),
-                                    unit: "MPa".to_owned(),
-                                    on_input: move |raw: String| {
-                                        let mut app = state.write();
-                                        if let Ok(v) = app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::PRESSURE),
-                                            Unit::MegaPascal,
-                                        ) && v > 0.0
-                                        {
-                                            app.sim_setup.yield_mpa = v;
-                                        }
-                                    },
-                                    on_commit: move |raw: String| {
-                                        let mut app = state.write();
-                                        match app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::PRESSURE),
-                                            Unit::MegaPascal,
-                                        ) {
-                                            Ok(v) if v > 0.0 => {
-                                                app.sim_setup.yield_mpa = v;
-                                            }
-                                            Ok(v) => {
-                                                app.toast = Some((
-                                                    true,
-                                                    format!("Yield strength must be positive, got {v}"),
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                app.toast = Some((true, format!("{err}")));
-                                            }
-                                        }
-                                    },
-                                }
-                            }
                             }
                             div { class: "inspector-card sim-setup-card",
-                            div { class: "sim-section-head",
-                                span { "Supports" }
-                                button {
-                                    id: "sim.support.add",
-                                    "data-semantic-id": "sim.support.add",
-                                    class: "sim-mini-btn",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.support.add",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        let _ = app.dispatch_human_action(&StudioAction::SimAddSupport {
-                                            kind: Some("fixed".to_owned()),
-                                            face_set: None,
-                                            body_id: None,
-                                            face_index: None,
-                                            name: None,
-                                            patch_kind: None,
-                                            center_mm: None,
-                                            diameter_mm: None,
-                                            width_mm: None,
-                                            height_mm: None,
-                                            tangent_u: None,
-                                            normal: None,
-                                            radial_fixed: None,
-                                            axial_fixed: None,
-                                            tangential_fixed: None,
-                                            axis_origin_mm: None,
-                                            axis_dir: None,
-                                            fix_xyz: None,
-                                            disp_mm: None,
-                                            k_n_n_mm3: None,
-                                            k_t_n_mm3: None,
-                                        });
-                                        app.active_sim_collector = Some(SimCollectorTarget::Fixed);
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    "+ Add Support"
-                                }
-                            }
-                            if !sim_setup.supports.is_empty() {
-                                div { class: "sim-item-list",
-                                    for (idx, sup) in sim_setup.supports.iter().enumerate() {
-                                        {
-                                            let row_id = format!("sim.support.item.{idx}");
-                                            let row_id_mount = row_id.clone();
-                                            let row_id_attr = row_id.clone();
-                                            let rem_id = format!("sim.support.remove.{idx}");
-                                            let rem_id_mount = rem_id.clone();
-                                            let rem_id_attr = rem_id.clone();
-                                            let tgt_lbl = sup.target.primary_label();
-                                            let summary = if tgt_lbl.is_empty() {
-                                                format!("{}. {} (pick face)", idx + 1, sup.kind.label())
-                                            } else {
-                                                format!("{}. {} · {tgt_lbl}", idx + 1, sup.kind.label())
-                                            };
-                                            rsx! {
-                                                div {
-                                                    key: "sup-row-{sup.id}",
-                                                    id: "{row_id}",
-                                                    "data-semantic-id": "{row_id_attr}",
-                                                    class: if idx == active_sup_idx {
-                                                        "sim-list-row active"
-                                                    } else {
-                                                        "sim-list-row"
-                                                    },
-                                                    onmounted: move |evt| {
-                                                        register_mounted_node(
-                                                            mounted_nodes,
-                                                            state,
-                                                            row_id_mount.clone(),
-                                                            evt.data(),
-                                                        );
-                                                    },
-                                                    onclick: move |_| {
-                                                        let mut app = state.write();
-                                                        let _ = app.dispatch_human_action(
-                                                            &StudioAction::SimSelectSupport { index: idx },
-                                                        );
-                                                        sync_bridge(&bridge.read(), &app);
-                                                    },
-                                                    span { class: "sim-list-row-label", "{summary}" }
-                                                    button {
-                                                        id: "{rem_id}",
-                                                        "data-semantic-id": "{rem_id_attr}",
-                                                        class: "collector-chip-remove",
-                                                        title: "Remove Support",
-                                                        onmounted: move |evt| {
-                                                            register_mounted_node(
-                                                                mounted_nodes,
-                                                                state,
-                                                                rem_id_mount.clone(),
-                                                                evt.data(),
-                                                            );
-                                                        },
-                                                        onclick: move |evt| {
-                                                            evt.stop_propagation();
-                                                            let mut app = state.write();
-                                                            let _ = app.dispatch_human_action(
-                                                                &StudioAction::SimRemoveSupport {
-                                                                    index: Some(idx),
-                                                                    id: None,
-                                                                },
-                                                            );
-                                                            sync_bridge(&bridge.read(), &app);
-                                                        },
-                                                        "×"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "Support Type" }
-                                PopoverSelect {
-                                    id: "sim.support.kind".to_owned(),
-                                    label: String::new(),
-                                    options: support_kind_options,
-                                    selected: active_sup_kind.label().to_owned(),
-                                    compact: true,
-                                    preferred_width: Some(220.0),
-                                    on_select: move |label: String| {
-                                        if let Some(kind) = SimSupportKind::ALL
-                                            .into_iter()
-                                            .find(|k| k.label() == label)
-                                        {
+                                div { class: "sim-section-head",
+                                    button {
+                                        id: "sim.materials.toggle",
+                                        "data-semantic-id": "sim.materials.toggle",
+                                        class: "sim-section-toggle",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.materials.toggle",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
                                             let mut app = state.write();
-                                            let item = ensure_active_support_mut(&mut app);
-                                            item.kind = kind;
-                                            commit_sim_item_edit(&mut app, &bridge);
-                                        }
-                                    },
-                                }
-                            }
-                            div {
-                                id: "sim.fixed_set",
-                                "data-semantic-id": "sim.fixed_set",
-                                class: if active_sim_collector == Some(SimCollectorTarget::Fixed) {
-                                    "collector-row active"
-                                } else {
-                                    "collector-row"
-                                },
-                                onmounted: move |evt| {
-                                    register_mounted_node(
-                                        mounted_nodes,
-                                        state,
-                                        "sim.fixed_set",
-                                        evt.data(),
-                                    );
-                                },
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    if app.active_sim_collector == Some(SimCollectorTarget::Fixed) {
-                                        app.active_sim_collector = None;
-                                    } else {
-                                        app.active_sim_collector = Some(SimCollectorTarget::Fixed);
-                                        app.toast = Some((
-                                            false,
-                                            "Click a 3D face in the viewport to assign Support"
-                                                .to_string(),
-                                        ));
-                                    }
-                                },
-                                span { class: "field-label", "Fixed Set" }
-                                div { class: "collector-chips",
-                                    if active_sup_face.trim().is_empty() {
+                                            app.sim_setup.materials_section_open =
+                                                !app.sim_setup.materials_section_open;
+                                        },
                                         span {
-                                            class: "collector-placeholder",
-                                            "Click face in viewport..."
+                                            class: "sim-tree-chevron",
+                                            if sim_setup.materials_section_open { "▾" } else { "▸" }
                                         }
-                                    } else {
-                                        span { class: "collector-chip",
-                                            span { "{active_sup_face}" }
-                                            button {
-                                                class: "collector-chip-remove",
-                                                title: "Clear Support Target",
-                                                onclick: move |evt| {
-                                                    evt.stop_propagation();
-                                                    let mut app = state.write();
-                                                    app.sim_setup.reconcile_legacy_sync();
-                                                    if app.sim_setup.supports.is_empty() {
-                                                        app.sim_setup.fixed_set.clear();
-                                                    } else {
-                                                        let idx = app
-                                                            .sim_setup
-                                                            .active_support_idx
-                                                            .min(app.sim_setup.supports.len() - 1);
-                                                        app.sim_setup.supports[idx]
-                                                            .target
-                                                            .set_primary_face(String::new());
-                                                        app.sim_setup.sync_items_to_legacy();
-                                                    }
-                                                    app.update_sim_overlay_arrows();
-                                                    app.bump_sketch_revision();
-                                                    sync_bridge(&bridge.read(), &app);
-                                                },
-                                                "×"
-                                            }
-                                        }
+                                        span { {format!("Materials ({})", sim_body_rows.len())} }
                                     }
                                 }
-                            }
-                            if let Some(ref sup) = active_sup {
-                                match sup.kind {
-                                    SimSupportKind::Pin => rsx! {
-                                        div { class: "checkbox-group",
-                                            for (dof_idx, dof_lbl, checked) in [
-                                                (0_usize, "Radial", sup.radial_fixed),
-                                                (1_usize, "Axial", sup.axial_fixed),
-                                                (2_usize, "Tangential", sup.tangential_fixed),
-                                            ] {
-                                                button {
-                                                    key: "pin-dof-{active_sup_idx}-{dof_idx}",
-                                                    class: "checkbox-row",
-                                                    onclick: move |_| {
-                                                        let mut app = state.write();
-                                                        let item = ensure_active_support_mut(&mut app);
-                                                        match dof_idx {
-                                                            0 => item.radial_fixed = !item.radial_fixed,
-                                                            1 => item.axial_fixed = !item.axial_fixed,
-                                                            _ => item.tangential_fixed = !item.tangential_fixed,
-                                                        }
-                                                        commit_sim_item_edit(&mut app, &bridge);
-                                                    },
-                                                    span {
-                                                        class: if checked { "checkbox-box checked" } else { "checkbox-box" },
-                                                        if checked { "✓" }
-                                                    }
-                                                    span { class: "checkbox-label", "{dof_lbl}" }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    SimSupportKind::PrescribedDisplacement => rsx! {
-                                        div { class: "checkbox-group",
-                                            for (axis_i, axis_lbl) in [(0_usize, "Fix X"), (1_usize, "Fix Y"), (2_usize, "Fix Z")] {
-                                                {
-                                                    let checked = sup.fix_xyz[axis_i];
-                                                    rsx! {
-                                                        button {
-                                                            key: "pdisp-fix-{active_sup_idx}-{axis_i}",
-                                                            class: "checkbox-row",
+                                if sim_setup.materials_section_open {
+                                    div { class: "sim-layer-tree",
+                                        for (idx, (raw_bid, body_name)) in sim_body_rows.iter().enumerate() {
+                                            {
+                                                let raw_bid = *raw_bid;
+                                                let bid = BodyId(raw_bid);
+                                                let mat = sim_setup.effective_material_for_body(bid);
+                                                let is_expanded = sim_setup.expanded_material_body == Some(bid);
+                                                let row_id = format!("sim.material.row.{raw_bid}");
+                                                let row_id_mount = row_id.clone();
+                                                let row_id_attr = row_id.clone();
+                                                let chevron_id = format!("sim.material.expand.{raw_bid}");
+                                                let chevron_id_mount = chevron_id.clone();
+                                                let chevron_id_attr = chevron_id.clone();
+                                                let trigger_id = if idx == 0 {
+                                                    "sim.material".to_owned()
+                                                } else {
+                                                    format!("sim.material.body.{raw_bid}")
+                                                };
+                                                let trigger_id_mount = trigger_id.clone();
+                                                let trigger_id_attr = trigger_id.clone();
+                                                let mat_slug_for_click = mat.material_id.clone();
+                                                let is_catalog_mat = SimSetupState::material_catalog().iter().any(|m| {
+                                                    m.slug == mat.material_id
+                                                        && (m.youngs_modulus_mpa - mat.youngs_modulus_mpa).abs() < 1e-2
+                                                        && (m.poissons_ratio - mat.poissons_ratio).abs() < 1e-4
+                                                        && (m.yield_mpa - mat.yield_strength_mpa).abs() < 1e-2
+                                                });
+                                                let is_editing_body = *sim_mat_editing.read() == Some(bid);
+                                                rsx! {
+                                                    div {
+                                                        key: "mat-body-{raw_bid}",
+                                                        class: "sim-layer-node",
+                                                        div {
+                                                            id: "{row_id}",
+                                                            "data-semantic-id": "{row_id_attr}",
+                                                            class: if is_expanded {
+                                                                "sim-layer-row active"
+                                                            } else {
+                                                                "sim-layer-row"
+                                                            },
+                                                            onmounted: move |evt| {
+                                                                register_mounted_node(
+                                                                    mounted_nodes,
+                                                                    state,
+                                                                    row_id_mount.clone(),
+                                                                    evt.data(),
+                                                                );
+                                                            },
                                                             onclick: move |_| {
                                                                 let mut app = state.write();
-                                                                let item = ensure_active_support_mut(&mut app);
-                                                                item.fix_xyz[axis_i] = !item.fix_xyz[axis_i];
-                                                                commit_sim_item_edit(&mut app, &bridge);
+                                                                app.sim_setup.expanded_material_body =
+                                                                    if app.sim_setup.expanded_material_body == Some(bid) {
+                                                                        None
+                                                                    } else {
+                                                                        Some(bid)
+                                                                    };
+                                                                if app.sim_setup.expanded_material_body.is_none() {
+                                                                    sim_mat_editing.set(None);
+                                                                }
                                                             },
-                                                            span {
-                                                                class: if checked { "checkbox-box checked" } else { "checkbox-box" },
-                                                                if checked { "✓" }
+                                                            button {
+                                                                id: "{chevron_id}",
+                                                                "data-semantic-id": "{chevron_id_attr}",
+                                                                class: "sim-layer-chevron-btn",
+                                                                title: if is_expanded {
+                                                                    "Collapse Material Properties"
+                                                                } else {
+                                                                    "Expand Material Properties"
+                                                                },
+                                                                onmounted: move |evt| {
+                                                                    register_mounted_node(
+                                                                        mounted_nodes,
+                                                                        state,
+                                                                        chevron_id_mount.clone(),
+                                                                        evt.data(),
+                                                                    );
+                                                                },
+                                                                onclick: move |evt| {
+                                                                    evt.stop_propagation();
+                                                                    let mut app = state.write();
+                                                                    app.sim_setup.expanded_material_body =
+                                                                        if app.sim_setup.expanded_material_body == Some(bid) {
+                                                                            None
+                                                                        } else {
+                                                                            Some(bid)
+                                                                        };
+                                                                    if app.sim_setup.expanded_material_body.is_none() {
+                                                                        sim_mat_editing.set(None);
+                                                                    }
+                                                                },
+                                                                if is_expanded { "▾" } else { "▸" }
                                                             }
-                                                            span { class: "checkbox-label", "{axis_lbl}" }
+                                                            span { class: "sim-layer-body-name", "{body_name} ·" }
+                                                            button {
+                                                                id: "{trigger_id}",
+                                                                "data-semantic-id": "{trigger_id_attr}",
+                                                                class: "sim-layer-mat-btn material-picker-trigger",
+                                                                onmounted: move |evt| {
+                                                                    register_mounted_node(
+                                                                        mounted_nodes,
+                                                                        state,
+                                                                        trigger_id_mount.clone(),
+                                                                        evt.data(),
+                                                                    );
+                                                                },
+                                                                onclick: move |evt| {
+                                                                    evt.stop_propagation();
+                                                                    let mut app = state.write();
+                                                                    app.open_popover_id = None;
+                                                                    app.sim_setup.material_modal_target_body = Some(bid);
+                                                                    app.material_library_modal.open = true;
+                                                                    app.material_library_modal.category = "all".to_owned();
+                                                                    app.material_library_modal.search.clear();
+                                                                    app.material_library_modal.preview_slug =
+                                                                        mat_slug_for_click.clone();
+                                                                },
+                                                                span { class: "material-picker-value", "{mat.material_name}" }
+                                                                span { class: "material-picker-cue", "▾" }
+                                                            }
+                                                        }
+                                                        if is_expanded {
+                                                            div { class: "sim-layer-children",
+                                                                if is_catalog_mat && !is_editing_body {
+                                                                    div { class: "sim-mat-telemetry-row",
+                                                                        span {
+                                                                            class: "sim-mat-telemetry mono",
+                                                                            {format!(
+                                                                                "E {:.1} GPa · ν {:.2} · σy {:.0} MPa",
+                                                                                mat.youngs_modulus_mpa / 1000.0,
+                                                                                mat.poissons_ratio,
+                                                                                mat.yield_strength_mpa
+                                                                            )}
+                                                                        }
+                                                                        button {
+                                                                            class: "sim-mat-edit-btn",
+                                                                            title: "Edit material properties",
+                                                                            onclick: move |_| sim_mat_editing.set(Some(bid)),
+                                                                            "Edit"
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    if is_catalog_mat {
+                                                                        div { class: "sim-mat-telemetry-row",
+                                                                            span { class: "sim-mat-telemetry", "Custom Overrides" }
+                                                                            button {
+                                                                                class: "sim-mat-edit-btn",
+                                                                                onclick: move |_| sim_mat_editing.set(None),
+                                                                                "Done"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    UnitExprInput {
+                                                                        label: "E".to_owned(),
+                                                                        value: format!("{:.0}", mat.youngs_modulus_mpa),
+                                                                        unit: "MPa".to_owned(),
+                                                                        on_input: move |raw: String| {
+                                                                            let mut app = state.write();
+                                                                            if let Ok(v) = app.eval_inline_expr(
+                                                                                &raw,
+                                                                                Some(Dimension::PRESSURE),
+                                                                                Unit::MegaPascal,
+                                                                            ) && v > 0.0
+                                                                            {
+                                                                                app.sim_setup.update_body_material_props(
+                                                                                    bid,
+                                                                                    first_body_id,
+                                                                                    Some(v),
+                                                                                    None,
+                                                                                    None,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                        on_commit: move |raw: String| {
+                                                                            let mut app = state.write();
+                                                                            match app.eval_inline_expr(
+                                                                                &raw,
+                                                                                Some(Dimension::PRESSURE),
+                                                                                Unit::MegaPascal,
+                                                                            ) {
+                                                                                Ok(v) if v > 0.0 => {
+                                                                                    app.sim_setup.update_body_material_props(
+                                                                                        bid,
+                                                                                        first_body_id,
+                                                                                        Some(v),
+                                                                                        None,
+                                                                                        None,
+                                                                                    );
+                                                                                }
+                                                                                Ok(v) => {
+                                                                                    app.toast = Some((
+                                                                                        true,
+                                                                                        format!("Young's modulus must be positive, got {v}"),
+                                                                                    ));
+                                                                                }
+                                                                                Err(err) => {
+                                                                                    app.toast = Some((true, format!("{err}")));
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    }
+                                                                    UnitExprInput {
+                                                                        label: "Poisson ν".to_owned(),
+                                                                        value: format!("{:.3}", mat.poissons_ratio),
+                                                                        unit: "ratio".to_owned(),
+                                                                        on_input: move |raw: String| {
+                                                                            let mut app = state.write();
+                                                                            if let Ok(v) = app.eval_inline_expr(
+                                                                                &raw,
+                                                                                Some(Dimension::DIMENSIONLESS),
+                                                                                Unit::Dimensionless,
+                                                                            ) && (0.01..0.49).contains(&v)
+                                                                            {
+                                                                                app.sim_setup.update_body_material_props(
+                                                                                    bid,
+                                                                                    first_body_id,
+                                                                                    None,
+                                                                                    Some(v),
+                                                                                    None,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                        on_commit: move |raw: String| {
+                                                                            let mut app = state.write();
+                                                                            match app.eval_inline_expr(
+                                                                                &raw,
+                                                                                Some(Dimension::DIMENSIONLESS),
+                                                                                Unit::Dimensionless,
+                                                                            ) {
+                                                                                Ok(v) if (0.01..0.49).contains(&v) => {
+                                                                                    app.sim_setup.update_body_material_props(
+                                                                                        bid,
+                                                                                        first_body_id,
+                                                                                        None,
+                                                                                        Some(v),
+                                                                                        None,
+                                                                                    );
+                                                                                }
+                                                                                Ok(v) => {
+                                                                                    app.toast = Some((
+                                                                                        true,
+                                                                                        format!("Poisson ratio must be in (0.01, 0.49), got {v}"),
+                                                                                    ));
+                                                                                }
+                                                                                Err(err) => {
+                                                                                    app.toast = Some((true, format!("{err}")));
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    }
+                                                                    UnitExprInput {
+                                                                        label: "Yield".to_owned(),
+                                                                        value: format!("{:.1}", mat.yield_strength_mpa),
+                                                                        unit: "MPa".to_owned(),
+                                                                        on_input: move |raw: String| {
+                                                                            let mut app = state.write();
+                                                                            if let Ok(v) = app.eval_inline_expr(
+                                                                                &raw,
+                                                                                Some(Dimension::PRESSURE),
+                                                                                Unit::MegaPascal,
+                                                                            ) && v > 0.0
+                                                                            {
+                                                                                app.sim_setup.update_body_material_props(
+                                                                                    bid,
+                                                                                    first_body_id,
+                                                                                    None,
+                                                                                    None,
+                                                                                    Some(v),
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                        on_commit: move |raw: String| {
+                                                                            let mut app = state.write();
+                                                                            match app.eval_inline_expr(
+                                                                                &raw,
+                                                                                Some(Dimension::PRESSURE),
+                                                                                Unit::MegaPascal,
+                                                                            ) {
+                                                                                Ok(v) if v > 0.0 => {
+                                                                                    app.sim_setup.update_body_material_props(
+                                                                                        bid,
+                                                                                        first_body_id,
+                                                                                        None,
+                                                                                        None,
+                                                                                        Some(v),
+                                                                                    );
+                                                                                }
+                                                                                Ok(v) => {
+                                                                                    app.toast = Some((
+                                                                                        true,
+                                                                                        format!("Yield strength must be positive, got {v}"),
+                                                                                    ));
+                                                                                }
+                                                                                Err(err) => {
+                                                                                    app.toast = Some((true, format!("{err}")));
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                        for (axis_i, axis_lbl) in [(0_usize, "dx"), (1_usize, "dy"), (2_usize, "dz")] {
-                                            UnitExprInput {
-                                                key: "pdisp-val-{active_sup_idx}-{axis_i}",
-                                                label: axis_lbl.to_owned(),
-                                                value: format!("{:.3}", sup.disp_mm[axis_i]),
-                                                unit: "mm".to_owned(),
-                                                on_input: move |raw: String| {
-                                                    let mut app = state.write();
-                                                    if let Ok(v) = app.eval_inline_expr(
-                                                        &raw,
-                                                        Some(Dimension::LENGTH),
-                                                        Unit::Mm,
-                                                    ) {
-                                                        let item = ensure_active_support_mut(&mut app);
-                                                        item.disp_mm[axis_i] = v;
-                                                        commit_sim_item_edit(&mut app, &bridge);
-                                                    }
-                                                },
-                                            }
-                                        }
-                                    },
-                                    SimSupportKind::ElasticWinkler => rsx! {
-                                        UnitExprInput {
-                                            key: "winkler-kn-{active_sup_idx}",
-                                            label: "k_n".to_owned(),
-                                            value: format!("{:.2}", sup.k_n_n_mm3),
-                                            unit: "N/mm³".to_owned(),
-                                            on_input: move |raw: String| {
-                                                let mut app = state.write();
-                                                if let Ok(v) = app.eval_inline_expr(
-                                                    &raw,
-                                                    Some(Dimension::DIMENSIONLESS),
-                                                    Unit::Dimensionless,
-                                                ) && v >= 0.0
-                                                {
-                                                    let item = ensure_active_support_mut(&mut app);
-                                                    item.k_n_n_mm3 = v;
-                                                    commit_sim_item_edit(&mut app, &bridge);
-                                                }
-                                            },
-                                        }
-                                        UnitExprInput {
-                                            label: "k_t".to_owned(),
-                                            value: format!("{:.2}", sup.k_t_n_mm3),
-                                            unit: "N/mm³".to_owned(),
-                                            on_input: move |raw: String| {
-                                                let mut app = state.write();
-                                                if let Ok(v) = app.eval_inline_expr(
-                                                    &raw,
-                                                    Some(Dimension::DIMENSIONLESS),
-                                                    Unit::Dimensionless,
-                                                ) && v >= 0.0
-                                                {
-                                                    let item = ensure_active_support_mut(&mut app);
-                                                    item.k_t_n_mm3 = v;
-                                                    commit_sim_item_edit(&mut app, &bridge);
-                                                }
-                                            },
-                                        }
-                                    },
-                                    _ => rsx! {},
+                                    }
                                 }
-                            }
                             }
                             div { class: "inspector-card sim-setup-card",
-                            div { class: "sim-section-head",
-                                span { "Loads" }
-                                button {
-                                    id: "sim.load.add",
-                                    "data-semantic-id": "sim.load.add",
-                                    class: "sim-mini-btn",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.load.add",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        let _ = app.dispatch_human_action(&StudioAction::SimAddLoad {
-                                            kind: Some("distributed_force".to_owned()),
-                                            face_set: None,
-                                            body_id: None,
-                                            face_index: None,
-                                            name: None,
-                                            patch_kind: None,
-                                            center_mm: None,
-                                            diameter_mm: None,
-                                            width_mm: None,
-                                            height_mm: None,
-                                            tangent_u: None,
-                                            point_mm: None,
-                                            force_n: Some([0.0, 0.0, -1000.0]),
-                                            pressure_mpa: None,
-                                            torque_nm: None,
-                                            ref_point_mm: None,
-                                            axis_dir: None,
-                                            moment_nm: None,
-                                            gravity_m_s2: None,
-                                            fluid_density_kg_m3: None,
-                                            compressive_only: None,
-                                            bearing_load_dir: None,
-                                            bearing_total_force_n: None,
-                                            omega_rad_s: None,
-                                            alpha_rad_s2: None,
-                                            coupling: None,
-                                        });
-                                        app.active_sim_collector = Some(SimCollectorTarget::Load);
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    "+ Add Load"
+                                div { class: "sim-section-head",
+                                    button {
+                                        id: "sim.supports.toggle",
+                                        "data-semantic-id": "sim.supports.toggle",
+                                        class: "sim-section-toggle",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.supports.toggle",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.sim_setup.supports_section_open =
+                                                !app.sim_setup.supports_section_open;
+                                        },
+                                        span {
+                                            class: "sim-tree-chevron",
+                                            if sim_setup.supports_section_open { "▾" } else { "▸" }
+                                        }
+                                        span { {format!("Supports ({})", sim_setup.supports.len())} }
+                                    }
+                                    button {
+                                        id: "sim.support.add",
+                                        "data-semantic-id": "sim.support.add",
+                                        class: "sim-mini-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.support.add",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(&StudioAction::SimAddSupport {
+                                                kind: Some("fixed".to_owned()),
+                                                face_set: None,
+                                                body_id: None,
+                                                face_index: None,
+                                                name: None,
+                                                patch_kind: None,
+                                                center_mm: None,
+                                                diameter_mm: None,
+                                                width_mm: None,
+                                                height_mm: None,
+                                                tangent_u: None,
+                                                normal: None,
+                                                radial_fixed: None,
+                                                axial_fixed: None,
+                                                tangential_fixed: None,
+                                                axis_origin_mm: None,
+                                                axis_dir: None,
+                                                fix_xyz: None,
+                                                disp_mm: None,
+                                                k_n_n_mm3: None,
+                                                k_t_n_mm3: None,
+                                            });
+                                            app.active_sim_collector = Some(SimCollectorTarget::Fixed);
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "+ Add"
+                                    }
                                 }
-                            }
-                            if !sim_setup.loads.is_empty() {
-                                div { class: "sim-item-list",
-                                    for (idx, load) in sim_setup.loads.iter().enumerate() {
-                                        {
-                                            let row_id = format!("sim.load.item.{idx}");
-                                            let row_id_mount = row_id.clone();
-                                            let row_id_attr = row_id.clone();
-                                            let rem_id = format!("sim.load.remove.{idx}");
-                                            let rem_id_mount = rem_id.clone();
-                                            let rem_id_attr = rem_id.clone();
-                                            let tgt_lbl = load.target.primary_label();
-                                            let mag_lbl = format_load_item_summary(load);
-                                            let summary = if tgt_lbl.is_empty() {
-                                                format!("{}. {} · {mag_lbl}", idx + 1, load.kind.callout_tag())
-                                            } else {
-                                                format!(
-                                                    "{}. {} · {mag_lbl} @ {tgt_lbl}",
-                                                    idx + 1,
-                                                    load.kind.callout_tag()
-                                                )
-                                            };
-                                            rsx! {
-                                                div {
-                                                    key: "load-row-{load.id}",
-                                                    id: "{row_id}",
-                                                    "data-semantic-id": "{row_id_attr}",
-                                                    class: if idx == active_ld_idx {
-                                                        "sim-list-row active"
+                                if sim_setup.supports_section_open {
+                                    if sim_setup.supports.is_empty() {
+                                        {render_sim_support_detail_fields(
+                                            state,
+                                            bridge,
+                                            mounted_nodes,
+                                            support_kind_options.clone(),
+                                            active_sim_collector,
+                                            &sim_setup,
+                                            0,
+                                            None,
+                                        )}
+                                    } else {
+                                        div { class: "sim-layer-tree",
+                                            for (idx, sup) in sim_setup.supports.iter().enumerate() {
+                                                {
+                                                    let sup_id = sup.id;
+                                                    let is_expanded = sim_setup.expanded_support_id == Some(sup_id);
+                                                    let row_id = format!("sim.support.item.{idx}");
+                                                    let row_id_mount = row_id.clone();
+                                                    let row_id_attr = row_id.clone();
+                                                    let eye_id = format!("sim.support.toggle.{idx}");
+                                                    let eye_id_mount = eye_id.clone();
+                                                    let eye_id_attr = eye_id.clone();
+                                                    let rem_id = format!("sim.support.remove.{idx}");
+                                                    let rem_id_mount = rem_id.clone();
+                                                    let rem_id_attr = rem_id.clone();
+                                                    let tgt_lbl = sup.target.primary_label();
+                                                    let summary = if tgt_lbl.is_empty() {
+                                                        format!("{}. {} (pick face)", idx + 1, sup.kind.label())
                                                     } else {
-                                                        "sim-list-row"
-                                                    },
-                                                    onmounted: move |evt| {
-                                                        register_mounted_node(
-                                                            mounted_nodes,
-                                                            state,
-                                                            row_id_mount.clone(),
-                                                            evt.data(),
-                                                        );
-                                                    },
-                                                    onclick: move |_| {
-                                                        let mut app = state.write();
-                                                        let _ = app.dispatch_human_action(
-                                                            &StudioAction::SimSelectLoad { index: idx },
-                                                        );
-                                                        sync_bridge(&bridge.read(), &app);
-                                                    },
-                                                    span { class: "sim-list-row-label", "{summary}" }
-                                                    button {
-                                                        id: "{rem_id}",
-                                                        "data-semantic-id": "{rem_id_attr}",
-                                                        class: "collector-chip-remove",
-                                                        title: "Remove Load",
-                                                        onmounted: move |evt| {
-                                                            register_mounted_node(
-                                                                mounted_nodes,
-                                                                state,
-                                                                rem_id_mount.clone(),
-                                                                evt.data(),
-                                                            );
-                                                        },
-                                                        onclick: move |evt| {
-                                                            evt.stop_propagation();
-                                                            let mut app = state.write();
-                                                            let _ = app.dispatch_human_action(
-                                                                &StudioAction::SimRemoveLoad {
-                                                                    index: Some(idx),
-                                                                    id: None,
+                                                        format!("{}. {} · {tgt_lbl}", idx + 1, sup.kind.label())
+                                                    };
+                                                    let row_cls = match (is_expanded, sup.enabled) {
+                                                        (true, true) => "sim-layer-row active",
+                                                        (true, false) => "sim-layer-row active is-disabled",
+                                                        (false, true) => "sim-layer-row",
+                                                        (false, false) => "sim-layer-row is-disabled",
+                                                    };
+                                                    rsx! {
+                                                        div {
+                                                            key: "sup-row-{sup_id}",
+                                                            class: "sim-layer-node",
+                                                            div {
+                                                                id: "{row_id}",
+                                                                "data-semantic-id": "{row_id_attr}",
+                                                                class: "{row_cls}",
+                                                                onmounted: move |evt| {
+                                                                    register_mounted_node(
+                                                                        mounted_nodes,
+                                                                        state,
+                                                                        row_id_mount.clone(),
+                                                                        evt.data(),
+                                                                    );
                                                                 },
-                                                            );
-                                                            sync_bridge(&bridge.read(), &app);
-                                                        },
-                                                        "×"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "Load Type" }
-                                PopoverSelect {
-                                    id: "sim.load_kind".to_owned(),
-                                    label: String::new(),
-                                    options: load_kind_options,
-                                    selected: active_ld_kind.label().to_owned(),
-                                    compact: true,
-                                    preferred_width: Some(220.0),
-                                    on_select: move |label: String| {
-                                        if let Some(kind) = SimLoadKind::ALL
-                                            .into_iter()
-                                            .find(|k| k.label() == label)
-                                        {
-                                            let mut app = state.write();
-                                            let item = ensure_active_load_mut(&mut app);
-                                            item.kind = kind;
-                                            if matches!(kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal) {
-                                                item.target = SimTargetRegion::AllBodies;
-                                            }
-                                            commit_sim_item_edit(&mut app, &bridge);
-                                        }
-                                    },
-                                }
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "Target Region" }
-                                PopoverSelect {
-                                    id: "sim.load_target_kind".to_owned(),
-                                    label: String::new(),
-                                    options: load_target_options,
-                                    selected: active_ld_target_label.to_owned(),
-                                    compact: true,
-                                    preferred_width: Some(220.0),
-                                    on_select: move |label: String| {
-                                        let mut app = state.write();
-                                        let (fallback_face, default_center) =
-                                            default_load_face_and_center(&app);
-                                        let item = ensure_active_load_mut(&mut app);
-                                        let cur_face = item.target.primary_label();
-                                        let host_face = if cur_face.trim().is_empty()
-                                            || cur_face == "All Bodies"
-                                            || cur_face.starts_with("Point (")
-                                        {
-                                            fallback_face
-                                        } else {
-                                            cur_face
-                                        };
-                                        item.target = match label.as_str() {
-                                            "Circular Patch (ØD)" => SimTargetRegion::CircularPatch {
-                                                face: host_face,
-                                                center_mm: default_center,
-                                                diameter_mm: 10.0,
-                                            },
-                                            "Rect Patch (W×H)" => SimTargetRegion::RectPatch {
-                                                face: host_face,
-                                                center_mm: default_center,
-                                                width_mm: 12.0,
-                                                height_mm: 8.0,
-                                                tangent_u: [1.0, 0.0, 0.0],
-                                            },
-                                            "Point [x,y,z]" => SimTargetRegion::Point {
-                                                pos_mm: default_center,
-                                            },
-                                            "All Bodies" => SimTargetRegion::AllBodies,
-                                            _ => SimTargetRegion::Faces(if host_face.is_empty() {
-                                                Vec::new()
-                                            } else {
-                                                vec![host_face]
-                                            }),
-                                        };
-                                        commit_sim_item_edit(&mut app, &bridge);
-                                    },
-                                }
-                            }
-                            if show_load_collector {
-                                div {
-                                    id: "sim.load_set",
-                                    "data-semantic-id": "sim.load_set",
-                                    class: if active_sim_collector == Some(SimCollectorTarget::Load) {
-                                        "collector-row active"
-                                    } else {
-                                        "collector-row"
-                                    },
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.load_set",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        if app.active_sim_collector == Some(SimCollectorTarget::Load) {
-                                            app.active_sim_collector = None;
-                                        } else {
-                                            app.active_sim_collector = Some(SimCollectorTarget::Load);
-                                            app.toast = Some((
-                                                false,
-                                                "Click a 3D face in the viewport to assign Structural Load"
-                                                    .to_string(),
-                                            ));
-                                        }
-                                    },
-                                    span { class: "field-label", "Load Set" }
-                                    div { class: "collector-chips",
-                                        if active_ld_face.trim().is_empty() {
-                                            span {
-                                                class: "collector-placeholder",
-                                                "Click face in viewport..."
-                                            }
-                                        } else {
-                                            span { class: "collector-chip",
-                                                span { "{active_ld_face}" }
-                                                button {
-                                                    class: "collector-chip-remove",
-                                                    title: "Clear Load Target",
-                                                    onclick: move |evt| {
-                                                        evt.stop_propagation();
-                                                        let mut app = state.write();
-                                                        app.sim_setup.reconcile_legacy_sync();
-                                                        if app.sim_setup.loads.is_empty() {
-                                                            app.sim_setup.load_set.clear();
-                                                        } else {
-                                                            let idx = app
-                                                                .sim_setup
-                                                                .active_load_idx
-                                                                .min(app.sim_setup.loads.len() - 1);
-                                                            app.sim_setup.loads[idx]
-                                                                .target
-                                                                .set_primary_face(String::new());
-                                                            app.sim_setup.sync_items_to_legacy();
+                                                                onclick: move |_| {
+                                                                    let mut app = state.write();
+                                                                    let _ = app.dispatch_human_action(
+                                                                        &StudioAction::SimSelectSupport { index: idx },
+                                                                    );
+                                                                    sync_bridge(&bridge.read(), &app);
+                                                                },
+                                                                button {
+                                                                    class: "sim-layer-chevron-btn",
+                                                                    title: if is_expanded { "Collapse Support" } else { "Expand Support" },
+                                                                    onclick: move |evt| {
+                                                                        evt.stop_propagation();
+                                                                        let mut app = state.write();
+                                                                        if app.sim_setup.expanded_support_id == Some(sup_id) {
+                                                                            app.sim_setup.expanded_support_id = None;
+                                                                        } else {
+                                                                            let _ = app.dispatch_human_action(
+                                                                                &StudioAction::SimSelectSupport { index: idx },
+                                                                            );
+                                                                            sync_bridge(&bridge.read(), &app);
+                                                                        }
+                                                                    },
+                                                                    if is_expanded { "▾" } else { "▸" }
+                                                                }
+                                                                span { class: "sim-layer-row-label", "{summary}" }
+                                                                div { class: "sim-layer-actions",
+                                                                    button {
+                                                                        id: "{eye_id}",
+                                                                        "data-semantic-id": "{eye_id_attr}",
+                                                                        class: if sup.enabled {
+                                                                            "sim-layer-eye-btn"
+                                                                        } else {
+                                                                            "sim-layer-eye-btn is-off"
+                                                                        },
+                                                                        title: if sup.enabled { "Disable Support" } else { "Enable Support" },
+                                                                        onmounted: move |evt| {
+                                                                            register_mounted_node(
+                                                                                mounted_nodes,
+                                                                                state,
+                                                                                eye_id_mount.clone(),
+                                                                                evt.data(),
+                                                                            );
+                                                                        },
+                                                                        onclick: move |evt| {
+                                                                            evt.stop_propagation();
+                                                                            let mut app = state.write();
+                                                                            if let Some(item) = app.sim_setup.supports.get_mut(idx) {
+                                                                                item.enabled = !item.enabled;
+                                                                            }
+                                                                            app.sim_setup.sync_items_to_legacy();
+                                                                            app.update_sim_overlay_arrows();
+                                                                            app.bump_sketch_revision();
+                                                                            sync_bridge(&bridge.read(), &app);
+                                                                        },
+                                                                        CadIconSvg {
+                                                                            icon: if sup.enabled { CadIcon::Eye } else { CadIcon::EyeOff },
+                                                                            size: 12,
+                                                                        }
+                                                                    }
+                                                                    button {
+                                                                        id: "{rem_id}",
+                                                                        "data-semantic-id": "{rem_id_attr}",
+                                                                        class: "collector-chip-remove",
+                                                                        title: "Remove Support",
+                                                                        onmounted: move |evt| {
+                                                                            register_mounted_node(
+                                                                                mounted_nodes,
+                                                                                state,
+                                                                                rem_id_mount.clone(),
+                                                                                evt.data(),
+                                                                            );
+                                                                        },
+                                                                        onclick: move |evt| {
+                                                                            evt.stop_propagation();
+                                                                            let mut app = state.write();
+                                                                            let _ = app.dispatch_human_action(
+                                                                                &StudioAction::SimRemoveSupport {
+                                                                                    index: Some(idx),
+                                                                                    id: None,
+                                                                                },
+                                                                            );
+                                                                            sync_bridge(&bridge.read(), &app);
+                                                                        },
+                                                                        "×"
+                                                                    }
+                                                                }
+                                                            }
+                                                            if is_expanded {
+                                                                div { class: "sim-layer-children",
+                                                                    {render_sim_support_detail_fields(
+                                                                        state,
+                                                                        bridge,
+                                                                        mounted_nodes,
+                                                                        support_kind_options.clone(),
+                                                                        active_sim_collector,
+                                                                        &sim_setup,
+                                                                        idx,
+                                                                        Some(sup),
+                                                                    )}
+                                                                }
+                                                            }
                                                         }
-                                                        app.update_sim_overlay_arrows();
-                                                        app.bump_sketch_revision();
-                                                        sync_bridge(&bridge.read(), &app);
-                                                    },
-                                                    "×"
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                            match &active_ld_target {
-                                SimTargetRegion::CircularPatch {
-                                    center_mm,
-                                    diameter_mm,
-                                    ..
-                                } => rsx! {
-                                    UnitExprInput {
-                                        key: "patch-diam-{active_ld_idx}",
-                                        label: "Patch ØD".to_owned(),
-                                        value: format!("{diameter_mm:.1}"),
-                                        unit: "mm".to_owned(),
-                                        on_input: move |raw: String| {
-                                            let mut app = state.write();
-                                            if let Ok(v) = app.eval_inline_expr(
-                                                &raw,
-                                                Some(Dimension::LENGTH),
-                                                Unit::Mm,
-                                            ) && v > 0.0
-                                            {
-                                                let item = ensure_active_load_mut(&mut app);
-                                                if let SimTargetRegion::CircularPatch {
-                                                    ref mut diameter_mm,
-                                                    ..
-                                                } = item.target
-                                                {
-                                                    *diameter_mm = v;
-                                                }
-                                                commit_sim_item_edit(&mut app, &bridge);
-                                            }
+                            div { class: "inspector-card sim-setup-card",
+                                div { class: "sim-section-head",
+                                    button {
+                                        id: "sim.loads.toggle",
+                                        "data-semantic-id": "sim.loads.toggle",
+                                        class: "sim-section-toggle",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.loads.toggle",
+                                                evt.data(),
+                                            );
                                         },
-                                    }
-                                    for (c_idx, c_lbl) in [(0_usize, "Center X"), (1_usize, "Center Y"), (2_usize, "Center Z")] {
-                                        UnitExprInput {
-                                            key: "patch-c-{active_ld_idx}-{c_idx}",
-                                            label: c_lbl.to_owned(),
-                                            value: format!("{:.1}", center_mm[c_idx]),
-                                            unit: "mm".to_owned(),
-                                            on_input: move |raw: String| {
-                                                let mut app = state.write();
-                                                if let Ok(v) = app.eval_inline_expr(
-                                                    &raw,
-                                                    Some(Dimension::LENGTH),
-                                                    Unit::Mm,
-                                                ) {
-                                                    let item = ensure_active_load_mut(&mut app);
-                                                    if let SimTargetRegion::CircularPatch {
-                                                        ref mut center_mm,
-                                                        ..
-                                                    } = item.target
-                                                    {
-                                                        center_mm[c_idx] = v;
-                                                    }
-                                                    commit_sim_item_edit(&mut app, &bridge);
-                                                }
-                                            },
-                                        }
-                                    }
-                                },
-                                SimTargetRegion::RectPatch {
-                                    center_mm,
-                                    width_mm,
-                                    height_mm,
-                                    ..
-                                } => rsx! {
-                                    UnitExprInput {
-                                        key: "rpatch-w-{active_ld_idx}",
-                                        label: "Width W".to_owned(),
-                                        value: format!("{width_mm:.1}"),
-                                        unit: "mm".to_owned(),
-                                        on_input: move |raw: String| {
+                                        onclick: move |_| {
                                             let mut app = state.write();
-                                            if let Ok(v) = app.eval_inline_expr(
-                                                &raw,
-                                                Some(Dimension::LENGTH),
-                                                Unit::Mm,
-                                            ) && v > 0.0
-                                            {
-                                                let item = ensure_active_load_mut(&mut app);
-                                                if let SimTargetRegion::RectPatch {
-                                                    ref mut width_mm,
-                                                    ..
-                                                } = item.target
-                                                {
-                                                    *width_mm = v;
-                                                }
-                                                commit_sim_item_edit(&mut app, &bridge);
-                                            }
+                                            app.sim_setup.loads_section_open =
+                                                !app.sim_setup.loads_section_open;
                                         },
+                                        span {
+                                            class: "sim-tree-chevron",
+                                            if sim_setup.loads_section_open { "▾" } else { "▸" }
+                                        }
+                                        span { {format!("Loads ({})", sim_setup.loads.len())} }
                                     }
-                                    UnitExprInput {
-                                        label: "Height H".to_owned(),
-                                        value: format!("{height_mm:.1}"),
-                                        unit: "mm".to_owned(),
-                                        on_input: move |raw: String| {
+                                    button {
+                                        id: "sim.load.add",
+                                        "data-semantic-id": "sim.load.add",
+                                        class: "sim-mini-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.load.add",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
                                             let mut app = state.write();
-                                            if let Ok(v) = app.eval_inline_expr(
-                                                &raw,
-                                                Some(Dimension::LENGTH),
-                                                Unit::Mm,
-                                            ) && v > 0.0
-                                            {
-                                                let item = ensure_active_load_mut(&mut app);
-                                                if let SimTargetRegion::RectPatch {
-                                                    ref mut height_mm,
-                                                    ..
-                                                } = item.target
-                                                {
-                                                    *height_mm = v;
-                                                }
-                                                commit_sim_item_edit(&mut app, &bridge);
-                                            }
+                                            let _ = app.dispatch_human_action(&StudioAction::SimAddLoad {
+                                                kind: Some("distributed_force".to_owned()),
+                                                face_set: None,
+                                                body_id: None,
+                                                face_index: None,
+                                                name: None,
+                                                patch_kind: None,
+                                                center_mm: None,
+                                                diameter_mm: None,
+                                                width_mm: None,
+                                                height_mm: None,
+                                                tangent_u: None,
+                                                point_mm: None,
+                                                force_n: Some([0.0, 0.0, -1000.0]),
+                                                pressure_mpa: None,
+                                                torque_nm: None,
+                                                ref_point_mm: None,
+                                                axis_dir: None,
+                                                moment_nm: None,
+                                                gravity_m_s2: None,
+                                                fluid_density_kg_m3: None,
+                                                compressive_only: None,
+                                                bearing_load_dir: None,
+                                                bearing_total_force_n: None,
+                                                omega_rad_s: None,
+                                                alpha_rad_s2: None,
+                                                coupling: None,
+                                            });
+                                            app.active_sim_collector = Some(SimCollectorTarget::Load);
+                                            sync_bridge(&bridge.read(), &app);
                                         },
+                                        "+ Add"
                                     }
-                                    for (c_idx, c_lbl) in [(0_usize, "Center X"), (1_usize, "Center Y"), (2_usize, "Center Z")] {
-                                        UnitExprInput {
-                                            key: "rpatch-c-{active_ld_idx}-{c_idx}",
-                                            label: c_lbl.to_owned(),
-                                            value: format!("{:.1}", center_mm[c_idx]),
-                                            unit: "mm".to_owned(),
-                                            on_input: move |raw: String| {
-                                                let mut app = state.write();
-                                                if let Ok(v) = app.eval_inline_expr(
-                                                    &raw,
-                                                    Some(Dimension::LENGTH),
-                                                    Unit::Mm,
-                                                ) {
-                                                    let item = ensure_active_load_mut(&mut app);
-                                                    if let SimTargetRegion::RectPatch {
-                                                        ref mut center_mm,
-                                                        ..
-                                                    } = item.target
-                                                    {
-                                                        center_mm[c_idx] = v;
-                                                    }
-                                                    commit_sim_item_edit(&mut app, &bridge);
-                                                }
-                                            },
-                                        }
-                                    }
-                                },
-                                SimTargetRegion::Point { pos_mm } => rsx! {
-                                    for (c_idx, c_lbl) in [(0_usize, "Point X"), (1_usize, "Point Y"), (2_usize, "Point Z")] {
-                                        UnitExprInput {
-                                            key: "pt-pos-{active_ld_idx}-{c_idx}",
-                                            label: c_lbl.to_owned(),
-                                            value: format!("{:.1}", pos_mm[c_idx]),
-                                            unit: "mm".to_owned(),
-                                            on_input: move |raw: String| {
-                                                let mut app = state.write();
-                                                if let Ok(v) = app.eval_inline_expr(
-                                                    &raw,
-                                                    Some(Dimension::LENGTH),
-                                                    Unit::Mm,
-                                                ) {
-                                                    let item = ensure_active_load_mut(&mut app);
-                                                    if let SimTargetRegion::Point { ref mut pos_mm } =
-                                                        item.target
-                                                    {
-                                                        pos_mm[c_idx] = v;
-                                                    }
-                                                    commit_sim_item_edit(&mut app, &bridge);
-                                                }
-                                            },
-                                        }
-                                    }
-                                },
-                                _ => rsx! {},
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "Direction" }
-                                PopoverSelect {
-                                    id: "sim.load_direction".to_owned(),
-                                    label: String::new(),
-                                    options: load_dir_options,
-                                    selected: if load_dir_enabled {
-                                        active_ld_dir.label().to_owned()
+                                }
+                                if sim_setup.loads_section_open {
+                                    if sim_setup.loads.is_empty() {
+                                        {render_sim_load_detail_fields(
+                                            state,
+                                            bridge,
+                                            mounted_nodes,
+                                            load_kind_options.clone(),
+                                            load_target_options.clone(),
+                                            load_dir_options.clone(),
+                                            active_sim_collector,
+                                            &sim_setup,
+                                            0,
+                                            None,
+                                        )}
                                     } else {
-                                        SimLoadDirection::NormalToFace.label().to_owned()
-                                    },
-                                    disabled: !load_dir_enabled,
-                                    compact: true,
-                                    preferred_width: Some(220.0),
-                                    on_select: move |label: String| {
-                                        if let Some(dir) = SimLoadDirection::ALL
-                                            .into_iter()
-                                            .find(|d| d.label() == label)
-                                        {
-                                            let mut app = state.write();
-                                            let item = ensure_active_load_mut(&mut app);
-                                            let f = item.force_n;
-                                            let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
-                                                .sqrt()
-                                                .max(1.0);
-                                            item.direction = dir;
-                                            if let Some(u) = dir.cardinal_unit() {
-                                                item.force_n = [u[0] * mag, u[1] * mag, u[2] * mag];
-                                            }
-                                            commit_sim_item_edit(&mut app, &bridge);
-                                        }
-                                    },
-                                }
-                            }
-                            if load_dir_enabled && active_ld_dir == SimLoadDirection::CustomVector {
-                                UnitExprInput {
-                                    key: "load-fx-{active_ld_idx}",
-                                    label: "Fx".to_owned(),
-                                    value: format!("{:.1}", active_ld_force[0]),
-                                    unit: "N".to_owned(),
-                                    on_input: move |raw: String| {
-                                        let mut app = state.write();
-                                        if let Ok(v) = app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::FORCE),
-                                            Unit::Newton,
-                                        ) {
-                                            let item = ensure_active_load_mut(&mut app);
-                                            item.force_n[0] = v;
-                                            commit_sim_item_edit(&mut app, &bridge);
-                                        }
-                                    },
-                                }
-                                UnitExprInput {
-                                    label: "Fy".to_owned(),
-                                    value: format!("{:.1}", active_ld_force[1]),
-                                    unit: "N".to_owned(),
-                                    on_input: move |raw: String| {
-                                        let mut app = state.write();
-                                        if let Ok(v) = app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::FORCE),
-                                            Unit::Newton,
-                                        ) {
-                                            let item = ensure_active_load_mut(&mut app);
-                                            item.force_n[1] = v;
-                                            commit_sim_item_edit(&mut app, &bridge);
-                                        }
-                                    },
-                                }
-                                UnitExprInput {
-                                    id: Some("sim.force_fz".to_owned()),
-                                    label: "Fz".to_owned(),
-                                    value: format!("{:.1}", active_ld_force[2]),
-                                    unit: "N".to_owned(),
-                                    on_input: move |raw: String| {
-                                        let mut app = state.write();
-                                        if let Ok(v) = app.eval_inline_expr(
-                                            &raw,
-                                            Some(Dimension::FORCE),
-                                            Unit::Newton,
-                                        ) {
-                                            let item = ensure_active_load_mut(&mut app);
-                                            item.force_n[2] = v;
-                                            commit_sim_item_edit(&mut app, &bridge);
-                                        }
-                                    },
-                                }
-                            } else {
-                            UnitExprInput {
-                                id: Some("sim.force_fz".to_owned()),
-                                key: "load-mag-{active_ld_idx}",
-                                label: active_ld_kind.field_label().to_owned(),
-                                value: load_mag_value,
-                                unit: active_ld_kind.unit_label().to_owned(),
-                                on_input: move |raw: String| {
-                                    let mut app = state.write();
-                                    let (dim, unit) = sim_load_mag_dim_unit(active_ld_kind);
-                                    if let Ok(v) = app.eval_inline_expr(&raw, dim, unit) {
-                                        let item = ensure_active_load_mut(&mut app);
-                                        apply_active_load_scalar(item, v);
-                                        commit_sim_item_edit(&mut app, &bridge);
-                                    }
-                                },
-                                on_commit: move |raw: String| {
-                                    let mut app = state.write();
-                                    let (dim, unit) = sim_load_mag_dim_unit(active_ld_kind);
-                                    match app.eval_inline_expr(&raw, dim, unit) {
-                                        Ok(v) => {
-                                            let item = ensure_active_load_mut(&mut app);
-                                            apply_active_load_scalar(item, v);
-                                            commit_sim_item_edit(&mut app, &bridge);
-                                        }
-                                        Err(err) => {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                    }
-                                },
-                            }
-                            }
-                            if let Some(ref ld) = active_ld {
-                                match ld.kind {
-                                    SimLoadKind::Hydrostatic => rsx! {
-                                        UnitExprInput {
-                                            key: "hydro-rho-{active_ld_idx}",
-                                            label: "Density ρ".to_owned(),
-                                            value: format!("{:.0}", ld.fluid_density_kg_m3),
-                                            unit: "kg/m³".to_owned(),
-                                            on_input: move |raw: String| {
-                                                let mut app = state.write();
-                                                if let Ok(v) = app.eval_inline_expr(
-                                                    &raw,
-                                                    Some(Dimension::DIMENSIONLESS),
-                                                    Unit::Dimensionless,
-                                                ) && v >= 0.0
+                                        div { class: "sim-layer-tree",
+                                            for (idx, load) in sim_setup.loads.iter().enumerate() {
                                                 {
-                                                    let item = ensure_active_load_mut(&mut app);
-                                                    item.fluid_density_kg_m3 = v;
-                                                    commit_sim_item_edit(&mut app, &bridge);
-                                                }
-                                            },
-                                        }
-                                        div { class: "checkbox-group",
-                                            button {
-                                                class: "checkbox-row",
-                                                onclick: move |_| {
-                                                    let mut app = state.write();
-                                                    let item = ensure_active_load_mut(&mut app);
-                                                    item.compressive_only = !item.compressive_only;
-                                                    commit_sim_item_edit(&mut app, &bridge);
-                                                },
-                                                span {
-                                                    class: if ld.compressive_only { "checkbox-box checked" } else { "checkbox-box" },
-                                                    if ld.compressive_only { "✓" }
-                                                }
-                                                span { class: "checkbox-label", "Compressive Only" }
-                                            }
-                                        }
-                                    },
-                                    SimLoadKind::Bearing => rsx! {
-                                        PopoverSelect {
-                                            id: "sim.bearing_profile".to_owned(),
-                                            label: "Profile".to_owned(),
-                                            options: vec![
-                                                SelectOption::new("Cosine", "Cosine"),
-                                                SelectOption::new("Parabolic", "Parabolic"),
-                                            ],
-                                            selected: match ld.bearing_profile {
-                                                BearingProfile::Parabolic => "Parabolic".to_owned(),
-                                                _ => "Cosine".to_owned(),
-                                            },
-                                            compact: true,
-                                            preferred_width: Some(220.0),
-                                            on_select: move |lbl: String| {
-                                                let mut app = state.write();
-                                                let item = ensure_active_load_mut(&mut app);
-                                                item.bearing_profile = if lbl == "Parabolic" {
-                                                    BearingProfile::Parabolic
-                                                } else {
-                                                    BearingProfile::Cosine
-                                                };
-                                                commit_sim_item_edit(&mut app, &bridge);
-                                            },
-                                        }
-                                    },
-                                    SimLoadKind::Torque => rsx! {
-                                        PopoverSelect {
-                                            id: "sim.torque_coupling".to_owned(),
-                                            label: "Coupling".to_owned(),
-                                            options: vec![
-                                                SelectOption::new("Consistent Couple", "Consistent Couple"),
-                                                SelectOption::new("Rigid RBE2", "Rigid RBE2"),
-                                                SelectOption::new("Distributing RBE3", "Distributing RBE3"),
-                                            ],
-                                            selected: match ld.torque_coupling {
-                                                TorqueCoupling::ConsistentCouple => "Consistent Couple".to_owned(),
-                                                TorqueCoupling::RigidRbe2 => "Rigid RBE2".to_owned(),
-                                                TorqueCoupling::DistributingRbe3 => "Distributing RBE3".to_owned(),
-                                            },
-                                            compact: true,
-                                            preferred_width: Some(220.0),
-                                            on_select: move |lbl: String| {
-                                                let mut app = state.write();
-                                                let item = ensure_active_load_mut(&mut app);
-                                                item.torque_coupling = match lbl.as_str() {
-                                                    "Rigid RBE2" => TorqueCoupling::RigidRbe2,
-                                                    "Distributing RBE3" => TorqueCoupling::DistributingRbe3,
-                                                    _ => TorqueCoupling::ConsistentCouple,
-                                                };
-                                                commit_sim_item_edit(&mut app, &bridge);
-                                            },
-                                        }
-                                    },
-                                    SimLoadKind::RemoteForce => rsx! {
-                                        for (idx_m, m_lbl) in [(0_usize, "Mx"), (1_usize, "My"), (2_usize, "Mz")] {
-                                            UnitExprInput {
-                                                key: "remote-m-{active_ld_idx}-{idx_m}",
-                                                label: m_lbl.to_owned(),
-                                                value: format!("{:.1}", ld.remote_moment_nm[idx_m]),
-                                                unit: "N·m".to_owned(),
-                                                on_input: move |raw: String| {
-                                                    let mut app = state.write();
-                                                    if let Ok(v) = app.eval_inline_expr(
-                                                        &raw,
-                                                        Some(Dimension::DIMENSIONLESS),
-                                                        Unit::Dimensionless,
-                                                    ) {
-                                                        let item = ensure_active_load_mut(&mut app);
-                                                        item.remote_moment_nm[idx_m] = v;
-                                                        commit_sim_item_edit(&mut app, &bridge);
+                                                    let ld_id = load.id;
+                                                    let is_expanded = sim_setup.expanded_load_id == Some(ld_id);
+                                                    let row_id = format!("sim.load.item.{idx}");
+                                                    let row_id_mount = row_id.clone();
+                                                    let row_id_attr = row_id.clone();
+                                                    let eye_id = format!("sim.load.toggle.{idx}");
+                                                    let eye_id_mount = eye_id.clone();
+                                                    let eye_id_attr = eye_id.clone();
+                                                    let rem_id = format!("sim.load.remove.{idx}");
+                                                    let rem_id_mount = rem_id.clone();
+                                                    let rem_id_attr = rem_id.clone();
+                                                    let tgt_lbl = load.target.primary_label();
+                                                    let mag_lbl = format_load_item_summary(load);
+                                                    let summary = if tgt_lbl.is_empty() {
+                                                        format!("{}. {} · {mag_lbl}", idx + 1, load.kind.callout_tag())
+                                                    } else {
+                                                        format!(
+                                                            "{}. {} · {mag_lbl} · {tgt_lbl}",
+                                                            idx + 1,
+                                                            load.kind.callout_tag()
+                                                        )
+                                                    };
+                                                    let row_cls = match (is_expanded, load.enabled) {
+                                                        (true, true) => "sim-layer-row active",
+                                                        (true, false) => "sim-layer-row active is-disabled",
+                                                        (false, true) => "sim-layer-row",
+                                                        (false, false) => "sim-layer-row is-disabled",
+                                                    };
+                                                    rsx! {
+                                                        div {
+                                                            key: "load-row-{ld_id}",
+                                                            class: "sim-layer-node",
+                                                            div {
+                                                                id: "{row_id}",
+                                                                "data-semantic-id": "{row_id_attr}",
+                                                                class: "{row_cls}",
+                                                                onmounted: move |evt| {
+                                                                    register_mounted_node(
+                                                                        mounted_nodes,
+                                                                        state,
+                                                                        row_id_mount.clone(),
+                                                                        evt.data(),
+                                                                    );
+                                                                },
+                                                                onclick: move |_| {
+                                                                    let mut app = state.write();
+                                                                    let _ = app.dispatch_human_action(
+                                                                        &StudioAction::SimSelectLoad { index: idx },
+                                                                    );
+                                                                    sync_bridge(&bridge.read(), &app);
+                                                                },
+                                                                button {
+                                                                    class: "sim-layer-chevron-btn",
+                                                                    title: if is_expanded { "Collapse Load" } else { "Expand Load" },
+                                                                    onclick: move |evt| {
+                                                                        evt.stop_propagation();
+                                                                        let mut app = state.write();
+                                                                        if app.sim_setup.expanded_load_id == Some(ld_id) {
+                                                                            app.sim_setup.expanded_load_id = None;
+                                                                        } else {
+                                                                            let _ = app.dispatch_human_action(
+                                                                                &StudioAction::SimSelectLoad { index: idx },
+                                                                            );
+                                                                            sync_bridge(&bridge.read(), &app);
+                                                                        }
+                                                                    },
+                                                                    if is_expanded { "▾" } else { "▸" }
+                                                                }
+                                                                span { class: "sim-layer-row-label", "{summary}" }
+                                                                div { class: "sim-layer-actions",
+                                                                    button {
+                                                                        id: "{eye_id}",
+                                                                        "data-semantic-id": "{eye_id_attr}",
+                                                                        class: if load.enabled {
+                                                                            "sim-layer-eye-btn"
+                                                                        } else {
+                                                                            "sim-layer-eye-btn is-off"
+                                                                        },
+                                                                        title: if load.enabled { "Disable Load" } else { "Enable Load" },
+                                                                        onmounted: move |evt| {
+                                                                            register_mounted_node(
+                                                                                mounted_nodes,
+                                                                                state,
+                                                                                eye_id_mount.clone(),
+                                                                                evt.data(),
+                                                                            );
+                                                                        },
+                                                                        onclick: move |evt| {
+                                                                            evt.stop_propagation();
+                                                                            let mut app = state.write();
+                                                                            if let Some(item) = app.sim_setup.loads.get_mut(idx) {
+                                                                                item.enabled = !item.enabled;
+                                                                            }
+                                                                            app.sim_setup.sync_items_to_legacy();
+                                                                            app.update_sim_overlay_arrows();
+                                                                            app.bump_sketch_revision();
+                                                                            sync_bridge(&bridge.read(), &app);
+                                                                        },
+                                                                        CadIconSvg {
+                                                                            icon: if load.enabled { CadIcon::Eye } else { CadIcon::EyeOff },
+                                                                            size: 12,
+                                                                        }
+                                                                    }
+                                                                    button {
+                                                                        id: "{rem_id}",
+                                                                        "data-semantic-id": "{rem_id_attr}",
+                                                                        class: "collector-chip-remove",
+                                                                        title: "Remove Load",
+                                                                        onmounted: move |evt| {
+                                                                            register_mounted_node(
+                                                                                mounted_nodes,
+                                                                                state,
+                                                                                rem_id_mount.clone(),
+                                                                                evt.data(),
+                                                                            );
+                                                                        },
+                                                                        onclick: move |evt| {
+                                                                            evt.stop_propagation();
+                                                                            let mut app = state.write();
+                                                                            let _ = app.dispatch_human_action(
+                                                                                &StudioAction::SimRemoveLoad {
+                                                                                    index: Some(idx),
+                                                                                    id: None,
+                                                                                },
+                                                                            );
+                                                                            sync_bridge(&bridge.read(), &app);
+                                                                        },
+                                                                        "×"
+                                                                    }
+                                                                }
+                                                            }
+                                                            if is_expanded {
+                                                                div { class: "sim-layer-children",
+                                                                    {render_sim_load_detail_fields(
+                                                                        state,
+                                                                        bridge,
+                                                                        mounted_nodes,
+                                                                        load_kind_options.clone(),
+                                                                        load_target_options.clone(),
+                                                                        load_dir_options.clone(),
+                                                                        active_sim_collector,
+                                                                        &sim_setup,
+                                                                        idx,
+                                                                        Some(load),
+                                                                    )}
+                                                                }
+                                                            }
+                                                        }
                                                     }
-                                                },
-                                            }
-                                        }
-                                        for (idx_r, r_lbl) in [(0_usize, "Ref X"), (1_usize, "Ref Y"), (2_usize, "Ref Z")] {
-                                            UnitExprInput {
-                                                key: "remote-ref-{active_ld_idx}-{idx_r}",
-                                                label: r_lbl.to_owned(),
-                                                value: format!("{:.1}", ld.ref_point_mm[idx_r]),
-                                                unit: "mm".to_owned(),
-                                                on_input: move |raw: String| {
-                                                    let mut app = state.write();
-                                                    if let Ok(v) = app.eval_inline_expr(
-                                                        &raw,
-                                                        Some(Dimension::LENGTH),
-                                                        Unit::Mm,
-                                                    ) {
-                                                        let item = ensure_active_load_mut(&mut app);
-                                                        item.ref_point_mm[idx_r] = v;
-                                                        commit_sim_item_edit(&mut app, &bridge);
-                                                    }
-                                                },
-                                            }
-                                        }
-                                    },
-                                    SimLoadKind::Centrifugal => rsx! {
-                                        UnitExprInput {
-                                            key: "cent-alpha-{active_ld_idx}",
-                                            label: "Alpha α".to_owned(),
-                                            value: format!("{:.1}", ld.alpha_rad_s2),
-                                            unit: "rad/s²".to_owned(),
-                                            on_input: move |raw: String| {
-                                                let mut app = state.write();
-                                                if let Ok(v) = app.eval_inline_expr(
-                                                    &raw,
-                                                    Some(Dimension::DIMENSIONLESS),
-                                                    Unit::Dimensionless,
-                                                ) {
-                                                    let item = ensure_active_load_mut(&mut app);
-                                                    item.alpha_rad_s2 = v;
-                                                    commit_sim_item_edit(&mut app, &bridge);
                                                 }
-                                            },
+                                            }
                                         }
-                                    },
-                                    _ => rsx! {},
+                                    }
                                 }
                             }
                             if total_mesh_ctrl_count > 0 {
-                                div {
-                                    id: "sim.mesh_controls.count",
-                                    "data-semantic-id": "sim.mesh_controls.count",
-                                    class: "readout-row",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.mesh_controls.count",
-                                            evt.data(),
-                                        );
-                                    },
-                                    span { class: "field-label", "Mesh Refine" }
-                                    span {
-                                        class: "field-value mono",
-                                        "{total_mesh_ctrl_count} active"
+                                div { class: "inspector-card sim-setup-card",
+                                    div {
+                                        id: "sim.mesh_controls.count",
+                                        "data-semantic-id": "sim.mesh_controls.count",
+                                        class: "readout-row",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.mesh_controls.count",
+                                                evt.data(),
+                                            );
+                                        },
+                                        span { class: "field-label", "Mesh Refine" }
+                                        span {
+                                            class: "field-value mono",
+                                            "{total_mesh_ctrl_count} active"
+                                        }
                                     }
                                 }
                             }
@@ -2822,7 +2362,6 @@ pub fn Inspector() -> Element {
                             }
                             if sim_setup.study_kind == SimStudyKind::Elastoplastic {
                                 {sim_elastoplastic_section(state, bridge, &sim_setup)}
-                            }
                             }
                             } else {
                             div { class: "inspector-card sim-setup-card",
@@ -7053,6 +6592,906 @@ fn render_surface_sketch_selector(
                     },
                     "×"
                 }
+            }
+        }
+    }
+}
+
+fn ensure_support_at_mut(app: &mut StudioState, target_idx: usize) -> &mut SimSupportItem {
+    if !app.sim_setup.supports.is_empty() {
+        app.sim_setup.active_support_idx = target_idx.min(app.sim_setup.supports.len() - 1);
+    }
+    let item = ensure_active_support_mut(app);
+    let id = item.id;
+    app.sim_setup.expanded_support_id = Some(id);
+    app.sim_setup.expanded_load_id = None;
+    let idx = app
+        .sim_setup
+        .active_support_idx
+        .min(app.sim_setup.supports.len() - 1);
+    &mut app.sim_setup.supports[idx]
+}
+
+fn ensure_load_at_mut(app: &mut StudioState, target_idx: usize) -> &mut SimLoadItem {
+    if !app.sim_setup.loads.is_empty() {
+        app.sim_setup.active_load_idx = target_idx.min(app.sim_setup.loads.len() - 1);
+    }
+    let item = ensure_active_load_mut(app);
+    let id = item.id;
+    app.sim_setup.expanded_load_id = Some(id);
+    app.sim_setup.expanded_support_id = None;
+    let idx = app
+        .sim_setup
+        .active_load_idx
+        .min(app.sim_setup.loads.len() - 1);
+    &mut app.sim_setup.loads[idx]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sim_support_detail_fields(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    mounted_nodes: LiveMountedNodes,
+    support_kind_options: Vec<SelectOption>,
+    active_sim_collector: Option<SimCollectorTarget>,
+    sim_setup: &SimSetupState,
+    sup_idx: usize,
+    sup_opt: Option<&SimSupportItem>,
+) -> Element {
+    let sup_kind = sup_opt.map_or(SimSupportKind::Fixed, |s| s.kind);
+    let sup_face =
+        sup_opt.map_or_else(|| sim_setup.fixed_set.clone(), |s| s.target.primary_label());
+    let sup_owned = sup_opt.cloned();
+    rsx! {
+        div { class: "field-row",
+            span { class: "field-label", "Support Type" }
+            PopoverSelect {
+                id: "sim.support.kind".to_owned(),
+                label: String::new(),
+                options: support_kind_options,
+                selected: sup_kind.label().to_owned(),
+                compact: true,
+                preferred_width: Some(220.0),
+                on_select: move |label: String| {
+                    if let Some(kind) = SimSupportKind::ALL
+                        .into_iter()
+                        .find(|k| k.label() == label)
+                    {
+                        let mut app = state.write();
+                        let item = ensure_support_at_mut(&mut app, sup_idx);
+                        item.kind = kind;
+                        commit_sim_item_edit(&mut app, &bridge);
+                    }
+                },
+            }
+        }
+        div {
+            id: "sim.fixed_set",
+            "data-semantic-id": "sim.fixed_set",
+            class: if active_sim_collector == Some(SimCollectorTarget::Fixed) {
+                "collector-row active"
+            } else {
+                "collector-row"
+            },
+            onmounted: move |evt| {
+                register_mounted_node(
+                    mounted_nodes,
+                    state,
+                    "sim.fixed_set",
+                    evt.data(),
+                );
+            },
+            onclick: move |_| {
+                let mut app = state.write();
+                if !app.sim_setup.supports.is_empty() {
+                    let idx = sup_idx.min(app.sim_setup.supports.len() - 1);
+                    app.sim_setup.active_support_idx = idx;
+                    app.sim_setup.expanded_support_id = Some(app.sim_setup.supports[idx].id);
+                    app.sim_setup.expanded_load_id = None;
+                }
+                if app.active_sim_collector == Some(SimCollectorTarget::Fixed) {
+                    app.active_sim_collector = None;
+                } else {
+                    app.active_sim_collector = Some(SimCollectorTarget::Fixed);
+                    app.toast = Some((
+                        false,
+                        "Click a 3D face in the viewport to assign Support".to_string(),
+                    ));
+                }
+            },
+            span { class: "field-label", "Fixed Set" }
+            div { class: "collector-chips",
+                if sup_face.trim().is_empty() {
+                    span {
+                        class: "collector-placeholder",
+                        "Click face in viewport..."
+                    }
+                } else {
+                    span { class: "collector-chip",
+                        span { "{sup_face}" }
+                        button {
+                            class: "collector-chip-remove",
+                            title: "Clear Support Target",
+                            onclick: move |evt| {
+                                evt.stop_propagation();
+                                let mut app = state.write();
+                                app.sim_setup.reconcile_legacy_sync();
+                                if app.sim_setup.supports.is_empty() {
+                                    app.sim_setup.fixed_set.clear();
+                                } else {
+                                    let idx = sup_idx.min(app.sim_setup.supports.len() - 1);
+                                    app.sim_setup.active_support_idx = idx;
+                                    app.sim_setup.supports[idx]
+                                        .target
+                                        .set_primary_face(String::new());
+                                    app.sim_setup.sync_items_to_legacy();
+                                }
+                                app.update_sim_overlay_arrows();
+                                app.bump_sketch_revision();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "×"
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref sup) = sup_owned {
+            match sup.kind {
+                SimSupportKind::Pin => rsx! {
+                    div { class: "checkbox-group",
+                        for (dof_idx, dof_lbl, checked) in [
+                            (0_usize, "Radial", sup.radial_fixed),
+                            (1_usize, "Axial", sup.axial_fixed),
+                            (2_usize, "Tangential", sup.tangential_fixed),
+                        ] {
+                            button {
+                                key: "pin-dof-{sup_idx}-{dof_idx}",
+                                class: "checkbox-row",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    let item = ensure_support_at_mut(&mut app, sup_idx);
+                                    match dof_idx {
+                                        0 => item.radial_fixed = !item.radial_fixed,
+                                        1 => item.axial_fixed = !item.axial_fixed,
+                                        _ => item.tangential_fixed = !item.tangential_fixed,
+                                    }
+                                    commit_sim_item_edit(&mut app, &bridge);
+                                },
+                                span {
+                                    class: if checked { "checkbox-box checked" } else { "checkbox-box" },
+                                    if checked { "✓" }
+                                }
+                                span { class: "checkbox-label", "{dof_lbl}" }
+                            }
+                        }
+                    }
+                },
+                SimSupportKind::PrescribedDisplacement => rsx! {
+                    div { class: "checkbox-group",
+                        for (axis_i, axis_lbl) in [(0_usize, "Fix X"), (1_usize, "Fix Y"), (2_usize, "Fix Z")] {
+                            {
+                                let checked = sup.fix_xyz[axis_i];
+                                rsx! {
+                                    button {
+                                        key: "pdisp-fix-{sup_idx}-{axis_i}",
+                                        class: "checkbox-row",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let item = ensure_support_at_mut(&mut app, sup_idx);
+                                            item.fix_xyz[axis_i] = !item.fix_xyz[axis_i];
+                                            commit_sim_item_edit(&mut app, &bridge);
+                                        },
+                                        span {
+                                            class: if checked { "checkbox-box checked" } else { "checkbox-box" },
+                                            if checked { "✓" }
+                                        }
+                                        span { class: "checkbox-label", "{axis_lbl}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (axis_i, axis_lbl) in [(0_usize, "dx"), (1_usize, "dy"), (2_usize, "dz")] {
+                        UnitExprInput {
+                            key: "pdisp-val-{sup_idx}-{axis_i}",
+                            label: axis_lbl.to_owned(),
+                            value: format!("{:.3}", sup.disp_mm[axis_i]),
+                            unit: "mm".to_owned(),
+                            on_input: move |raw: String| {
+                                let mut app = state.write();
+                                if let Ok(v) = app.eval_inline_expr(
+                                    &raw,
+                                    Some(Dimension::LENGTH),
+                                    Unit::Mm,
+                                ) {
+                                    let item = ensure_support_at_mut(&mut app, sup_idx);
+                                    item.disp_mm[axis_i] = v;
+                                    commit_sim_item_edit(&mut app, &bridge);
+                                }
+                            },
+                        }
+                    }
+                },
+                SimSupportKind::ElasticWinkler => rsx! {
+                    UnitExprInput {
+                        key: "winkler-kn-{sup_idx}",
+                        label: "k_n".to_owned(),
+                        value: format!("{:.2}", sup.k_n_n_mm3),
+                        unit: "N/mm³".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::DIMENSIONLESS),
+                                Unit::Dimensionless,
+                            ) && v >= 0.0
+                            {
+                                let item = ensure_support_at_mut(&mut app, sup_idx);
+                                item.k_n_n_mm3 = v;
+                                commit_sim_item_edit(&mut app, &bridge);
+                            }
+                        },
+                    }
+                    UnitExprInput {
+                        label: "k_t".to_owned(),
+                        value: format!("{:.2}", sup.k_t_n_mm3),
+                        unit: "N/mm³".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::DIMENSIONLESS),
+                                Unit::Dimensionless,
+                            ) && v >= 0.0
+                            {
+                                let item = ensure_support_at_mut(&mut app, sup_idx);
+                                item.k_t_n_mm3 = v;
+                                commit_sim_item_edit(&mut app, &bridge);
+                            }
+                        },
+                    }
+                },
+                _ => rsx! {},
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sim_load_detail_fields(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    mounted_nodes: LiveMountedNodes,
+    load_kind_options: Vec<SelectOption>,
+    load_target_options: Vec<SelectOption>,
+    load_dir_options: Vec<SelectOption>,
+    active_sim_collector: Option<SimCollectorTarget>,
+    sim_setup: &SimSetupState,
+    ld_idx: usize,
+    ld_opt: Option<&SimLoadItem>,
+) -> Element {
+    let ld_kind = ld_opt.map_or(sim_setup.load_kind, |l| l.kind);
+    let ld_dir = ld_opt.map_or(sim_setup.load_direction, |l| l.direction);
+    let ld_force = ld_opt.map_or(sim_setup.load_force_n, |l| l.force_n);
+    let ld_press = ld_opt.map_or(sim_setup.load_pressure_mpa, |l| l.pressure_mpa);
+    let ld_torque = ld_opt.map_or(sim_setup.load_torque_nm, |l| l.torque_nm);
+    let ld_target = ld_opt.map_or_else(
+        || {
+            SimTargetRegion::Faces(if sim_setup.load_set.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![sim_setup.load_set.clone()]
+            })
+        },
+        |l| l.target.clone(),
+    );
+    let ld_face = ld_target.primary_label();
+    let ld_target_label = sim_target_kind_label(&ld_target);
+    let show_load_collector = matches!(
+        ld_target,
+        SimTargetRegion::Faces(_)
+            | SimTargetRegion::CircularPatch { .. }
+            | SimTargetRegion::RectPatch { .. }
+    );
+    let load_dir_enabled = matches!(
+        ld_kind,
+        SimLoadKind::DistributedForce | SimLoadKind::PointForce | SimLoadKind::RemoteForce
+    );
+    let load_mag_value =
+        format_active_load_magnitude(ld_kind, ld_dir, ld_force, ld_press, ld_torque, ld_opt);
+    let ld_owned = ld_opt.cloned();
+    rsx! {
+        div { class: "field-row",
+            span { class: "field-label", "Load Type" }
+            PopoverSelect {
+                id: "sim.load_kind".to_owned(),
+                label: String::new(),
+                options: load_kind_options,
+                selected: ld_kind.label().to_owned(),
+                compact: true,
+                preferred_width: Some(220.0),
+                on_select: move |label: String| {
+                    if let Some(kind) = SimLoadKind::ALL
+                        .into_iter()
+                        .find(|k| k.label() == label)
+                    {
+                        let mut app = state.write();
+                        let item = ensure_load_at_mut(&mut app, ld_idx);
+                        item.kind = kind;
+                        if matches!(kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal) {
+                            item.target = SimTargetRegion::AllBodies;
+                        }
+                        commit_sim_item_edit(&mut app, &bridge);
+                    }
+                },
+            }
+        }
+        div { class: "field-row",
+            span { class: "field-label", "Target Region" }
+            PopoverSelect {
+                id: "sim.load_target_kind".to_owned(),
+                label: String::new(),
+                options: load_target_options,
+                selected: ld_target_label.to_owned(),
+                compact: true,
+                preferred_width: Some(220.0),
+                on_select: move |label: String| {
+                    let mut app = state.write();
+                    let (fallback_face, default_center) = default_load_face_and_center(&app);
+                    let item = ensure_load_at_mut(&mut app, ld_idx);
+                    let cur_face = item.target.primary_label();
+                    let host_face = if cur_face.trim().is_empty()
+                        || cur_face == "All Bodies"
+                        || cur_face.starts_with("Point (")
+                    {
+                        fallback_face
+                    } else {
+                        cur_face
+                    };
+                    item.target = match label.as_str() {
+                        "Circular Patch (ØD)" => SimTargetRegion::CircularPatch {
+                            face: host_face,
+                            center_mm: default_center,
+                            diameter_mm: 10.0,
+                        },
+                        "Rect Patch (W×H)" => SimTargetRegion::RectPatch {
+                            face: host_face,
+                            center_mm: default_center,
+                            width_mm: 12.0,
+                            height_mm: 8.0,
+                            tangent_u: [1.0, 0.0, 0.0],
+                        },
+                        "Point [x,y,z]" => SimTargetRegion::Point {
+                            pos_mm: default_center,
+                        },
+                        "All Bodies" => SimTargetRegion::AllBodies,
+                        _ => SimTargetRegion::Faces(if host_face.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![host_face]
+                        }),
+                    };
+                    commit_sim_item_edit(&mut app, &bridge);
+                },
+            }
+        }
+        if show_load_collector {
+            div {
+                id: "sim.load_set",
+                "data-semantic-id": "sim.load_set",
+                class: if active_sim_collector == Some(SimCollectorTarget::Load) {
+                    "collector-row active"
+                } else {
+                    "collector-row"
+                },
+                onmounted: move |evt| {
+                    register_mounted_node(
+                        mounted_nodes,
+                        state,
+                        "sim.load_set",
+                        evt.data(),
+                    );
+                },
+                onclick: move |_| {
+                    let mut app = state.write();
+                    if !app.sim_setup.loads.is_empty() {
+                        let idx = ld_idx.min(app.sim_setup.loads.len() - 1);
+                        app.sim_setup.active_load_idx = idx;
+                        app.sim_setup.expanded_load_id = Some(app.sim_setup.loads[idx].id);
+                        app.sim_setup.expanded_support_id = None;
+                    }
+                    if app.active_sim_collector == Some(SimCollectorTarget::Load) {
+                        app.active_sim_collector = None;
+                    } else {
+                        app.active_sim_collector = Some(SimCollectorTarget::Load);
+                        app.toast = Some((
+                            false,
+                            "Click a 3D face in the viewport to assign Structural Load"
+                                .to_string(),
+                        ));
+                    }
+                },
+                span { class: "field-label", "Load Set" }
+                div { class: "collector-chips",
+                    if ld_face.trim().is_empty() {
+                        span {
+                            class: "collector-placeholder",
+                            "Click face in viewport..."
+                        }
+                    } else {
+                        span { class: "collector-chip",
+                            span { "{ld_face}" }
+                            button {
+                                class: "collector-chip-remove",
+                                title: "Clear Load Target",
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    let mut app = state.write();
+                                    app.sim_setup.reconcile_legacy_sync();
+                                    if app.sim_setup.loads.is_empty() {
+                                        app.sim_setup.load_set.clear();
+                                    } else {
+                                        let idx = ld_idx.min(app.sim_setup.loads.len() - 1);
+                                        app.sim_setup.active_load_idx = idx;
+                                        app.sim_setup.loads[idx]
+                                            .target
+                                            .set_primary_face(String::new());
+                                        app.sim_setup.sync_items_to_legacy();
+                                    }
+                                    app.update_sim_overlay_arrows();
+                                    app.bump_sketch_revision();
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "×"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match &ld_target {
+            SimTargetRegion::CircularPatch {
+                center_mm,
+                diameter_mm,
+                ..
+            } => rsx! {
+                UnitExprInput {
+                    key: "patch-diam-{ld_idx}",
+                    label: "Patch ØD".to_owned(),
+                    value: format!("{diameter_mm:.1}"),
+                    unit: "mm".to_owned(),
+                    on_input: move |raw: String| {
+                        let mut app = state.write();
+                        if let Ok(v) = app.eval_inline_expr(
+                            &raw,
+                            Some(Dimension::LENGTH),
+                            Unit::Mm,
+                        ) && v > 0.0
+                        {
+                            let item = ensure_load_at_mut(&mut app, ld_idx);
+                            if let SimTargetRegion::CircularPatch {
+                                ref mut diameter_mm,
+                                ..
+                            } = item.target
+                            {
+                                *diameter_mm = v;
+                            }
+                            commit_sim_item_edit(&mut app, &bridge);
+                        }
+                    },
+                }
+                for (c_idx, c_lbl) in [(0_usize, "Center X"), (1_usize, "Center Y"), (2_usize, "Center Z")] {
+                    UnitExprInput {
+                        key: "patch-c-{ld_idx}-{c_idx}",
+                        label: c_lbl.to_owned(),
+                        value: format!("{:.1}", center_mm[c_idx]),
+                        unit: "mm".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::LENGTH),
+                                Unit::Mm,
+                            ) {
+                                let item = ensure_load_at_mut(&mut app, ld_idx);
+                                if let SimTargetRegion::CircularPatch {
+                                    ref mut center_mm,
+                                    ..
+                                } = item.target
+                                {
+                                    center_mm[c_idx] = v;
+                                }
+                                commit_sim_item_edit(&mut app, &bridge);
+                            }
+                        },
+                    }
+                }
+            },
+            SimTargetRegion::RectPatch {
+                center_mm,
+                width_mm,
+                height_mm,
+                ..
+            } => rsx! {
+                UnitExprInput {
+                    key: "rpatch-w-{ld_idx}",
+                    label: "Width W".to_owned(),
+                    value: format!("{width_mm:.1}"),
+                    unit: "mm".to_owned(),
+                    on_input: move |raw: String| {
+                        let mut app = state.write();
+                        if let Ok(v) = app.eval_inline_expr(
+                            &raw,
+                            Some(Dimension::LENGTH),
+                            Unit::Mm,
+                        ) && v > 0.0
+                        {
+                            let item = ensure_load_at_mut(&mut app, ld_idx);
+                            if let SimTargetRegion::RectPatch {
+                                ref mut width_mm,
+                                ..
+                            } = item.target
+                            {
+                                *width_mm = v;
+                            }
+                            commit_sim_item_edit(&mut app, &bridge);
+                        }
+                    },
+                }
+                UnitExprInput {
+                    label: "Height H".to_owned(),
+                    value: format!("{height_mm:.1}"),
+                    unit: "mm".to_owned(),
+                    on_input: move |raw: String| {
+                        let mut app = state.write();
+                        if let Ok(v) = app.eval_inline_expr(
+                            &raw,
+                            Some(Dimension::LENGTH),
+                            Unit::Mm,
+                        ) && v > 0.0
+                        {
+                            let item = ensure_load_at_mut(&mut app, ld_idx);
+                            if let SimTargetRegion::RectPatch {
+                                ref mut height_mm,
+                                ..
+                            } = item.target
+                            {
+                                *height_mm = v;
+                            }
+                            commit_sim_item_edit(&mut app, &bridge);
+                        }
+                    },
+                }
+                for (c_idx, c_lbl) in [(0_usize, "Center X"), (1_usize, "Center Y"), (2_usize, "Center Z")] {
+                    UnitExprInput {
+                        key: "rpatch-c-{ld_idx}-{c_idx}",
+                        label: c_lbl.to_owned(),
+                        value: format!("{:.1}", center_mm[c_idx]),
+                        unit: "mm".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::LENGTH),
+                                Unit::Mm,
+                            ) {
+                                let item = ensure_load_at_mut(&mut app, ld_idx);
+                                if let SimTargetRegion::RectPatch {
+                                    ref mut center_mm,
+                                    ..
+                                } = item.target
+                                {
+                                    center_mm[c_idx] = v;
+                                }
+                                commit_sim_item_edit(&mut app, &bridge);
+                            }
+                        },
+                    }
+                }
+            },
+            SimTargetRegion::Point { pos_mm } => rsx! {
+                for (c_idx, c_lbl) in [(0_usize, "Point X"), (1_usize, "Point Y"), (2_usize, "Point Z")] {
+                    UnitExprInput {
+                        key: "pt-pos-{ld_idx}-{c_idx}",
+                        label: c_lbl.to_owned(),
+                        value: format!("{:.1}", pos_mm[c_idx]),
+                        unit: "mm".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::LENGTH),
+                                Unit::Mm,
+                            ) {
+                                let item = ensure_load_at_mut(&mut app, ld_idx);
+                                if let SimTargetRegion::Point { ref mut pos_mm } = item.target {
+                                    pos_mm[c_idx] = v;
+                                }
+                                commit_sim_item_edit(&mut app, &bridge);
+                            }
+                        },
+                    }
+                }
+            },
+            _ => rsx! {},
+        }
+        div { class: "field-row",
+            span { class: "field-label", "Direction" }
+            PopoverSelect {
+                id: "sim.load_direction".to_owned(),
+                label: String::new(),
+                options: load_dir_options,
+                selected: if load_dir_enabled {
+                    ld_dir.label().to_owned()
+                } else {
+                    SimLoadDirection::NormalToFace.label().to_owned()
+                },
+                disabled: !load_dir_enabled,
+                compact: true,
+                preferred_width: Some(220.0),
+                on_select: move |label: String| {
+                    if let Some(dir) = SimLoadDirection::ALL
+                        .into_iter()
+                        .find(|d| d.label() == label)
+                    {
+                        let mut app = state.write();
+                        let item = ensure_load_at_mut(&mut app, ld_idx);
+                        let f = item.force_n;
+                        let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
+                            .sqrt()
+                            .max(1.0);
+                        item.direction = dir;
+                        if let Some(u) = dir.cardinal_unit() {
+                            item.force_n = [u[0] * mag, u[1] * mag, u[2] * mag];
+                        }
+                        commit_sim_item_edit(&mut app, &bridge);
+                    }
+                },
+            }
+        }
+        if load_dir_enabled && ld_dir == SimLoadDirection::CustomVector {
+            UnitExprInput {
+                key: "load-fx-{ld_idx}",
+                label: "Fx".to_owned(),
+                value: format!("{:.1}", ld_force[0]),
+                unit: "N".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_expr(
+                        &raw,
+                        Some(Dimension::FORCE),
+                        Unit::Newton,
+                    ) {
+                        let item = ensure_load_at_mut(&mut app, ld_idx);
+                        item.force_n[0] = v;
+                        commit_sim_item_edit(&mut app, &bridge);
+                    }
+                },
+            }
+            UnitExprInput {
+                label: "Fy".to_owned(),
+                value: format!("{:.1}", ld_force[1]),
+                unit: "N".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_expr(
+                        &raw,
+                        Some(Dimension::FORCE),
+                        Unit::Newton,
+                    ) {
+                        let item = ensure_load_at_mut(&mut app, ld_idx);
+                        item.force_n[1] = v;
+                        commit_sim_item_edit(&mut app, &bridge);
+                    }
+                },
+            }
+            UnitExprInput {
+                id: Some("sim.force_fz".to_owned()),
+                label: "Fz".to_owned(),
+                value: format!("{:.1}", ld_force[2]),
+                unit: "N".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_expr(
+                        &raw,
+                        Some(Dimension::FORCE),
+                        Unit::Newton,
+                    ) {
+                        let item = ensure_load_at_mut(&mut app, ld_idx);
+                        item.force_n[2] = v;
+                        commit_sim_item_edit(&mut app, &bridge);
+                    }
+                },
+            }
+        } else {
+            UnitExprInput {
+                id: Some("sim.force_fz".to_owned()),
+                key: "load-mag-{ld_idx}",
+                label: ld_kind.field_label().to_owned(),
+                value: load_mag_value,
+                unit: ld_kind.unit_label().to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    let (dim, unit) = sim_load_mag_dim_unit(ld_kind);
+                    if let Ok(v) = app.eval_inline_expr(&raw, dim, unit) {
+                        let item = ensure_load_at_mut(&mut app, ld_idx);
+                        apply_active_load_scalar(item, v);
+                        commit_sim_item_edit(&mut app, &bridge);
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    let (dim, unit) = sim_load_mag_dim_unit(ld_kind);
+                    match app.eval_inline_expr(&raw, dim, unit) {
+                        Ok(v) => {
+                            let item = ensure_load_at_mut(&mut app, ld_idx);
+                            apply_active_load_scalar(item, v);
+                            commit_sim_item_edit(&mut app, &bridge);
+                        }
+                        Err(err) => {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
+            }
+        }
+        if let Some(ref ld) = ld_owned {
+            match ld.kind {
+                SimLoadKind::Hydrostatic => rsx! {
+                    UnitExprInput {
+                        key: "hydro-rho-{ld_idx}",
+                        label: "Density ρ".to_owned(),
+                        value: format!("{:.0}", ld.fluid_density_kg_m3),
+                        unit: "kg/m³".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::DIMENSIONLESS),
+                                Unit::Dimensionless,
+                            ) && v >= 0.0
+                            {
+                                let item = ensure_load_at_mut(&mut app, ld_idx);
+                                item.fluid_density_kg_m3 = v;
+                                commit_sim_item_edit(&mut app, &bridge);
+                            }
+                        },
+                    }
+                    div { class: "checkbox-group",
+                        button {
+                            class: "checkbox-row",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                let item = ensure_load_at_mut(&mut app, ld_idx);
+                                item.compressive_only = !item.compressive_only;
+                                commit_sim_item_edit(&mut app, &bridge);
+                            },
+                            span {
+                                class: if ld.compressive_only { "checkbox-box checked" } else { "checkbox-box" },
+                                if ld.compressive_only { "✓" }
+                            }
+                            span { class: "checkbox-label", "Compressive Only" }
+                        }
+                    }
+                },
+                SimLoadKind::Bearing => rsx! {
+                    PopoverSelect {
+                        id: "sim.bearing_profile".to_owned(),
+                        label: "Profile".to_owned(),
+                        options: vec![
+                            SelectOption::new("Cosine", "Cosine"),
+                            SelectOption::new("Parabolic", "Parabolic"),
+                        ],
+                        selected: match ld.bearing_profile {
+                            BearingProfile::Parabolic => "Parabolic".to_owned(),
+                            _ => "Cosine".to_owned(),
+                        },
+                        compact: true,
+                        preferred_width: Some(220.0),
+                        on_select: move |lbl: String| {
+                            let mut app = state.write();
+                            let item = ensure_load_at_mut(&mut app, ld_idx);
+                            item.bearing_profile = if lbl == "Parabolic" {
+                                BearingProfile::Parabolic
+                            } else {
+                                BearingProfile::Cosine
+                            };
+                            commit_sim_item_edit(&mut app, &bridge);
+                        },
+                    }
+                },
+                SimLoadKind::Torque => rsx! {
+                    PopoverSelect {
+                        id: "sim.torque_coupling".to_owned(),
+                        label: "Coupling".to_owned(),
+                        options: vec![
+                            SelectOption::new("Consistent Couple", "Consistent Couple"),
+                            SelectOption::new("Rigid RBE2", "Rigid RBE2"),
+                            SelectOption::new("Distributing RBE3", "Distributing RBE3"),
+                        ],
+                        selected: match ld.torque_coupling {
+                            TorqueCoupling::ConsistentCouple => "Consistent Couple".to_owned(),
+                            TorqueCoupling::RigidRbe2 => "Rigid RBE2".to_owned(),
+                            TorqueCoupling::DistributingRbe3 => "Distributing RBE3".to_owned(),
+                        },
+                        compact: true,
+                        preferred_width: Some(220.0),
+                        on_select: move |lbl: String| {
+                            let mut app = state.write();
+                            let item = ensure_load_at_mut(&mut app, ld_idx);
+                            item.torque_coupling = match lbl.as_str() {
+                                "Rigid RBE2" => TorqueCoupling::RigidRbe2,
+                                "Distributing RBE3" => TorqueCoupling::DistributingRbe3,
+                                _ => TorqueCoupling::ConsistentCouple,
+                            };
+                            commit_sim_item_edit(&mut app, &bridge);
+                        },
+                    }
+                },
+                SimLoadKind::RemoteForce => rsx! {
+                    for (idx_m, m_lbl) in [(0_usize, "Mx"), (1_usize, "My"), (2_usize, "Mz")] {
+                        UnitExprInput {
+                            key: "remote-m-{ld_idx}-{idx_m}",
+                            label: m_lbl.to_owned(),
+                            value: format!("{:.1}", ld.remote_moment_nm[idx_m]),
+                            unit: "N·m".to_owned(),
+                            on_input: move |raw: String| {
+                                let mut app = state.write();
+                                if let Ok(v) = app.eval_inline_expr(
+                                    &raw,
+                                    Some(Dimension::DIMENSIONLESS),
+                                    Unit::Dimensionless,
+                                ) {
+                                    let item = ensure_load_at_mut(&mut app, ld_idx);
+                                    item.remote_moment_nm[idx_m] = v;
+                                    commit_sim_item_edit(&mut app, &bridge);
+                                }
+                            },
+                        }
+                    }
+                    for (idx_r, r_lbl) in [(0_usize, "Ref X"), (1_usize, "Ref Y"), (2_usize, "Ref Z")] {
+                        UnitExprInput {
+                            key: "remote-ref-{ld_idx}-{idx_r}",
+                            label: r_lbl.to_owned(),
+                            value: format!("{:.1}", ld.ref_point_mm[idx_r]),
+                            unit: "mm".to_owned(),
+                            on_input: move |raw: String| {
+                                let mut app = state.write();
+                                if let Ok(v) = app.eval_inline_expr(
+                                    &raw,
+                                    Some(Dimension::LENGTH),
+                                    Unit::Mm,
+                                ) {
+                                    let item = ensure_load_at_mut(&mut app, ld_idx);
+                                    item.ref_point_mm[idx_r] = v;
+                                    commit_sim_item_edit(&mut app, &bridge);
+                                }
+                            },
+                        }
+                    }
+                },
+                SimLoadKind::Centrifugal => rsx! {
+                    UnitExprInput {
+                        key: "cent-alpha-{ld_idx}",
+                        label: "Alpha α".to_owned(),
+                        value: format!("{:.1}", ld.alpha_rad_s2),
+                        unit: "rad/s²".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::DIMENSIONLESS),
+                                Unit::Dimensionless,
+                            ) {
+                                let item = ensure_load_at_mut(&mut app, ld_idx);
+                                item.alpha_rad_s2 = v;
+                                commit_sim_item_edit(&mut app, &bridge);
+                            }
+                        },
+                    }
+                },
+                _ => rsx! {},
             }
         }
     }

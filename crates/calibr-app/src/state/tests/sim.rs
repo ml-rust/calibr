@@ -1497,3 +1497,177 @@ fn fea_f3_through_f6_studies_solve_with_real_solvers_and_populate_post_state()
     assert_eq!(state.sim_setup.plot_mode, FeaPlotMode::VonMises);
     Ok(())
 }
+
+#[test]
+fn multi_body_per_body_materials_solve_with_distinct_stiffness() -> Result<(), AppError> {
+    use crate::state::SimBodyMaterial;
+
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Bracket\"\n",
+        "body 2 \"Connector\"\n",
+        "feature 1 box \"BracketBox\" body=1 {\n",
+        "    origin = [0 mm, 0 mm, 0 mm]\n",
+        "    width = 30 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 box \"ConnectorBox\" body=2 {\n",
+        "    origin = [30 mm, 0 mm, 0 mm]\n",
+        "    width = 30 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+    );
+
+    let setup_two_body = || -> Result<StudioState, AppError> {
+        let mut state = StudioState::blank();
+        state.history.doc = CstDocument::parse(src)?;
+        let _ = state.evaluate_and_sync_scene()?;
+        state.sim_set_fixed_support(Some("X-min"), None)?;
+        state.sim_set_load(Some([0.0, 0.0, -500.0]), Some("X-max"), None)?;
+        state.sim_setup.plot_mode = FeaPlotMode::Displacement;
+        Ok(state)
+    };
+
+    let max_body_disp = |state: &StudioState| -> f32 {
+        state
+            .scene
+            .bodies
+            .values()
+            .filter_map(|b| b.vertex_scalars.as_ref())
+            .flat_map(|s| s.iter().copied())
+            .fold(0.0_f32, f32::max)
+    };
+
+    // 1. Uniform Aluminum 6061-T6 across both bodies.
+    let mut uniform_al = setup_two_body()?;
+    let _ = uniform_al.run_live_fea()?;
+    let disp_uniform_al = max_body_disp(&uniform_al);
+    assert!(
+        disp_uniform_al.is_finite() && disp_uniform_al > 0.0,
+        "uniform Aluminum displacement must be positive, got {disp_uniform_al}"
+    );
+    assert!(
+        uniform_al
+            .sim_setup
+            .reaction_balance_residual_n
+            .is_some_and(|r| r < 0.05),
+        "multi-body tied solve must satisfy static force equilibrium, residual={:?}",
+        uniform_al.sim_setup.reaction_balance_residual_n
+    );
+
+    // 2. Mixed materials: Body 1 = Aluminum 6061-T6, Body 2 = ABS (FDM Printed) via body_materials.
+    let mut mixed_state = setup_two_body()?;
+    let abs_mat = SimBodyMaterial::from_slug("abs_fdm")
+        .ok_or_else(|| AppError::Cli("missing abs_fdm preset".to_owned()))?;
+    mixed_state
+        .sim_setup
+        .body_materials
+        .insert(BodyId(2), abs_mat);
+    let _ = mixed_state.run_live_fea()?;
+    let disp_mixed = max_body_disp(&mixed_state);
+    assert!(
+        disp_mixed > disp_uniform_al * 3.0,
+        "assigning softer ABS to Body 2 must yield significantly larger displacement ({disp_mixed}) than uniform Aluminum ({disp_uniform_al})"
+    );
+    assert!(
+        mixed_state
+            .sim_setup
+            .reaction_balance_residual_n
+            .is_some_and(|r| r < 0.05),
+        "mixed-material solve must satisfy force equilibrium, residual={:?}",
+        mixed_state.sim_setup.reaction_balance_residual_n
+    );
+
+    // 3. Stiffer Body 2: Steel 1045 via body_materials lowers displacement vs uniform Aluminum.
+    let mut stiff_state = setup_two_body()?;
+    let steel_mat = SimBodyMaterial::from_slug("steel_1045")
+        .ok_or_else(|| AppError::Cli("missing steel_1045 preset".to_owned()))?;
+    stiff_state
+        .sim_setup
+        .body_materials
+        .insert(BodyId(2), steel_mat);
+    let _ = stiff_state.run_live_fea()?;
+    let disp_stiff = max_body_disp(&stiff_state);
+    assert!(
+        disp_stiff < disp_uniform_al * 0.9,
+        "assigning stiffer Steel 1045 to Body 2 must reduce displacement ({disp_stiff}) below uniform Aluminum ({disp_uniform_al})"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn sim_tree_expand_collapse_and_per_body_material_sync() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // Support add expands that support and collapses any expanded load.
+    let add_sup: StudioAction = serde_json::from_value(serde_json::json!({
+        "action": "sim_add_support",
+        "kind": "fixed",
+        "face_set": "X-min"
+    }))
+    .map_err(|e| AppError::Cli(e.to_string()))?;
+    state.dispatch_action(&add_sup)?;
+    assert_eq!(
+        state.sim_setup.expanded_support_id,
+        Some(state.sim_setup.supports[0].id)
+    );
+    assert_eq!(state.sim_setup.expanded_load_id, None);
+
+    // Load add expands that load and auto-collapses the active support.
+    let add_ld: StudioAction = serde_json::from_value(serde_json::json!({
+        "action": "sim_add_load",
+        "kind": "distributed_force",
+        "face_set": "X-max",
+        "force_n": [0.0, 0.0, -500.0]
+    }))
+    .map_err(|e| AppError::Cli(e.to_string()))?;
+    state.dispatch_action(&add_ld)?;
+    assert_eq!(
+        state.sim_setup.expanded_load_id,
+        Some(state.sim_setup.loads[0].id)
+    );
+    assert_eq!(state.sim_setup.expanded_support_id, None);
+
+    // Selecting support again expands support and collapses load.
+    state.dispatch_action(&StudioAction::SimSelectSupport { index: 0 })?;
+    assert_eq!(
+        state.sim_setup.expanded_support_id,
+        Some(state.sim_setup.supports[0].id)
+    );
+    assert_eq!(state.sim_setup.expanded_load_id, None);
+
+    // Per-body material assignment to Body 2 preserves primary material fields for Body 1.
+    state.sim_setup.material_modal_target_body = Some(BodyId(2));
+    state.dispatch_action(&StudioAction::SimApplyMaterial {
+        slug: "abs_fdm".to_owned(),
+    })?;
+    assert_eq!(state.sim_setup.material_modal_target_body, None);
+    assert_eq!(state.sim_setup.material_id, "al_6061_t6");
+    assert_eq!(
+        state
+            .sim_setup
+            .effective_material_for_body(BodyId(2))
+            .material_id,
+        "abs_fdm"
+    );
+
+    // Applying with target_body = None (single-body/AXP compatibility) syncs primary fields.
+    state.dispatch_action(&StudioAction::SimApplyMaterial {
+        slug: "steel_1045".to_owned(),
+    })?;
+    assert_eq!(state.sim_setup.material_id, "steel_1045");
+    assert_eq!(
+        state
+            .sim_setup
+            .effective_material_for_body(BodyId(1))
+            .material_id,
+        "steel_1045"
+    );
+    Ok(())
+}

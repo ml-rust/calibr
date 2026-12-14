@@ -11,6 +11,18 @@ use crate::error::{cross3, dot3, norm_sq3, norm3, sub3};
 /// Maximum number of representative overhang triangle centroids retained per body for 3D overlays.
 const MAX_OVERHANG_CENTROIDS: usize = 256;
 
+const fn default_bed_size_xy_mm() -> [f64; 2] {
+    [250.0, 250.0]
+}
+
+const fn default_max_z_mm() -> f64 {
+    250.0
+}
+
+const fn default_min_wall_thickness_mm() -> f64 {
+    0.8
+}
+
 /// Configuration thresholds for 3D print pre-flight geometric verification.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PrintPreflightConfig {
@@ -26,6 +38,15 @@ pub struct PrintPreflightConfig {
     pub bed_contact_tol_mm: f64,
     /// Maximum surface proximity in millimeters for two bodies to belong to the same connected component (default `0.1`).
     pub island_contact_tol_mm: f64,
+    /// Build plate footprint `[X, Y]` dimensions in millimeters (default `[250.0, 250.0]`).
+    #[serde(default = "default_bed_size_xy_mm")]
+    pub bed_size_xy_mm: [f64; 2],
+    /// Maximum printable build height along `+Z` above `build_plate_z_mm` in millimeters (default `250.0`).
+    #[serde(default = "default_max_z_mm")]
+    pub max_z_mm: f64,
+    /// Minimum printable wall thickness in millimeters checked via inward opposite-normal ray casting (default `0.8`).
+    #[serde(default = "default_min_wall_thickness_mm")]
+    pub min_wall_thickness_mm: f64,
 }
 
 impl Default for PrintPreflightConfig {
@@ -36,6 +57,9 @@ impl Default for PrintPreflightConfig {
             build_plate_z_mm: 0.0,
             bed_contact_tol_mm: 0.1,
             island_contact_tol_mm: 0.1,
+            bed_size_xy_mm: default_bed_size_xy_mm(),
+            max_z_mm: default_max_z_mm(),
+            min_wall_thickness_mm: default_min_wall_thickness_mm(),
         }
     }
 }
@@ -88,12 +112,22 @@ pub struct BodyPreflightFinding {
     pub open_boundary_edge_count: usize,
     /// Vertical `Z` shift (`build_plate_z_mm - min_z_mm`) to drop a floating body to the build plate, or `0.0`.
     pub drop_to_bed_dz_mm: f64,
+    /// `true` when this body's dimensions exceed `[bed_size_xy_mm[0], bed_size_xy_mm[1], max_z_mm]`.
+    pub exceeds_build_volume: bool,
+    /// Excess dimensions `[over_x_mm, over_y_mm, over_z_mm]` beyond the build volume (`0.0` when within bounds).
+    pub exceeded_dimensions_mm: [f64; 3],
+    /// Count of surface triangles whose inward opposite-wall distance is below `min_wall_thickness_mm`.
+    pub thin_wall_triangle_count: usize,
+    /// Minimum measured wall thickness in millimeters across thin-wall hits on this body.
+    pub min_measured_wall_mm: Option<f64>,
+    /// Representative 3D centroids (capped at 256) of flagged thin-wall triangles in millimeters.
+    pub thin_wall_centroids_mm: Vec<[f64; 3]>,
 }
 
 /// Complete scene-wide 3D print pre-flight verification report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintPreflightReport {
-    /// `true` iff zero floating bodies, zero disconnected islands, zero open surfaces, and zero overhang triangles.
+    /// `true` iff all grounding, island, open-surface, overhang, build-volume, and thin-wall checks pass.
     pub ready_to_print: bool,
     /// Per-body pre-flight findings in deterministic input order.
     pub bodies: Vec<BodyPreflightFinding>,
@@ -107,6 +141,16 @@ pub struct PrintPreflightReport {
     pub total_overhang_triangles: usize,
     /// Total surface area of flagged overhang triangles in `mm^2` across all bodies.
     pub total_overhang_area_mm2: f64,
+    /// Count of individual bodies exceeding the configured build volume.
+    pub build_volume_exceeded_count: usize,
+    /// `true` when the combined scene bounding box exceeds the configured build volume.
+    pub scene_exceeds_build_volume: bool,
+    /// Combined scene excess dimensions `[over_x_mm, over_y_mm, over_z_mm]` beyond the build volume.
+    pub scene_exceeded_dimensions_mm: [f64; 3],
+    /// Total count of flagged thin-wall triangles across all bodies.
+    pub total_thin_wall_triangles: usize,
+    /// Minimum measured wall thickness in millimeters across all thin-wall hits.
+    pub min_wall_thickness_mm: Option<f64>,
 }
 
 /// Runs deterministic 3D print pre-flight verification across all `inputs` under `config`.
@@ -140,12 +184,36 @@ pub fn analyze_print_preflight(
         } else {
             0.1
         };
+    let bed_x = if config.bed_size_xy_mm[0].is_finite() && config.bed_size_xy_mm[0] > 0.0 {
+        config.bed_size_xy_mm[0]
+    } else {
+        250.0
+    };
+    let bed_y = if config.bed_size_xy_mm[1].is_finite() && config.bed_size_xy_mm[1] > 0.0 {
+        config.bed_size_xy_mm[1]
+    } else {
+        250.0
+    };
+    let max_z_limit = if config.max_z_mm.is_finite() && config.max_z_mm > 0.0 {
+        config.max_z_mm
+    } else {
+        250.0
+    };
+    let min_wall_limit =
+        if config.min_wall_thickness_mm.is_finite() && config.min_wall_thickness_mm >= 0.0 {
+            config.min_wall_thickness_mm
+        } else {
+            0.8
+        };
 
     let n = inputs.len();
     let mut findings = Vec::with_capacity(n);
     let mut body_volumes = Vec::with_capacity(n);
     let mut body_areas = Vec::with_capacity(n);
     let mut body_has_verts = Vec::with_capacity(n);
+    let mut scene_min = [f64::INFINITY; 3];
+    let mut scene_max = [f64::NEG_INFINITY; 3];
+    let mut any_scene_verts = false;
 
     for input in inputs {
         let (has_verts, bbox_min_mm, bbox_max_mm) = compute_aabb(input.positions, build_plate_z);
@@ -206,6 +274,33 @@ pub fn analyze_print_preflight(
             * (bbox_max_mm[1] - bbox_min_mm[1]).max(0.0)
             * (bbox_max_mm[2] - bbox_min_mm[2]).max(0.0);
 
+        if has_verts {
+            any_scene_verts = true;
+            for k in 0..3 {
+                scene_min[k] = scene_min[k].min(bbox_min_mm[k]);
+                scene_max[k] = scene_max[k].max(bbox_max_mm[k]);
+            }
+        }
+        let exceeded_dimensions_mm = if has_verts {
+            compute_build_volume_excess(
+                bbox_min_mm,
+                bbox_max_mm,
+                build_plate_z,
+                [bed_x, bed_y],
+                max_z_limit,
+            )
+        } else {
+            [0.0; 3]
+        };
+        let exceeds_build_volume = exceeded_dimensions_mm.iter().any(|&v| v > 0.0);
+
+        let (thin_wall_triangle_count, min_measured_wall_mm, thin_wall_centroids_mm) =
+            if !is_open_surface && min_wall_limit > 0.0 {
+                detect_thin_walls(input.positions, input.indices, min_wall_limit)
+            } else {
+                (0, None, Vec::new())
+            };
+
         body_volumes.push(bbox_vol);
         body_areas.push(total_area);
         body_has_verts.push(has_verts);
@@ -225,6 +320,11 @@ pub fn analyze_print_preflight(
             is_open_surface,
             open_boundary_edge_count: input.open_boundary_edge_count,
             drop_to_bed_dz_mm,
+            exceeds_build_volume,
+            exceeded_dimensions_mm,
+            thin_wall_triangle_count,
+            min_measured_wall_mm,
+            thin_wall_centroids_mm,
         });
     }
 
@@ -303,10 +403,32 @@ pub fn analyze_print_preflight(
     let open_surface_count = findings.iter().filter(|f| f.is_open_surface).count();
     let total_overhang_triangles: usize = findings.iter().map(|f| f.overhang_triangle_count).sum();
     let total_overhang_area_mm2: f64 = findings.iter().map(|f| f.overhang_area_mm2).sum();
+    let build_volume_exceeded_count = findings.iter().filter(|f| f.exceeds_build_volume).count();
+    let scene_exceeded_dimensions_mm = if any_scene_verts {
+        compute_build_volume_excess(
+            scene_min,
+            scene_max,
+            build_plate_z,
+            [bed_x, bed_y],
+            max_z_limit,
+        )
+    } else {
+        [0.0; 3]
+    };
+    let scene_exceeds_build_volume = scene_exceeded_dimensions_mm.iter().any(|&v| v > 0.0);
+    let total_thin_wall_triangles: usize =
+        findings.iter().map(|f| f.thin_wall_triangle_count).sum();
+    let min_wall_thickness_mm = findings
+        .iter()
+        .filter_map(|f| f.min_measured_wall_mm)
+        .reduce(f64::min);
     let ready_to_print = floating_body_count == 0
         && disconnected_island_count == 0
         && open_surface_count == 0
-        && total_overhang_triangles == 0;
+        && total_overhang_triangles == 0
+        && build_volume_exceeded_count == 0
+        && !scene_exceeds_build_volume
+        && total_thin_wall_triangles == 0;
 
     PrintPreflightReport {
         ready_to_print,
@@ -316,7 +438,181 @@ pub fn analyze_print_preflight(
         open_surface_count,
         total_overhang_triangles,
         total_overhang_area_mm2,
+        build_volume_exceeded_count,
+        scene_exceeds_build_volume,
+        scene_exceeded_dimensions_mm,
+        total_thin_wall_triangles,
+        min_wall_thickness_mm,
     }
+}
+
+fn compute_build_volume_excess(
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    build_plate_z: f64,
+    bed_xy: [f64; 2],
+    max_z: f64,
+) -> [f64; 3] {
+    let dx = (bmax[0] - bmin[0]).max(0.0);
+    let dy = (bmax[1] - bmin[1]).max(0.0);
+    let dz = (bmax[2] - build_plate_z).max(bmax[2] - bmin[2]).max(0.0);
+    let tol = 1e-6;
+    [
+        if dx > bed_xy[0] + tol {
+            dx - bed_xy[0]
+        } else {
+            0.0
+        },
+        if dy > bed_xy[1] + tol {
+            dy - bed_xy[1]
+        } else {
+            0.0
+        },
+        if dz > max_z + tol { dz - max_z } else { 0.0 },
+    ]
+}
+
+struct ThinWallTri {
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+    normal: [f64; 3],
+    centroid: [f64; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+}
+
+fn detect_thin_walls(
+    positions: &[[f64; 3]],
+    indices: &[[u32; 3]],
+    min_wall_mm: f64,
+) -> (usize, Option<f64>, Vec<[f64; 3]>) {
+    let mut tris = Vec::with_capacity(indices.len());
+    for &[i0, i1, i2] in indices {
+        let (Some(&v0), Some(&v1), Some(&v2)) = (
+            positions.get(i0 as usize),
+            positions.get(i1 as usize),
+            positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        if !(is_finite_vec3(v0) && is_finite_vec3(v1) && is_finite_vec3(v2)) {
+            continue;
+        }
+        let n_raw = cross3(sub3(v1, v0), sub3(v2, v0));
+        let n_len = norm3(n_raw);
+        if !n_len.is_finite() || n_len <= 1e-12 {
+            continue;
+        }
+        let inv = n_len.recip();
+        let normal = [n_raw[0] * inv, n_raw[1] * inv, n_raw[2] * inv];
+        let centroid = [
+            (v0[0] + v1[0] + v2[0]) / 3.0,
+            (v0[1] + v1[1] + v2[1]) / 3.0,
+            (v0[2] + v1[2] + v2[2]) / 3.0,
+        ];
+        let bmin = [
+            v0[0].min(v1[0]).min(v2[0]),
+            v0[1].min(v1[1]).min(v2[1]),
+            v0[2].min(v1[2]).min(v2[2]),
+        ];
+        let bmax = [
+            v0[0].max(v1[0]).max(v2[0]),
+            v0[1].max(v1[1]).max(v2[1]),
+            v0[2].max(v1[2]).max(v2[2]),
+        ];
+        tris.push(ThinWallTri {
+            v0,
+            v1,
+            v2,
+            normal,
+            centroid,
+            bmin,
+            bmax,
+        });
+    }
+
+    let mut count = 0_usize;
+    let mut min_dist: Option<f64> = None;
+    let mut centroids = Vec::new();
+    let eps = 1e-5;
+
+    for (i, ti) in tris.iter().enumerate() {
+        let dir = [-ti.normal[0], -ti.normal[1], -ti.normal[2]];
+        let end = [
+            ti.centroid[0] + dir[0] * min_wall_mm,
+            ti.centroid[1] + dir[1] * min_wall_mm,
+            ti.centroid[2] + dir[2] * min_wall_mm,
+        ];
+        let ray_min = [
+            ti.centroid[0].min(end[0]) - eps,
+            ti.centroid[1].min(end[1]) - eps,
+            ti.centroid[2].min(end[2]) - eps,
+        ];
+        let ray_max = [
+            ti.centroid[0].max(end[0]) + eps,
+            ti.centroid[1].max(end[1]) + eps,
+            ti.centroid[2].max(end[2]) + eps,
+        ];
+
+        let mut best_t: Option<f64> = None;
+        for (j, tj) in tris.iter().enumerate() {
+            if i == j || dot3(ti.normal, tj.normal) > -0.5 {
+                continue;
+            }
+            if !aabbs_within_tol(ray_min, ray_max, tj.bmin, tj.bmax, eps) {
+                continue;
+            }
+            if let Some(t) = ray_triangle_hit(ti.centroid, dir, tj.v0, tj.v1, tj.v2)
+                && t > 1e-6
+                && t < min_wall_mm - 1e-6
+                && best_t.is_none_or(|prev| t < prev)
+            {
+                best_t = Some(t);
+            }
+        }
+
+        if let Some(t) = best_t {
+            count += 1;
+            min_dist = Some(min_dist.map_or(t, |m| m.min(t)));
+            centroids.push(ti.centroid);
+        }
+    }
+
+    (
+        count,
+        min_dist,
+        downsample_centroids(centroids, MAX_OVERHANG_CENTROIDS),
+    )
+}
+
+fn ray_triangle_hit(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+) -> Option<f64> {
+    let e1 = sub3(v1, v0);
+    let e2 = sub3(v2, v0);
+    let h = cross3(dir, e2);
+    let a = dot3(e1, h);
+    if !a.is_finite() || a.abs() <= 1e-12 {
+        return None;
+    }
+    let f = a.recip();
+    let s = sub3(origin, v0);
+    let u = f * dot3(s, h);
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+        return None;
+    }
+    let q = cross3(s, e1);
+    let v = f * dot3(dir, q);
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+        return None;
+    }
+    let t = f * dot3(e2, q);
+    (t.is_finite() && t > 1e-6).then_some(t)
 }
 
 #[inline]
@@ -839,5 +1135,80 @@ mod tests {
         assert_eq!(report.open_surface_count, 1);
         assert!(report.bodies[0].is_open_surface);
         assert_eq!(report.bodies[0].open_boundary_edge_count, 4);
+    }
+
+    #[test]
+    fn build_volume_overflow_reports_violating_dimensions() {
+        let (pos, idx) = make_box_mesh([0.0, 0.0, 0.0], [280.0, 260.0, 300.0]);
+        let cfg = PrintPreflightConfig {
+            bed_size_xy_mm: [250.0, 220.0],
+            max_z_mm: 240.0,
+            ..PrintPreflightConfig::default()
+        };
+        let report = analyze_print_preflight(
+            &[PrintBodyInput {
+                body_id: BodyId(10),
+                name: "OversizedPart",
+                positions: &pos,
+                indices: &idx,
+                is_open_surface: false,
+                open_boundary_edge_count: 0,
+            }],
+            &cfg,
+        );
+        assert!(!report.ready_to_print);
+        assert_eq!(report.build_volume_exceeded_count, 1);
+        assert!(report.scene_exceeds_build_volume);
+        assert!((report.scene_exceeded_dimensions_mm[0] - 30.0).abs() < 1e-6);
+        assert!((report.scene_exceeded_dimensions_mm[1] - 40.0).abs() < 1e-6);
+        assert!((report.scene_exceeded_dimensions_mm[2] - 60.0).abs() < 1e-6);
+        assert!(report.bodies[0].exceeds_build_volume);
+        assert!((report.bodies[0].exceeded_dimensions_mm[0] - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn thin_wall_detection_flags_sub_threshold_wall_and_passes_thick_wall() {
+        let (thin_pos, thin_idx) = make_box_mesh([0.0, 0.0, 0.0], [20.0, 0.4, 20.0]);
+        let cfg = PrintPreflightConfig {
+            min_wall_thickness_mm: 0.8,
+            ..PrintPreflightConfig::default()
+        };
+        let thin_report = analyze_print_preflight(
+            &[PrintBodyInput {
+                body_id: BodyId(11),
+                name: "ThinWall",
+                positions: &thin_pos,
+                indices: &thin_idx,
+                is_open_surface: false,
+                open_boundary_edge_count: 0,
+            }],
+            &cfg,
+        );
+        assert!(!thin_report.ready_to_print);
+        assert!(thin_report.total_thin_wall_triangles >= 2);
+        assert!(
+            thin_report
+                .min_wall_thickness_mm
+                .is_some_and(|w| (w - 0.4).abs() < 1e-6),
+            "expected measured thin wall ~0.4 mm, got {:?}",
+            thin_report.min_wall_thickness_mm
+        );
+        assert!(!thin_report.bodies[0].thin_wall_centroids_mm.is_empty());
+
+        let (thick_pos, thick_idx) = make_box_mesh([0.0, 0.0, 0.0], [20.0, 4.0, 20.0]);
+        let thick_report = analyze_print_preflight(
+            &[PrintBodyInput {
+                body_id: BodyId(12),
+                name: "ThickWall",
+                positions: &thick_pos,
+                indices: &thick_idx,
+                is_open_surface: false,
+                open_boundary_edge_count: 0,
+            }],
+            &cfg,
+        );
+        assert!(thick_report.ready_to_print);
+        assert_eq!(thick_report.total_thin_wall_triangles, 0);
+        assert_eq!(thick_report.min_wall_thickness_mm, None);
     }
 }

@@ -226,13 +226,13 @@ textarea {
 .inspector-scroll {
   flex: 1;
   min-height: 0;
-  overflow-y: scroll;
+  overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) var(--bg-input);
-  padding: 8px;
+  padding: 6px 6px 10px 6px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 /* Bottom Status Bar (28px) */

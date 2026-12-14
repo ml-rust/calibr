@@ -158,6 +158,12 @@ pub fn Inspector() -> Element {
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
+    let scroll_cls = if matches!(panel, InspectorPanel::SimSetup) {
+        "inspector-scroll sim-inspector-scroll"
+    } else {
+        "inspector-scroll"
+    };
+
     rsx! {
         aside { class: "right-inspector",
             div { class: "inspector-header",
@@ -178,7 +184,7 @@ pub fn Inspector() -> Element {
                 }
             }
 
-            div { class: "inspector-scroll",
+            div { class: "{scroll_cls}",
                 match panel {
                     InspectorPanel::FeatureEdit { fields, mode_chips, .. } => rsx! {
                         div { class: "inspector-card",

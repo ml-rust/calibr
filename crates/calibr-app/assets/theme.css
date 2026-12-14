@@ -731,41 +731,46 @@
 }
 
 /* Compact SimSetup Inspector Layout */
+.sim-inspector-scroll {
+  gap: 3px;
+  padding: 4px 6px 8px 6px;
+}
+
 .sim-setup-card {
   flex-shrink: 0;
   gap: 1px;
-  padding: 3px 4px;
+  padding: 2px 4px;
 }
 
 .sim-setup-card .field-row {
   padding: 0 4px;
-  min-height: 1.7rem;
+  min-height: 1.55rem;
 }
 
 .sim-setup-card .readout-row {
   padding: 0 2px;
-  min-height: 1.3rem;
+  min-height: 1.2rem;
 }
 
 .sim-setup-card .readout-row .field-label,
 .sim-setup-card .readout-row .field-value {
-  font-size: 1.08rem;
+  font-size: 1.05rem;
 }
 
 .sim-setup-card .unit-expr-row,
 .sim-setup-card .popover-select-row {
   padding: 0 4px;
-  min-height: 1.7rem;
+  min-height: 1.55rem;
 }
 
 .sim-setup-card .unit-expr-input,
 .sim-setup-card .popover-select-trigger {
-  height: 1.7rem;
-  font-size: 1.08rem;
+  height: 1.55rem;
+  font-size: 1.06rem;
 }
 
 .sim-setup-card .collector-row {
-  min-height: 1.8rem;
+  min-height: 1.65rem;
   padding: 1px 4px;
 }
 
@@ -774,9 +779,9 @@
 }
 
 .sim-setup-card .seg-btn {
-  height: 1.6rem;
+  height: 1.48rem;
   padding: 0 4px;
-  font-size: 1.05rem;
+  font-size: 1.04rem;
 }
 
 .sim-setup-card .checkbox-group {
@@ -788,7 +793,7 @@
 .sim-setup-card .checkbox-row {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 1.55rem;
+  min-height: 1.45rem;
   padding: 0 4px;
 }
 

@@ -437,7 +437,8 @@ impl StudioState {
                 if let Some((sketch, region_idx, _profile)) = sketch_data {
                     let sk_fid = self.next_feature_id();
                     let fid = FeatureId(sk_fid.0 + 1);
-                    let (sk_decl, sk_name) = build_sketch_feature_decl(sk_fid, &sketch)?;
+                    let sk_name = self.next_numbered_feature_name("Sketch");
+                    let sk_decl = build_sketch_feature_decl(sk_fid, &sk_name, &sketch)?;
                     let mut params = BTreeMap::new();
                     params.insert("sketch".to_string(), quote_cst_string(&sk_name));
                     params.insert("region".to_string(), region_idx.to_string());
@@ -523,9 +524,9 @@ impl StudioState {
                     }
 
                     let label = if cut {
-                        format!("Cut Sketch {}", fid.0)
+                        self.next_numbered_feature_name("Cut")
                     } else {
-                        format!("Extrude Sketch {}", fid.0)
+                        self.next_numbered_feature_name("Extrude")
                     };
                     let before = self.insert_before_feature();
 
@@ -633,7 +634,7 @@ impl StudioState {
                         .max(1.0);
                     let fid = self.next_feature_id();
                     let bid = BodyId(1);
-                    let label = format!("Extrude Block {}", fid.0);
+                    let label = self.next_numbered_feature_name("Extrude");
                     let mut params = BTreeMap::new();
                     let z0 = if builder.symmetric {
                         -0.5 * depth_mm
@@ -680,9 +681,9 @@ impl StudioState {
                         bmax[2]
                     };
                     let label = if cut {
-                        format!("Cut Extrude {}", fid.0)
+                        self.next_numbered_feature_name("Cut")
                     } else {
-                        format!("Boss Extrude {}", fid.0)
+                        self.next_numbered_feature_name("Extrude")
                     };
                     let deps: Vec<FeatureId> = self
                         .latest_feature_id_for_body(target_body)
@@ -736,13 +737,14 @@ impl StudioState {
                 if let Some((sketch, region_idx, profile)) = sketch_data {
                     let sk_fid = self.next_feature_id();
                     let fid = FeatureId(sk_fid.0 + 1);
-                    let (sk_decl, sk_name) = build_sketch_feature_decl(sk_fid, &sketch)?;
+                    let sk_name = self.next_numbered_feature_name("Sketch");
+                    let sk_decl = build_sketch_feature_decl(sk_fid, &sk_name, &sketch)?;
                     let bid = if has_body {
                         self.next_body_id()
                     } else {
                         BodyId(1)
                     };
-                    let label = format!("Revolve {}", fid.0);
+                    let label = self.next_numbered_feature_name("Revolve");
                     let mut params = BTreeMap::new();
                     params.insert("sketch".to_string(), quote_cst_string(&sk_name));
                     params.insert("region".to_string(), region_idx.to_string());
@@ -830,7 +832,7 @@ impl StudioState {
                     } else {
                         BodyId(1)
                     };
-                    let label = format!("Revolve {}", fid.0);
+                    let label = self.next_numbered_feature_name("Revolve");
                     let origin = if has_body {
                         let (bmin, bmax) = self
                             .scene
@@ -1093,6 +1095,25 @@ impl StudioState {
 
         self.close_feature_builder();
         Ok(fid)
+    }
+
+    /// Returns the next unique `"{prefix} N"` feature name in `1..` order.
+    pub(crate) fn next_numbered_feature_name(&self, prefix: &str) -> String {
+        let existing: std::collections::BTreeSet<String> = self
+            .history
+            .doc
+            .features()
+            .into_iter()
+            .map(|f| f.name.clone())
+            .collect();
+        let mut n = 1_usize;
+        loop {
+            let cand = format!("{prefix} {n}");
+            if !existing.contains(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
     }
 
     fn safe_default_edge_blend_mm(&self, target_body: BodyId, nominal_mm: f64) -> f64 {
@@ -1615,15 +1636,14 @@ pub(super) fn format_persistent_ref_anchor(pref: &cadr::brep::PersistentRef) -> 
 
 fn build_sketch_feature_decl(
     sk_fid: FeatureId,
+    sk_name: &str,
     sketch: &Sketch2d,
-) -> Result<(FeatureDecl, String), AppError> {
-    let sk_name = format!("Sketch {}", sk_fid.0);
+) -> Result<FeatureDecl, AppError> {
     let json = serde_json::to_string(sketch)
         .map_err(|err| AppError::Cli(format!("serialize sketch CST: {err}")))?;
     let mut sk_params = BTreeMap::new();
     sk_params.insert("sketch_json".to_string(), quote_cst_string(&json));
-    let decl = FeatureDecl::new(sk_fid, "sketch", sk_name.clone()).with_params(sk_params);
-    Ok((decl, sk_name))
+    Ok(FeatureDecl::new(sk_fid, "sketch", sk_name.to_owned()).with_params(sk_params))
 }
 
 fn profile_min_u(profile: &Profile2d) -> f64 {

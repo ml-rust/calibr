@@ -16,6 +16,7 @@ use dioxus_native::winit::window::{Theme as WinitTheme, Window};
 
 use crate::components::icons::CadIcon;
 use crate::components::inspector::Inspector;
+use crate::components::modals::AppModals;
 use crate::components::sidebar::Sidebar;
 use crate::components::start_hub::StartHub;
 use crate::components::status_bar::StatusBar;
@@ -625,6 +626,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             if !zen_mode {
                 StatusBar {}
             }
+            AppModals {}
             ShellOverlayPortal {}
             if show_start_hub {
                 StartHub {}

@@ -679,10 +679,10 @@ pub fn compute_ui_tree(
 
     // 4e. Centered 2-Pane Material Library Modal (`sim.material.*`, `sim.mat.*`)
     if in_workspace && state.material_library_modal.open {
-        let modal_w = 680.0_f32.min((vp_w * 0.92).max(320.0));
-        let modal_h = 460.0_f32.min((vp_h * 0.88).max(240.0));
-        let modal_x = vp_x + (vp_w - modal_w) * 0.5;
-        let modal_y = vp_y + (vp_h - modal_h) * 0.5;
+        let modal_w = 680.0_f32.min((win_w * 0.92).max(320.0));
+        let modal_h = 460.0_f32.min((win_h * 0.88).max(240.0));
+        let modal_x = (win_w - modal_w) * 0.5;
+        let modal_y = (win_h - modal_h) * 0.5;
         elements.push(UiElementRect {
             id: "sim.material.search".to_owned(),
             role: "textbox".to_owned(),

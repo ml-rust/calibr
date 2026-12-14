@@ -7,6 +7,7 @@ pub mod ergo_panel;
 pub mod icons;
 pub mod inspector;
 pub mod markdown;
+pub mod modals;
 pub mod motion_panel;
 pub mod print_preflight_panel;
 pub mod render_studio_panel;

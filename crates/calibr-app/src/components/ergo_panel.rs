@@ -6,7 +6,7 @@ use calibr_axp::StudioAction;
 use calibr_ergo::{ArmSide, CouplingQuality, ManikinProfile, PostureMode, Sex};
 use dioxus_native::prelude::*;
 
-use crate::components::widgets::UnitExprInput;
+use crate::components::widgets::{NumericSlider, UnitExprInput};
 use crate::ergo::{ErgoAnalysisReport, ErgoPanelState};
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -43,6 +43,7 @@ pub fn ErgoPanel() -> Element {
     rsx! {
         {manikin_card(state, bridge, &ergo)}
         {reach_and_task_card(state, bridge, &ergo)}
+        {niosh_card(state, bridge, &ergo)}
         if let Some(report) = ergo.report {
             {readouts_card(&report)}
         }
@@ -94,7 +95,12 @@ fn numeric_field_row(
             unit: spec.unit.to_owned(),
             on_input: move |raw: String| {
                 let mut app = state.write();
-                if let Ok(v) = app.eval_inline_expr(&raw, Some(dim), target_unit)
+                let normalized = if target_unit == Unit::Deg {
+                    raw.trim().replace('°', " deg")
+                } else {
+                    raw
+                };
+                if let Ok(v) = app.eval_inline_expr(&normalized, Some(dim), target_unit)
                     && (!nonneg_only || v >= 0.0)
                 {
                     apply(&mut app, v);
@@ -104,7 +110,12 @@ fn numeric_field_row(
             },
             on_commit: move |raw: String| {
                 let mut app = state.write();
-                match app.eval_inline_expr(&raw, Some(dim), target_unit) {
+                let normalized = if target_unit == Unit::Deg {
+                    raw.trim().replace('°', " deg")
+                } else {
+                    raw
+                };
+                match app.eval_inline_expr(&normalized, Some(dim), target_unit) {
                     Ok(v) if !nonneg_only || v >= 0.0 => {
                         apply(&mut app, v);
                         app.recompute_ergonomics();
@@ -329,6 +340,126 @@ fn reach_and_task_card(
                     nonneg_only: true,
                 },
                 |app, v| app.ergo.hand_radius_mm = v,
+            )}
+            NumericSlider {
+                id: "ergo.trunk_flex".to_owned(),
+                label: "Trunk Flex".to_owned(),
+                value: ergo.trunk_flex_deg,
+                min: -30.0,
+                max: 90.0,
+                step: 1.0,
+                unit: "deg",
+                precision: Some(0),
+                on_preview: move |v| update_ergo(state, bridge, |app| app.ergo.trunk_flex_deg = v),
+                on_commit: move |v| update_ergo(state, bridge, |app| app.ergo.trunk_flex_deg = v),
+            }
+            NumericSlider {
+                id: "ergo.neck_flex".to_owned(),
+                label: "Neck Flex".to_owned(),
+                value: ergo.neck_flex_deg,
+                min: -45.0,
+                max: 75.0,
+                step: 1.0,
+                unit: "deg",
+                precision: Some(0),
+                on_preview: move |v| update_ergo(state, bridge, |app| app.ergo.neck_flex_deg = v),
+                on_commit: move |v| update_ergo(state, bridge, |app| app.ergo.neck_flex_deg = v),
+            }
+        }
+    }
+}
+
+fn niosh_card(
+    state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    ergo: &ErgoPanelState,
+) -> Element {
+    rsx! {
+        div { class: "inspector-card",
+            div { class: "field-label", "NIOSH Lifting Equation (1991)" }
+            {numeric_field_row(
+                state,
+                bridge,
+                ErgoFieldSpec {
+                    row_key: "ergo.niosh_h",
+                    label: "Horiz H",
+                    unit: "cm",
+                    dim: Dimension::LENGTH,
+                    target_unit: Unit::Cm,
+                    value: ergo.niosh_horizontal_cm,
+                    nonneg_only: true,
+                },
+                |app, v| app.ergo.niosh_horizontal_cm = v,
+            )}
+            {numeric_field_row(
+                state,
+                bridge,
+                ErgoFieldSpec {
+                    row_key: "ergo.niosh_v",
+                    label: "Vert V",
+                    unit: "cm",
+                    dim: Dimension::LENGTH,
+                    target_unit: Unit::Cm,
+                    value: ergo.niosh_vertical_cm,
+                    nonneg_only: true,
+                },
+                |app, v| app.ergo.niosh_vertical_cm = v,
+            )}
+            {numeric_field_row(
+                state,
+                bridge,
+                ErgoFieldSpec {
+                    row_key: "ergo.niosh_d",
+                    label: "Travel D",
+                    unit: "cm",
+                    dim: Dimension::LENGTH,
+                    target_unit: Unit::Cm,
+                    value: ergo.niosh_travel_cm,
+                    nonneg_only: true,
+                },
+                |app, v| app.ergo.niosh_travel_cm = v,
+            )}
+            {numeric_field_row(
+                state,
+                bridge,
+                ErgoFieldSpec {
+                    row_key: "ergo.niosh_a",
+                    label: "Asym A",
+                    unit: "deg",
+                    dim: Dimension::ANGLE,
+                    target_unit: Unit::Deg,
+                    value: ergo.niosh_asymmetry_deg,
+                    nonneg_only: true,
+                },
+                |app, v| app.ergo.niosh_asymmetry_deg = v,
+            )}
+            {numeric_field_row(
+                state,
+                bridge,
+                ErgoFieldSpec {
+                    row_key: "ergo.niosh_freq",
+                    label: "Freq",
+                    unit: "/min",
+                    dim: Dimension::DIMENSIONLESS,
+                    target_unit: Unit::Dimensionless,
+                    value: ergo.niosh_lifts_per_min,
+                    nonneg_only: true,
+                },
+                |app, v| app.ergo.niosh_lifts_per_min = v,
+            )}
+            {numeric_field_row(
+                state,
+                bridge,
+                ErgoFieldSpec {
+                    row_key: "ergo.niosh_dur",
+                    label: "Duration",
+                    unit: "hr",
+                    dim: Dimension::DIMENSIONLESS,
+                    target_unit: Unit::Dimensionless,
+                    value: ergo.niosh_duration_hours,
+                    nonneg_only: true,
+                },
+                |app, v| app.ergo.niosh_duration_hours = v,
             )}
         }
     }

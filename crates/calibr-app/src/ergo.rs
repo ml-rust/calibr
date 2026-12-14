@@ -68,6 +68,12 @@ pub struct ErgoPanelState {
     pub coupling: CouplingQuality,
     /// Spherical hand/tool clearance radius in mm.
     pub hand_radius_mm: f64,
+    /// Forward trunk flexion angle in degrees (`0°` upright).
+    #[serde(default)]
+    pub trunk_flex_deg: f64,
+    /// Forward neck flexion angle in degrees (`0°` upright).
+    #[serde(default)]
+    pub neck_flex_deg: f64,
     /// NIOSH horizontal lift distance `H` in cm.
     pub niosh_horizontal_cm: f64,
     /// NIOSH vertical hand height `V` in cm.
@@ -102,6 +108,8 @@ impl Default for ErgoPanelState {
             repeated_or_static: false,
             coupling: CouplingQuality::Good,
             hand_radius_mm: 45.0,
+            trunk_flex_deg: 0.0,
+            neck_flex_deg: 0.0,
             niosh_horizontal_cm: 35.0,
             niosh_vertical_cm: 75.0,
             niosh_travel_cm: 25.0,
@@ -131,6 +139,8 @@ impl ErgoPanelState {
         self.facing_yaw_deg = sanitize_finite(self.facing_yaw_deg);
         self.held_load_kg = sanitize_nonneg_finite(self.held_load_kg);
         self.hand_radius_mm = sanitize_nonneg_finite(self.hand_radius_mm);
+        self.trunk_flex_deg = sanitize_finite(self.trunk_flex_deg).clamp(-30.0, 90.0);
+        self.neck_flex_deg = sanitize_finite(self.neck_flex_deg).clamp(-45.0, 75.0);
         if self.niosh_horizontal_cm.is_finite() && self.niosh_horizontal_cm < 0.0 {
             self.niosh_horizontal_cm = 0.0;
         }
@@ -190,6 +200,7 @@ impl StudioState {
             facing_yaw_deg: self.ergo.facing_yaw_deg,
         };
         let mut skeleton = ManikinSkeleton::from_spec(spec);
+        skeleton.set_spine_flexion(self.ergo.trunk_flex_deg, self.ergo.neck_flex_deg);
 
         let ik = if self.ergo.use_ik {
             Some(solve_arm_ik(
@@ -260,6 +271,7 @@ impl StudioState {
         if self.ergo.enabled {
             self.scene.overlays = build_manikin_overlays(
                 &skeleton,
+                self.ergo.active_arm,
                 Some(rula.grand_score),
                 self.ergo.show_reach_envelope,
                 Some(self.ergo.reach_target_mm),
@@ -395,6 +407,53 @@ mod tests {
         app.clear_ergonomic_overlay();
         assert!(!app.ergo.enabled);
         assert!(app.scene.overlays.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ergo_spine_flexion_and_niosh_inputs_update_analysis_report_and_arm_overlay()
+    -> Result<(), String> {
+        use calibr_ergo::ArmSide;
+
+        let mut app = default_launch_state();
+        app.open_ergonomic_analysis();
+        let baseline = app
+            .ergo
+            .report
+            .ok_or_else(|| "missing baseline ergo report".to_string())?;
+        let right_overlays = app.scene.overlays.clone();
+
+        app.ergo.active_arm = ArmSide::Left;
+        app.ergo.trunk_flex_deg = 50.0;
+        app.ergo.neck_flex_deg = 25.0;
+        app.ergo.niosh_horizontal_cm = 55.0;
+        app.ergo.niosh_vertical_cm = 30.0;
+        app.ergo.niosh_travel_cm = 60.0;
+        app.ergo.niosh_asymmetry_deg = 45.0;
+        app.ergo.niosh_lifts_per_min = 4.0;
+        app.ergo.niosh_duration_hours = 2.0;
+        app.recompute_ergonomics();
+
+        let updated = app
+            .ergo
+            .report
+            .ok_or_else(|| "missing updated ergo report".to_string())?;
+        assert!(
+            updated.rula.score_b > baseline.rula.score_b,
+            "trunk and neck flexion must raise RULA score B"
+        );
+        assert!(
+            updated.reba.grand_score > baseline.reba.grand_score,
+            "trunk and neck flexion must raise REBA grand score"
+        );
+        assert!(
+            updated.niosh.rwl_kg < baseline.niosh.rwl_kg,
+            "harder NIOSH lift geometry/frequency must reduce RWL"
+        );
+        assert_ne!(
+            app.scene.overlays, right_overlays,
+            "switching to Left arm and flexing spine must update 3D manikin overlays"
+        );
         Ok(())
     }
 }

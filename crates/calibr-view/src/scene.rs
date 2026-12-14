@@ -780,6 +780,8 @@ pub struct SelectionState {
     pub selected_bodies: BTreeSet<BodyId>,
     /// Selected `(body_id, face_id)` pairs.
     pub selected_faces: BTreeSet<(BodyId, FaceId)>,
+    /// Multi-face hover expansion `(body_id, face_id)` pairs (e.g. coplanar extremal faces in Sim).
+    pub hovered_faces: BTreeSet<(BodyId, FaceId)>,
     /// Selected `(body_id, edge_id)` pairs.
     pub selected_edges: BTreeSet<(BodyId, EdgeId)>,
     /// Renders selected bodies/faces in translucent X-ray mode to inspect internal features.
@@ -924,6 +926,7 @@ impl CadScene {
     pub fn remove_body(&mut self, id: BodyId) -> Option<SceneBody> {
         self.selection.selected_bodies.remove(&id);
         self.selection.selected_faces.retain(|&(bid, _)| bid != id);
+        self.selection.hovered_faces.retain(|&(bid, _)| bid != id);
         self.selection.selected_edges.retain(|&(bid, _)| bid != id);
         if self.hover.body_id == Some(id) {
             self.hover = HoverState::default();

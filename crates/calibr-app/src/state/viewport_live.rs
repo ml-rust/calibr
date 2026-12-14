@@ -1,6 +1,6 @@
 //! Off-VDOM 60–120 Hz viewport interaction slice isolated from reactive `Signal<StudioState>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,10 @@ use super::sketch::{
     is_sketch_draw_tool_active_parts, pick_sketch_constraint_hover_at_parts,
     step_sketch_drag_solve_move, step_sketch_pointer_move,
 };
-use super::{ActiveGizmoDrag, ActiveSketchDrag, StudioState, WorkspaceProfile, explode_axis_label};
+use super::{
+    ActiveGizmoDrag, ActiveSketchDrag, StudioState, WorkspaceMode, WorkspaceProfile,
+    collect_coplanar_extremal_faces, explode_axis_label,
+};
 use crate::components::icons::CadIcon;
 use crate::viewport_bridge::SharedViewportBridge;
 
@@ -848,8 +851,20 @@ impl ViewportLiveSlice {
             data.camera_dirty = false;
         }
         if data.hover_dirty {
-            if state.scene.hover != data.hover {
+            let in_sim =
+                state.workspace == WorkspaceMode::Sim || state.active_sim_collector.is_some();
+            let next_hovered_faces = if in_sim
+                && let (Some(bid), Some(fid)) = (data.hover.body_id, data.hover.face_id)
+            {
+                collect_coplanar_extremal_faces(&state.scene, bid, fid)
+            } else {
+                BTreeSet::new()
+            };
+            if state.scene.hover != data.hover
+                || state.scene.selection.hovered_faces != next_hovered_faces
+            {
                 state.scene.hover = data.hover;
+                state.scene.selection.hovered_faces = next_hovered_faces;
                 state.bump_scene_revision();
             }
             data.hover_dirty = false;

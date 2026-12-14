@@ -212,6 +212,24 @@ pub fn render_scene(
         );
     }
 
+    for seg in &scene.overlays {
+        let _ = draw_3d_clipped_edge(
+            &seg.start,
+            &seg.end,
+            &[],
+            &vp,
+            EdgeDrawOpts {
+                color: seg.color,
+                width: 0.9,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 1.8e-4,
+                depth_mode,
+            },
+            &mut fb,
+        );
+    }
+
     // 5. Retained 2D overlay primitives.
     if let Some(ov) = overlay {
         draw_overlay_scene(ov, scene.theme, &mut fb);
@@ -549,8 +567,13 @@ fn rasterize_screen_tri(
 
     let inv_area = 1.0 / area;
 
-    let is_hovered = ctx.scene.hover.body_id == Some(ctx.body.id)
-        && (ctx.scene.hover.face_id.is_none() || ctx.scene.hover.face_id == Some(face_id));
+    let is_hovered = (ctx.scene.hover.body_id == Some(ctx.body.id)
+        && (ctx.scene.hover.face_id.is_none() || ctx.scene.hover.face_id == Some(face_id)))
+        || ctx
+            .scene
+            .selection
+            .hovered_faces
+            .contains(&(ctx.body.id, face_id));
     let is_selected = ctx.scene.selection.selected_bodies.contains(&ctx.body.id)
         || ctx
             .scene

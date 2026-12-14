@@ -47,9 +47,43 @@ pub(crate) struct FaceLoadGeometry {
     pub(crate) normal: [f64; 3],
     pub(crate) area_mm2: f64,
     pub(crate) bounds: ([f64; 3], [f64; 3]),
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) perimeter_edges: Vec<([f64; 3], [f64; 3])>,
     pub(crate) triangles: Vec<[[f64; 3]; 3]>,
+}
+
+fn quantize_coord_key(p: [f64; 3]) -> [i64; 3] {
+    [
+        (p[0] * 10_000.0).round() as i64,
+        (p[1] * 10_000.0).round() as i64,
+        (p[2] * 10_000.0).round() as i64,
+    ]
+}
+
+type QuantizedEdgeKey = ([i64; 3], [i64; 3]);
+type EdgeSegment3d = ([f64; 3], [f64; 3]);
+
+fn collect_boundary_edges_from_tris(tris: &[[[f64; 3]; 3]]) -> Vec<EdgeSegment3d> {
+    let mut edge_counts: BTreeMap<QuantizedEdgeKey, (usize, EdgeSegment3d)> = BTreeMap::new();
+    for &[p0, p1, p2] in tris {
+        for (a, b) in [(p0, p1), (p1, p2), (p2, p0)] {
+            let qa = quantize_coord_key(a);
+            let qb = quantize_coord_key(b);
+            if qa == qb {
+                continue;
+            }
+            let (key, seg) = if qa < qb {
+                ((qa, qb), (a, b))
+            } else {
+                ((qb, qa), (b, a))
+            };
+            let entry = edge_counts.entry(key).or_insert((0, seg));
+            entry.0 += 1;
+        }
+    }
+    edge_counts
+        .into_values()
+        .filter_map(|(count, seg)| (count == 1).then_some(seg))
+        .collect()
 }
 
 fn collect_boundary_edges_from_indexed_tris(
@@ -253,21 +287,25 @@ pub(crate) fn face_geometry_metrics(scene: &CadScene, set_name: &str) -> Option<
         global_min[axis]
     };
 
+    let mut fallback_dir = [0.0_f64; 3];
+    fallback_dir[axis] = if want_max { 1.0 } else { -1.0 };
+
     let mut flat_area = 0.0_f64;
     let mut flat_c = [0.0_f64; 3];
     let mut flat_n = [0.0_f64; 3];
     let mut flat_min = [f64::INFINITY; 3];
     let mut flat_max = [f64::NEG_INFINITY; 3];
-    let mut flat_edges: Vec<([f64; 3], [f64; 3])> = Vec::new();
     let mut flat_tris: Vec<[[f64; 3]; 3]> = Vec::new();
-    for ((bid, _), face) in &faces {
+    for face in faces.values() {
         let touches_ext = if want_max {
             face.fmax[axis] >= target_ext - tol
         } else {
             face.fmin[axis] <= target_ext + tol
         };
         let is_planar_at_ext = (face.fmax[axis] - face.fmin[axis]) <= tol;
-        if touches_ext && is_planar_at_ext {
+        let face_n = normalize_vec3(face.weighted_n, fallback_dir);
+        let same_outward_normal = face_n[axis] * fallback_dir[axis] >= 0.99;
+        if touches_ext && is_planar_at_ext && same_outward_normal {
             flat_area += face.area2;
             for k in 0..3 {
                 flat_c[k] += face.weighted_c[k];
@@ -275,18 +313,9 @@ pub(crate) fn face_geometry_metrics(scene: &CadScene, set_name: &str) -> Option<
                 flat_min[k] = flat_min[k].min(face.fmin[k]);
                 flat_max[k] = flat_max[k].max(face.fmax[k]);
             }
-            if let Some(body) = scene.bodies.get(bid) {
-                flat_edges.extend(collect_boundary_edges_from_indexed_tris(
-                    &body.mesh.welded_positions,
-                    &face.indexed_tris,
-                ));
-            }
             flat_tris.extend_from_slice(&face.triangles);
         }
     }
-
-    let mut fallback_dir = [0.0_f64; 3];
-    fallback_dir[axis] = if want_max { 1.0 } else { -1.0 };
 
     if flat_area > 0.0 {
         let inv = 1.0 / flat_area;
@@ -295,6 +324,7 @@ pub(crate) fn face_geometry_metrics(scene: &CadScene, set_name: &str) -> Option<
         if n[axis] * fallback_dir[axis] < 0.0 {
             n = [-n[0], -n[1], -n[2]];
         }
+        let flat_edges = collect_boundary_edges_from_tris(&flat_tris);
         return Some(FaceLoadGeometry {
             centroid,
             normal: n,

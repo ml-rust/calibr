@@ -1,15 +1,149 @@
 //! 3D FEA glyph overlay meshes, boundary face tints, and adaptive face sampling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use cadr::brep::FaceId;
+use calibr::model::BodyId;
 use calibr::sim::{ContactStatus, ForceDistribution, LoadCsys, TetMesh};
-use calibr::view::{OverlayMesh3d, ThemeMode};
+use calibr::view::{CadScene, OverlayMesh3d, ThemeMode};
 
 use super::super::fea_solve::{FaceLoadGeometry, face_geometry_metrics};
 use super::super::{
     SimLoadDirection, SimLoadItem, SimLoadKind, SimStudyKind, SimSupportItem, SimSupportKind,
     SimTargetRegion, SimThermalBcKind, StudioState,
 };
+
+const LOAD_FACE_OUTLINE_TEAL: [f32; 4] = [20.0 / 255.0, 184.0 / 255.0, 166.0 / 255.0, 1.0];
+const LOAD_FACE_RED_TINT: [f32; 4] = [220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0, 0.22];
+const LOAD_FACE_RED_SOLID: [f32; 4] = [220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0, 1.0];
+const TANGENTIAL_FACE_Z_OFFSET_MM: f64 = 0.2;
+
+/// Collects all coplanar B-Rep faces on `body_id` sharing the same axis-aligned extremal plane
+/// and outward normal as `(body_id, face_id)` (e.g. a boolean-unioned `X-min` wall split by a seam).
+///
+/// Returns an empty set when `(body_id, face_id)` is curved or not on a planar extremal face.
+pub(crate) fn collect_coplanar_extremal_faces(
+    scene: &CadScene,
+    body_id: BodyId,
+    face_id: FaceId,
+) -> BTreeSet<(BodyId, FaceId)> {
+    let Some(body) = scene.bodies.get(&body_id) else {
+        return BTreeSet::new();
+    };
+    if !body.visible {
+        return BTreeSet::new();
+    }
+
+    struct FacePlaneStats {
+        area2: f64,
+        weighted_n: [f64; 3],
+        fmin: [f64; 3],
+        fmax: [f64; 3],
+    }
+
+    let mut body_min = [f64::INFINITY; 3];
+    let mut body_max = [f64::NEG_INFINITY; 3];
+    let mut stats: BTreeMap<FaceId, FacePlaneStats> = BTreeMap::new();
+    for (tri, &fid) in body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+    {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            body.mesh.welded_positions.get(tri[0]),
+            body.mesh.welded_positions.get(tri[1]),
+            body.mesh.welded_positions.get(tri[2]),
+        ) else {
+            continue;
+        };
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let area2 = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        let entry = stats.entry(fid).or_insert(FacePlaneStats {
+            area2: 0.0,
+            weighted_n: [0.0; 3],
+            fmin: [f64::INFINITY; 3],
+            fmax: [f64::NEG_INFINITY; 3],
+        });
+        entry.area2 += area2;
+        for k in 0..3 {
+            entry.weighted_n[k] += cross[k];
+        }
+        for p in [p0, p1, p2] {
+            for k in 0..3 {
+                body_min[k] = body_min[k].min(p[k]);
+                body_max[k] = body_max[k].max(p[k]);
+                entry.fmin[k] = entry.fmin[k].min(p[k]);
+                entry.fmax[k] = entry.fmax[k].max(p[k]);
+            }
+        }
+    }
+
+    let Some(target) = stats.get(&face_id) else {
+        return BTreeSet::new();
+    };
+    if target.area2 <= 1e-12 {
+        return BTreeSet::new();
+    }
+    let tn = normalized_or_fallback(target.weighted_n, [0.0; 3]);
+    let axis = if tn[0].abs() >= tn[1].abs() && tn[0].abs() >= tn[2].abs() {
+        0_usize
+    } else if tn[1].abs() >= tn[2].abs() {
+        1_usize
+    } else {
+        2_usize
+    };
+    if tn[axis].abs() < 0.99 {
+        return BTreeSet::new();
+    }
+    let span = (body_max[axis] - body_min[axis]).max(1.0);
+    let tol = (span * 1e-3).max(1e-2);
+    if (target.fmax[axis] - target.fmin[axis]) > tol {
+        return BTreeSet::new();
+    }
+
+    let want_max = tn[axis] > 0.0;
+    let target_ext = if want_max {
+        body_max[axis]
+    } else {
+        body_min[axis]
+    };
+    let target_coord = if want_max {
+        target.fmax[axis]
+    } else {
+        target.fmin[axis]
+    };
+    if (target_coord - target_ext).abs() > tol {
+        return BTreeSet::new();
+    }
+
+    let sign = if want_max { 1.0 } else { -1.0 };
+    let mut out = BTreeSet::new();
+    for (&fid, st) in &stats {
+        if st.area2 <= 1e-12 || (st.fmax[axis] - st.fmin[axis]) > tol {
+            continue;
+        }
+        let plane_coord = if want_max {
+            st.fmax[axis]
+        } else {
+            st.fmin[axis]
+        };
+        if (plane_coord - target_ext).abs() > tol {
+            continue;
+        }
+        let fn_unit = normalized_or_fallback(st.weighted_n, [0.0; 3]);
+        if fn_unit[axis] * sign >= 0.99 {
+            out.insert((body_id, fid));
+        }
+    }
+    out
+}
 
 impl StudioState {
     /// Rebuilds solid-shaded 3D FEA glyph meshes and translucent boundary face tints on
@@ -105,6 +239,7 @@ impl StudioState {
                     &target,
                     tint,
                     frame,
+                    None,
                     arrow_len,
                 );
             }
@@ -140,6 +275,7 @@ impl StudioState {
                         &tgt,
                         [0.16, 0.68, 0.96, 0.30],
                         [0.20, 0.74, 0.98, 0.94],
+                        None,
                         arrow_len,
                     );
                 }
@@ -176,6 +312,7 @@ impl StudioState {
                         &tgt,
                         tint,
                         frame,
+                        None,
                         arrow_len,
                     );
                 }
@@ -199,6 +336,7 @@ impl StudioState {
                     &tgt,
                     [bolt_col[0], bolt_col[1], bolt_col[2], 0.28],
                     bolt_col,
+                    None,
                     arrow_len,
                 );
                 let ax = bolt.bolt_axis.unwrap_or(tgt.normal);
@@ -602,11 +740,58 @@ fn sample_target_points(
     }
 }
 
+fn build_face_outline_mesh(
+    fg: &FaceLoadGeometry,
+    n: [f64; 3],
+    arrow_len: f64,
+    color: [f32; 4],
+) -> Option<OverlayMesh3d> {
+    if fg.perimeter_edges.is_empty() {
+        return None;
+    }
+    let tube_r = (arrow_len * 0.016).clamp(0.22, 0.40);
+    let lift_d = tube_r * 0.8 + 0.10;
+    let lift_pt = |p: [f64; 3]| {
+        [
+            p[0] + n[0] * lift_d,
+            p[1] + n[1] * lift_d,
+            p[2] + n[2] * lift_d,
+        ]
+    };
+    let q_key = |p: [f64; 3]| {
+        [
+            (p[0] * 10_000.0).round() as i64,
+            (p[1] * 10_000.0).round() as i64,
+            (p[2] * 10_000.0).round() as i64,
+        ]
+    };
+
+    let mut seen_corners: BTreeSet<[i64; 3]> = BTreeSet::new();
+    let mut outline = OverlayMeshBuilder::default();
+    for &(a, b) in &fg.perimeter_edges {
+        let d2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2);
+        if d2 <= 1e-10 {
+            continue;
+        }
+        let la = lift_pt(a);
+        let lb = lift_pt(b);
+        outline.push_cylinder(la, lb, tube_r, 6);
+        if seen_corners.insert(q_key(la)) {
+            outline.push_sphere(la, tube_r * 1.05, 6, 4);
+        }
+        if seen_corners.insert(q_key(lb)) {
+            outline.push_sphere(lb, tube_r * 1.05, 6, 4);
+        }
+    }
+    (!outline.indices.is_empty()).then(|| outline.into_mesh(color))
+}
+
 fn emit_target_tint_and_frame(
     overlays: &mut Vec<OverlayMesh3d>,
     info: &GlyphTargetInfo,
     tint_color: [f32; 4],
     frame_color: [f32; 4],
+    face_outline_color: Option<[f32; 4]>,
     arrow_len: f64,
 ) {
     let n = info.normal;
@@ -686,10 +871,16 @@ fn emit_target_tint_and_frame(
         }
         Some(GlyphPatch::Point { .. } | GlyphPatch::AllBodies) => {}
         None => {
-            if let Some(fg) = &info.face_geom
-                && let Some(tint_mesh) = build_face_tint_mesh(fg, n, 0.08, tint_color)
-            {
-                overlays.push(tint_mesh);
+            if let Some(fg) = &info.face_geom {
+                if let Some(tint_mesh) = build_face_tint_mesh(fg, n, 0.08, tint_color) {
+                    overlays.push(tint_mesh);
+                }
+                if let Some(outline_col) = face_outline_color
+                    && let Some(outline_mesh) =
+                        build_face_outline_mesh(fg, n, arrow_len, outline_col)
+                {
+                    overlays.push(outline_mesh);
+                }
             }
         }
     }
@@ -733,7 +924,7 @@ fn emit_support_glyphs(
         SimSupportKind::Symmetry => ([0.45, 0.42, 0.92, 0.22], [0.45, 0.42, 0.92, 1.0]),
         SimSupportKind::ElasticWinkler => ([0.52, 0.72, 0.16, 0.20], [0.52, 0.72, 0.16, 1.0]),
     };
-    emit_target_tint_and_frame(overlays, info, tint_color, solid_color, arrow_len);
+    emit_target_tint_and_frame(overlays, info, tint_color, solid_color, None, arrow_len);
 
     let pts = if info.patch.is_some() {
         sample_target_points(info, tu, tv, 0.12, arrow_len)
@@ -972,37 +1163,59 @@ fn emit_load_glyphs(
             load.kind,
             SimLoadKind::DistributedForce | SimLoadKind::PointForce
         );
-    let dist_head_r = arrow_len * 0.125;
-    let bold_head_r = arrow_len * 0.14;
+    let (slender_shaft_r, slender_head_r, slender_head_len) = arrow_dimensions(arrow_len, false);
+    let (bold_shaft_r, bold_head_r, bold_head_len) = arrow_dimensions(arrow_len, true);
 
     let (tint_color, solid_color) = match load.kind {
         SimLoadKind::Hydrostatic => ([0.14, 0.48, 0.88, 0.22], [0.14, 0.48, 0.88, 1.0]),
         SimLoadKind::Bearing => ([0.92, 0.36, 0.14, 0.22], [0.92, 0.36, 0.14, 1.0]),
-        SimLoadKind::Torque => ([0.88, 0.18, 0.18, 0.22], [0.88, 0.35, 0.12, 1.0]),
+        SimLoadKind::Torque => (LOAD_FACE_RED_TINT, [0.88, 0.35, 0.12, 1.0]),
         SimLoadKind::RemoteForce => ([0.82, 0.22, 0.56, 0.20], [0.82, 0.22, 0.56, 1.0]),
         SimLoadKind::Gravity => ([0.65, 0.35, 0.85, 0.15], [0.65, 0.35, 0.85, 1.0]),
         SimLoadKind::Centrifugal => ([0.85, 0.45, 0.12, 0.15], [0.85, 0.45, 0.12, 1.0]),
-        _ => ([0.88, 0.18, 0.18, 0.22], [0.88, 0.18, 0.18, 1.0]),
+        _ => (LOAD_FACE_RED_TINT, LOAD_FACE_RED_SOLID),
     };
 
     if !matches!(load.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal) {
-        emit_target_tint_and_frame(overlays, info, tint_color, solid_color, arrow_len);
+        emit_target_tint_and_frame(
+            overlays,
+            info,
+            tint_color,
+            solid_color,
+            Some(LOAD_FACE_OUTLINE_TEAL),
+            arrow_len,
+        );
     }
 
     let mut builder = OverlayMeshBuilder::default();
     let callout = match load.kind {
         SimLoadKind::DistributedForce | SimLoadKind::Pressure => {
-            let sample_pad = if is_tangential_force {
-                (0.5 * arrow_len * normal_dot.abs() + dist_head_r * 1.15).max(dist_head_r * 2.5)
+            let tangential_face_anchored = is_tangential_force && normal_dot >= -0.15;
+            let sample_pad = if tangential_face_anchored {
+                TANGENTIAL_FACE_Z_OFFSET_MM
+            } else if is_tangential_force {
+                let perp_sin = (1.0 - normal_dot * normal_dot).clamp(0.0, 1.0).sqrt();
+                (slender_head_r * perp_sin - (-normal_dot) * slender_head_len
+                    + TANGENTIAL_FACE_Z_OFFSET_MM)
+                    .max(TANGENTIAL_FACE_Z_OFFSET_MM)
             } else {
                 surface_pad
             };
             let grid_pts = sample_target_points(info, tu, tv, sample_pad, arrow_len);
+            let dot_r = (slender_shaft_r * 1.65).clamp(0.60, 1.10);
             let mut center_tail = anchor_out;
             let mid_idx = grid_pts.len() / 2;
             for (idx, pt) in grid_pts.iter().enumerate() {
-                let (tail, tip) = if is_tangential_force {
-                    tangential_centered_arrow_endpoints(*pt, dir, arrow_len)
+                let (tail, tip) = if tangential_face_anchored {
+                    builder.push_sphere(*pt, dot_r, 10, 6);
+                    (
+                        *pt,
+                        [
+                            pt[0] + dir[0] * arrow_len,
+                            pt[1] + dir[1] * arrow_len,
+                            pt[2] + dir[2] * arrow_len,
+                        ],
+                    )
                 } else {
                     oriented_arrow_endpoints(*pt, dir, load_normal, arrow_len)
                 };
@@ -1067,9 +1280,19 @@ fn emit_load_glyphs(
             )
         }
         SimLoadKind::PointForce => {
-            let pt_anchor = if is_tangential_force {
-                let pad = (0.5 * arrow_len * normal_dot.abs() + bold_head_r * 1.15)
-                    .max(bold_head_r * 2.5);
+            let pt_dot_r = (bold_shaft_r * 1.75).clamp(0.75, 1.35);
+            let tangential_face_anchored = is_tangential_force && normal_dot >= -0.15;
+            let pt_anchor = if tangential_face_anchored {
+                [
+                    load_pt[0] + load_normal[0] * TANGENTIAL_FACE_Z_OFFSET_MM,
+                    load_pt[1] + load_normal[1] * TANGENTIAL_FACE_Z_OFFSET_MM,
+                    load_pt[2] + load_normal[2] * TANGENTIAL_FACE_Z_OFFSET_MM,
+                ]
+            } else if is_tangential_force {
+                let perp_sin = (1.0 - normal_dot * normal_dot).clamp(0.0, 1.0).sqrt();
+                let pad = (bold_head_r * perp_sin - (-normal_dot) * bold_head_len
+                    + TANGENTIAL_FACE_Z_OFFSET_MM)
+                    .max(pt_dot_r + TANGENTIAL_FACE_Z_OFFSET_MM);
                 [
                     load_pt[0] + load_normal[0] * pad,
                     load_pt[1] + load_normal[1] * pad,
@@ -1078,13 +1301,20 @@ fn emit_load_glyphs(
             } else {
                 anchor_out
             };
-            let (tail, tip) = if is_tangential_force {
-                tangential_centered_arrow_endpoints(pt_anchor, dir, arrow_len)
+            let (tail, tip) = if tangential_face_anchored {
+                (
+                    pt_anchor,
+                    [
+                        pt_anchor[0] + dir[0] * arrow_len,
+                        pt_anchor[1] + dir[1] * arrow_len,
+                        pt_anchor[2] + dir[2] * arrow_len,
+                    ],
+                )
             } else {
                 oriented_arrow_endpoints(pt_anchor, dir, load_normal, arrow_len)
             };
             builder.push_arrow(tail, tip, dir, arrow_len, true);
-            builder.push_sphere(pt_anchor, arrow_len * 0.085, 10, 6);
+            builder.push_sphere(pt_anchor, pt_dot_r, 10, 6);
             let lbl_pos = unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
             (
                 tail,
@@ -1520,9 +1750,11 @@ impl OverlayMeshBuilder {
         arrow_len: f64,
         bold: bool,
     ) {
-        let head_len = arrow_len * 0.30;
-        let shaft_r = arrow_len * if bold { 0.052 } else { 0.042 };
-        let head_r = arrow_len * if bold { 0.14 } else { 0.125 };
+        let seg_len =
+            ((tip[0] - tail[0]).powi(2) + (tip[1] - tail[1]).powi(2) + (tip[2] - tail[2]).powi(2))
+                .sqrt();
+        let (shaft_r, head_r, base_head_len) = arrow_dimensions(arrow_len, bold);
+        let head_len = base_head_len.min(seg_len * 0.55);
         let head_base = [
             tip[0] - dir[0] * head_len,
             tip[1] - dir[1] * head_len,
@@ -1644,24 +1876,20 @@ impl OverlayMeshBuilder {
     }
 }
 
-fn tangential_centered_arrow_endpoints(
-    anchor_out: [f64; 3],
-    dir: [f64; 3],
-    arrow_len: f64,
-) -> ([f64; 3], [f64; 3]) {
-    let half = 0.5 * arrow_len;
-    (
-        [
-            anchor_out[0] - dir[0] * half,
-            anchor_out[1] - dir[1] * half,
-            anchor_out[2] - dir[2] * half,
-        ],
-        [
-            anchor_out[0] + dir[0] * half,
-            anchor_out[1] + dir[1] * half,
-            anchor_out[2] + dir[2] * half,
-        ],
-    )
+fn arrow_dimensions(arrow_len: f64, bold: bool) -> (f64, f64, f64) {
+    if bold {
+        (
+            (arrow_len * 0.032).clamp(0.45, 1.10),
+            (arrow_len * 0.090).clamp(1.30, 3.00),
+            (arrow_len * 0.220).clamp(3.20, 7.00),
+        )
+    } else {
+        (
+            (arrow_len * 0.0225).clamp(0.35, 0.85),
+            (arrow_len * 0.067).clamp(1.00, 2.50),
+            (arrow_len * 0.180).clamp(2.80, 6.00),
+        )
+    }
 }
 
 fn oriented_arrow_endpoints(

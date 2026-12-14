@@ -41,13 +41,19 @@ pub fn WorkspaceRail() -> Element {
                         } else {
                             "rail-item"
                         };
+                        let item_style = if is_active {
+                            ""
+                        } else {
+                            "background-color: transparent; border-left-color: transparent;"
+                        };
                         let title_label = mode.label();
                         let rail_label = mode.rail_label();
                         rsx! {
                             button {
-                                key: "rail-{slug}",
+                                key: "rail-{slug}-{is_active}",
                                 id: "{rail_id}",
                                 class: "{item_cls}",
+                                style: item_style,
                                 title: "{title_label}",
                                 onmounted: move |evt| {
                                     let data = evt.data();

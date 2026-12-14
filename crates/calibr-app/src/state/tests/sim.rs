@@ -1,7 +1,9 @@
 //! Simulation and FEA state tests.
 
+use std::collections::BTreeSet;
+
 use calibr::model::{BodyId, CstDocument};
-use calibr::view::{FeaPlotMode, ShadingMode};
+use calibr::view::{FeaPlotMode, OverlayPrimitive, ShadingMode};
 use calibr_axp::StudioAction;
 
 use crate::document::CommandHistory;
@@ -9,8 +11,9 @@ use crate::error::AppError;
 use crate::state::fea_solve::select_boundary_nodes_with_box;
 use crate::state::{
     InspectorPanel, SimCollectorTarget, SimSetupState, StudioState, WorkspaceMode,
-    extract_face_boundary_box, face_geometry_metrics,
+    collect_coplanar_extremal_faces, extract_face_boundary_box, face_geometry_metrics,
 };
+use crate::viewport_bridge::{ViewportSnapshot, build_overlay_scene};
 
 #[test]
 fn live_fea_populates_vertex_scalars_and_positive_von_mises_legend() -> Result<(), AppError> {
@@ -772,7 +775,8 @@ fn rebuild_fea_overlay_glyphs_emits_solid_meshes_and_tints_and_clears_in_drawing
 }
 
 #[test]
-fn tangential_load_arrows_stay_strictly_outside_x_max_face() -> Result<(), AppError> {
+fn tangential_load_arrows_anchor_on_x_max_face_with_tint_and_teal_outline() -> Result<(), AppError>
+{
     let mut state = StudioState::default();
     let _ = state.evaluate_and_sync_scene()?;
     state.set_workspace(WorkspaceMode::Sim);
@@ -793,26 +797,46 @@ fn tangential_load_arrows_stay_strictly_outside_x_max_face() -> Result<(), AppEr
         .ok_or_else(|| AppError::Render("missing opaque red load arrow mesh".to_owned()))?;
     assert!(!red_arrow_mesh.positions.is_empty());
 
+    let red_tint_mesh = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .find(|m| m.color[0] > 0.8 && m.color[1] < 0.25 && m.color[3] > 0.18 && m.color[3] < 0.30)
+        .ok_or_else(|| AppError::Render("missing translucent red face tint mesh".to_owned()))?;
+    assert!(!red_tint_mesh.indices.is_empty());
+
+    let teal_outline_mesh = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .find(|m| m.color[3] >= 0.99 && m.color[0] < 0.15 && m.color[1] > 0.65 && m.color[2] > 0.55)
+        .ok_or_else(|| AppError::Render("missing crisp teal perimeter outline mesh".to_owned()))?;
+    assert!(!teal_outline_mesh.indices.is_empty());
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
     let mut min_z = f64::INFINITY;
     let mut max_z = f64::NEG_INFINITY;
     for pos in &red_arrow_mesh.positions {
-        assert!(
-            pos[0] > bmax[0],
-            "tangential load arrow vertex x={} must stay strictly outside x_max={}",
-            pos[0],
-            bmax[0]
-        );
+        min_x = min_x.min(pos[0]);
+        max_x = max_x.max(pos[0]);
         min_z = min_z.min(pos[2]);
         max_z = max_z.max(pos[2]);
     }
-    let mid_z = 0.5 * (bmin[2] + bmax[2]);
     assert!(
-        min_z < mid_z && max_z > mid_z,
-        "tangential arrows should span symmetrically across face z center {mid_z}: [{min_z}, {max_z}]"
+        max_x > bmax[0] && max_x <= bmax[0] + 2.5 && min_x >= bmax[0] - 1.5,
+        "face-anchored tangential arrows should sit right on x_max={} (not floating 5-10mm out): [{min_x}, {max_x}]",
+        bmax[0]
+    );
+    assert!(
+        max_z < bmax[2] && min_z < bmin[2],
+        "tangential -Z arrows should start at interior anchor dots below z_max={} and extend below z_min={}: [{min_z}, {max_z}]",
+        bmax[2],
+        bmin[2]
     );
 
-    // Grazing-angle load (|dot(dir, n)| ~ 0.65 < 0.7) for both DistributedForce and PointForce
-    // must also stay strictly outside the X-max face.
+    // Grazing-inward load (dot(dir, n) ~ -0.65 < -0.15) for both DistributedForce and PointForce
+    // must keep all arrow vertices strictly outside the X-max face.
     for kind in [
         crate::state::SimLoadKind::DistributedForce,
         crate::state::SimLoadKind::PointForce,
@@ -1668,6 +1692,196 @@ fn sim_tree_expand_collapse_and_per_body_material_sync() -> Result<(), AppError>
             .effective_material_for_body(BodyId(1))
             .material_id,
         "steel_1045"
+    );
+    Ok(())
+}
+
+fn build_boolean_unioned_l_bracket_state() -> Result<StudioState, AppError> {
+    let mut state = StudioState::blank();
+    let actions = [
+        serde_json::json!({"action": "sketch_start", "plane": "xy", "offset_mm": 0.0}),
+        serde_json::json!({"action": "sketch_draw_rect", "min": [0.0, 0.0], "max": [80.0, 40.0]}),
+        serde_json::json!({"action": "sketch_finish", "discard": false}),
+        serde_json::json!({"action": "feature_builder_open", "kind": "extrude"}),
+        serde_json::json!({"action": "feature_builder_set_param", "key": "primary", "value": "10"}),
+        serde_json::json!({"action": "feature_builder_apply"}),
+        serde_json::json!({"action": "sketch_start", "plane": "xy", "offset_mm": 10.0}),
+        serde_json::json!({"action": "sketch_draw_rect", "min": [0.0, 0.0], "max": [12.0, 40.0]}),
+        serde_json::json!({"action": "sketch_finish", "discard": false}),
+        serde_json::json!({"action": "feature_builder_open", "kind": "extrude"}),
+        serde_json::json!({"action": "feature_builder_set_param", "key": "primary", "value": "50"}),
+        serde_json::json!({"action": "feature_builder_apply"}),
+    ];
+    for val in actions {
+        let act: StudioAction =
+            serde_json::from_value(val).map_err(|e| AppError::Cli(e.to_string()))?;
+        state.dispatch_action(&act)?;
+    }
+    Ok(state)
+}
+
+#[test]
+fn sim_coplanar_x_min_hover_collects_all_coplanar_faces_and_strips_interior_seam_edge()
+-> Result<(), AppError> {
+    let mut state = build_boolean_unioned_l_bracket_state()?;
+    let (bid, body) = state
+        .scene
+        .bodies
+        .iter()
+        .next()
+        .ok_or_else(|| AppError::Render("missing unioned L-bracket body".to_owned()))?;
+    let bid = *bid;
+
+    // Collect all B-Rep FaceIds whose triangles sit on x = 0 (`X-min` wall split by z = 10 seam).
+    let mut x_min_fids = BTreeSet::new();
+    for (tri, &fid) in body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+    {
+        let on_x_min = tri.iter().all(|&vi| {
+            body.mesh
+                .welded_positions
+                .get(vi)
+                .is_some_and(|p| p[0].abs() < 1e-3)
+        });
+        if on_x_min {
+            x_min_fids.insert(fid);
+        }
+    }
+    assert!(
+        x_min_fids.len() >= 2,
+        "expected boolean-unioned L-bracket X-min wall to be split across >= 2 faces, got {x_min_fids:?}"
+    );
+
+    // Direct helper check: passing any one X-min FaceId returns all coplanar X-min faces.
+    let first_fid = *x_min_fids
+        .iter()
+        .next()
+        .ok_or_else(|| AppError::Render("missing X-min face id".to_owned()))?;
+    let collected = collect_coplanar_extremal_faces(&state.scene, bid, first_fid);
+    for &fid in &x_min_fids {
+        assert!(
+            collected.contains(&(bid, fid)),
+            "expected coplanar extremal collector to include X-min face {fid:?}"
+        );
+    }
+
+    // Hovering the upper X-min face (`z = 35`) during SimCollectorTarget::Fixed highlights the full X-min wall.
+    state.set_workspace(WorkspaceMode::Sim);
+    state.open_sim_setup_inspector();
+    state.active_sim_collector = Some(SimCollectorTarget::Fixed);
+    state.scene.camera.target = [40.0, 20.0, 30.0];
+    state.scene.camera.eye = [-110.0, -70.0, 90.0];
+    let (w, h) = state.viewport_size;
+    let upper_px = state
+        .scene
+        .camera
+        .project_point([0.0, 20.0, 35.0], w, h)
+        .ok_or_else(|| AppError::Render("upper X-min wall failed to project".to_owned()))?;
+    state.hover_at(f64::from(upper_px[0]), f64::from(upper_px[1]));
+    let hit_fid = state
+        .scene
+        .hover
+        .face_id
+        .ok_or_else(|| AppError::Render("hover_at did not hit upper X-min face".to_owned()))?;
+    assert!(x_min_fids.contains(&hit_fid));
+    assert!(
+        state.scene.selection.hovered_faces.len() >= 2,
+        "expected full coplanar X-min hover set, got {:?}",
+        state.scene.selection.hovered_faces
+    );
+    for &fid in &x_min_fids {
+        assert!(
+            state.scene.selection.hovered_faces.contains(&(bid, fid)),
+            "expected Viewport/StudioState hovered_faces to contain X-min face {fid:?}"
+        );
+    }
+
+    // ViewportSnapshot mirrors coplanar hovered_faces in Sim and clears them outside Sim.
+    let sim_snap = ViewportSnapshot::from_state(&state);
+    assert_eq!(
+        sim_snap.scene.selection.hovered_faces,
+        state.scene.selection.hovered_faces
+    );
+    state.active_sim_collector = None;
+    state.set_workspace(WorkspaceMode::Part);
+    state.hover_at(f64::from(upper_px[0]), f64::from(upper_px[1]));
+    assert!(
+        state.scene.selection.hovered_faces.is_empty(),
+        "expected hovered_faces to stay empty outside Sim"
+    );
+
+    // Merged coplanar perimeter edges on X-min must cancel the shared z = 10 mm seam edge.
+    let x_min_geom = face_geometry_metrics(&state.scene, "X-min")
+        .ok_or_else(|| AppError::Render("missing X-min FaceLoadGeometry".to_owned()))?;
+    assert!(!x_min_geom.perimeter_edges.is_empty());
+    let has_interior_z10_seam = x_min_geom.perimeter_edges.iter().any(|&(a, b)| {
+        let my = 0.5 * (a[1] + b[1]);
+        (a[2] - 10.0).abs() < 1e-2 && (b[2] - 10.0).abs() < 1e-2 && my > 0.1 && my < 39.9
+    });
+    assert!(
+        !has_interior_z10_seam,
+        "expected merged X-min perimeter_edges to cancel shared z = 10 mm coplanar seam"
+    );
+    Ok(())
+}
+
+#[test]
+fn sim_mesh_wireframe_extracts_surface_only_and_renders_via_depth_tested_overlays()
+-> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+    let _ = state.sim_generate_mesh()?;
+
+    assert!(
+        !state.sim_mesh_wireframe_lines.is_empty(),
+        "expected surface wireframe edges after sim_generate_mesh"
+    );
+    let (bmin, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bounding box".to_owned()))?;
+    let on_box_boundary = |p: [f32; 3]| -> bool {
+        let eps = 0.05_f32;
+        (f64::from(p[0]) - bmin[0]).abs() <= f64::from(eps)
+            || (f64::from(p[0]) - bmax[0]).abs() <= f64::from(eps)
+            || (f64::from(p[1]) - bmin[1]).abs() <= f64::from(eps)
+            || (f64::from(p[1]) - bmax[1]).abs() <= f64::from(eps)
+            || (f64::from(p[2]) - bmin[2]).abs() <= f64::from(eps)
+            || (f64::from(p[2]) - bmax[2]).abs() <= f64::from(eps)
+    };
+    for &(a, b) in &state.sim_mesh_wireframe_lines {
+        let mid = [
+            0.5 * (a[0] + b[0]),
+            0.5 * (a[1] + b[1]),
+            0.5 * (a[2] + b[2]),
+        ];
+        assert!(
+            on_box_boundary(a) && on_box_boundary(b) && on_box_boundary(mid),
+            "wireframe edge {a:?} -> {b:?} must lie strictly on exterior surface (no internal tet edges)"
+        );
+    }
+
+    // Wireframe segments route into depth-tested `scene.overlays` rather than un-depth-tested 2D lines.
+    let snap = ViewportSnapshot::from_state(&state);
+    assert!(
+        snap.scene.overlays.len() >= state.sim_mesh_wireframe_lines.len(),
+        "expected sim_mesh_wireframe_lines in depth-tested snap.scene.overlays"
+    );
+    let ov_2d = build_overlay_scene(&snap, 800, 600, 1.0, false);
+    let has_mesh_2d_lines = ov_2d.primitives.iter().any(|p| {
+        matches!(
+            p,
+            OverlayPrimitive::Line { width, color, .. }
+            if (*width - 0.9).abs() < 0.05 && (color[2] - 0.56).abs() < 0.02
+        )
+    });
+    assert!(
+        !has_mesh_2d_lines,
+        "sim mesh wireframe must not emit un-depth-tested 2D OverlayPrimitive::Line primitives"
     );
     Ok(())
 }

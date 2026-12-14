@@ -1,5 +1,6 @@
 //! `StudioState` picking and BVH caching.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cadr::brep::{EdgeId, FaceId, Surface};
@@ -9,7 +10,10 @@ use calibr::model::{BodyId, EntityKindDto, FeatureId};
 use calibr::view::{HoverState, OrbitCamera, PickEntity, PickHit, ProjectionMode, SceneBvh};
 
 use super::inspector::format_persistent_ref_anchor;
-use super::{InspectorPanel, MassPropsCache, PartCollectorTarget, SimCollectorTarget, StudioState};
+use super::{
+    InspectorPanel, MassPropsCache, PartCollectorTarget, SimCollectorTarget, StudioState,
+    WorkspaceMode, collect_coplanar_extremal_faces,
+};
 use crate::document::compute_scene_mass_props;
 use crate::error::AppError;
 
@@ -216,8 +220,18 @@ impl StudioState {
     pub fn hover_at(&mut self, px: f64, py: f64) {
         let bvh = self.cached_bvh();
         let next_hover = hover_pick_with_bvh(&bvh, &self.scene.camera, self.viewport_size, px, py);
-        if self.scene.hover != next_hover {
+        let in_sim = self.workspace == WorkspaceMode::Sim || self.active_sim_collector.is_some();
+        let next_hovered_faces =
+            if in_sim && let (Some(bid), Some(fid)) = (next_hover.body_id, next_hover.face_id) {
+                collect_coplanar_extremal_faces(&self.scene, bid, fid)
+            } else {
+                BTreeSet::new()
+            };
+        if self.scene.hover != next_hover
+            || self.scene.selection.hovered_faces != next_hovered_faces
+        {
             self.scene.hover = next_hover;
+            self.scene.selection.hovered_faces = next_hovered_faces;
             self.bump_scene_revision();
         }
     }

@@ -14,9 +14,9 @@ use calibr::sketch::{
     SketchSegmentId, SketchSegmentKind, analyze_sketch,
 };
 use calibr::view::{
-    CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayPrimitive,
-    OverlayScene, ProjectionMode, RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline,
-    gizmo_handles_to_overlay_lines, render_scene,
+    CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayLine3d,
+    OverlayPrimitive, OverlayScene, ProjectionMode, RenderConfig, ThemeMode, ThemePalette,
+    WgpuViewportPipeline, gizmo_handles_to_overlay_lines, render_scene,
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
@@ -26,8 +26,8 @@ use wgpu_context::DeviceHandle;
 
 use crate::components::icons::CadIcon;
 use crate::state::{
-    StudioState, WorkspaceMode, WorldCallout, sketch_constraint_glyph_hits_parts,
-    sketch_dim_callout_hits_parts,
+    StudioState, WorkspaceMode, WorldCallout, collect_coplanar_extremal_faces,
+    sketch_constraint_glyph_hits_parts, sketch_dim_callout_hits_parts,
 };
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [17, 20, 25, 255];
@@ -94,6 +94,8 @@ pub struct ViewportSnapshot {
     pub in_drawing_workspace: bool,
     /// `true` when the active workbench is [`WorkspaceMode::Render`].
     pub in_render_workspace: bool,
+    /// `true` when the active workbench is [`WorkspaceMode::Sim`] or a Sim collector is active.
+    pub in_sim_workspace: bool,
     /// Active progressive path-traced RGBA8 preview `(width, height, rgba_blob)` in Render workspace.
     pub render_frame_rgba: Option<(u32, u32, Blob<u8>)>,
     /// Document lifecycle state (controls ViewCube visibility in read-only released mode).
@@ -154,6 +156,8 @@ impl ViewportSnapshot {
     pub fn from_state(state: &StudioState) -> Self {
         let in_drawing_workspace = state.workspace == WorkspaceMode::Drawing;
         let in_render_workspace = state.workspace == WorkspaceMode::Render;
+        let in_sim_workspace =
+            state.workspace == WorkspaceMode::Sim || state.active_sim_collector.is_some();
         let render_frame_rgba = if in_render_workspace {
             state
                 .render_studio
@@ -195,6 +199,7 @@ impl ViewportSnapshot {
             scene.scalar_legend = None;
             scene.overlays.clear();
             scene.overlay_meshes.clear();
+            scene.selection.hovered_faces.clear();
             if scene.drawing_sheet.is_none() {
                 scene.bodies.clear();
             }
@@ -213,6 +218,24 @@ impl ViewportSnapshot {
             scene.drawing_sheet = None;
             if state.lifecycle == LifecycleState::Released && scene.show_viewcube {
                 scene.show_viewcube = false;
+            }
+            if in_sim_workspace
+                && let (Some(bid), Some(fid)) = (scene.hover.body_id, scene.hover.face_id)
+            {
+                scene.selection.hovered_faces = collect_coplanar_extremal_faces(&scene, bid, fid);
+            } else {
+                scene.selection.hovered_faces.clear();
+            }
+            if !state.sim_mesh_wireframe_lines.is_empty() {
+                let mesh_wire_col = sim_mesh_wire_color(state.theme);
+                scene.overlays.reserve(state.sim_mesh_wireframe_lines.len());
+                for &(ma, mb) in &state.sim_mesh_wireframe_lines {
+                    scene.overlays.push(OverlayLine3d {
+                        start: [f64::from(ma[0]), f64::from(ma[1]), f64::from(ma[2])],
+                        end: [f64::from(mb[0]), f64::from(mb[1]), f64::from(mb[2])],
+                        color: mesh_wire_col,
+                    });
+                }
             }
             (
                 state.active_sketch.clone(),
@@ -236,6 +259,7 @@ impl ViewportSnapshot {
             theme: state.theme,
             in_drawing_workspace,
             in_render_workspace,
+            in_sim_workspace,
             render_frame_rgba,
             lifecycle: state.lifecycle,
             active_sketch,
@@ -470,6 +494,14 @@ pub fn sync_bridge_live(
         }
         if let Some(hover) = delta.hover {
             scene.hover = hover;
+            if !snap.in_drawing_workspace
+                && snap.in_sim_workspace
+                && let (Some(bid), Some(fid)) = (hover.body_id, hover.face_id)
+            {
+                scene.selection.hovered_faces = collect_coplanar_extremal_faces(&scene, bid, fid);
+            } else {
+                scene.selection.hovered_faces.clear();
+            }
         }
         if let Some(preview_bodies) = delta.preview_bodies {
             for (bid, body) in preview_bodies {
@@ -685,24 +717,6 @@ pub(crate) fn build_overlay_scene(
                 end: [pb[0], pb[1]],
                 color: g_line.color,
                 width: 2.0 * scale,
-                dashed: false,
-            });
-        }
-    }
-
-    let mesh_wire_col = sim_mesh_wire_color(snap.theme);
-    for &(ma, mb) in &snap.sim_mesh_wireframe_lines {
-        let wa = [f64::from(ma[0]), f64::from(ma[1]), f64::from(ma[2])];
-        let wb = [f64::from(mb[0]), f64::from(mb[1]), f64::from(mb[2])];
-        if let (Some(pa), Some(pb)) = (
-            snap.scene.camera.project_point(wa, vp_w, vp_h),
-            snap.scene.camera.project_point(wb, vp_w, vp_h),
-        ) {
-            combined.push(OverlayPrimitive::Line {
-                start: [pa[0], pa[1]],
-                end: [pb[0], pb[1]],
-                color: mesh_wire_col,
-                width: 0.9 * scale,
                 dashed: false,
             });
         }
@@ -1305,15 +1319,6 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
         }
     }
     lines.extend(snap.overlay_3d_lines.iter().cloned());
-
-    let mesh_wire_col = sim_mesh_wire_color(snap.theme);
-    for &(ma, mb) in &snap.sim_mesh_wireframe_lines {
-        lines.push(GpuOverlayLine3d {
-            start: [f64::from(ma[0]), f64::from(ma[1]), f64::from(ma[2])],
-            end: [f64::from(mb[0]), f64::from(mb[1]), f64::from(mb[2])],
-            color: mesh_wire_col,
-        });
-    }
 
     for &(wa, wb, color) in &snap.witness_lines {
         lines.push(GpuOverlayLine3d {

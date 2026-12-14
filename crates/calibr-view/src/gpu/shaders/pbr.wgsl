@@ -166,18 +166,24 @@ fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
     return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u), vec4<f32>(1.5, 0.0, 0.0, 0.1));
 }
 
-fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
+fn lookup_face_multi_flags(body_id: u32, face_id: u32) -> u32 {
+    var flags: u32 = 0u;
+    let hov_id = face_id | 2147483648u;
     let n = arrayLength(&selected_faces);
     for (var i: u32 = 0u; i < n; i = i + 1u) {
         let sf = selected_faces[i];
         if (sf.body_id == 4294967295u) {
             break;
         }
-        if (sf.body_id == body_id && sf.face_id == face_id) {
-            return true;
+        if (sf.body_id == body_id) {
+            if (sf.face_id == face_id) {
+                flags = flags | 1u;
+            } else if (sf.face_id == hov_id) {
+                flags = flags | 2u;
+            }
         }
     }
-    return false;
+    return flags;
 }
 
 // 2nd-order spherical harmonics diffuse irradiance matching pbr::sample_hdri_irradiance.
@@ -637,12 +643,14 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
     let body_hovered = (body_flags & 2u) != 0u;
     let uniform_selected = (in.ids.x == frame.hover_select_ids.z)
         && (frame.hover_select_ids.w == 4294967295u || in.ids.y == frame.hover_select_ids.w);
-    let face_selected = is_face_multi_selected(in.ids.x, in.ids.y);
+    let face_flags = lookup_face_multi_flags(in.ids.x, in.ids.y);
+    let face_selected = (face_flags & 1u) != 0u;
     let is_selected = body_selected || uniform_selected || face_selected;
 
     let is_hovered = (in.ids.x == frame.hover_select_ids.x
         && (frame.hover_select_ids.y == 4294967295u || in.ids.y == frame.hover_select_ids.y))
-        || (body_hovered && frame.hover_select_ids.y == 4294967295u);
+        || (body_hovered && frame.hover_select_ids.y == 4294967295u)
+        || ((face_flags & 2u) != 0u);
 
     if (is_selected) {
         rgb = mix(rgb, vec3<f32>(0.055, 0.647, 0.914), 0.36);

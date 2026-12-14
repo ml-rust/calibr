@@ -58,6 +58,9 @@ pub const MAX_UNIFORM_BODIES: usize = 256;
 /// uniform fallback path (packed as `MAX_UNIFORM_SELECTED_FACES / 2` `vec4<u32>` entries).
 pub const MAX_UNIFORM_SELECTED_FACES: usize = 256;
 
+/// High bit set on [`GpuSelectedFace::face_id`] to distinguish multi-hovered faces from selected faces.
+const HOVER_FACE_BIT: u32 = 0x8000_0000;
+
 /// Byte size of the uniform fallback body-style block (`16 + 256 * 48 = 12304` bytes, `<= 16 KiB`).
 const BODY_STYLE_UNIFORM_BLOCK_BYTES: u64 =
     16 + (MAX_UNIFORM_BODIES as u64) * (std::mem::size_of::<GpuBodyStyle>() as u64);
@@ -103,18 +106,24 @@ fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
     return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u), vec4<f32>(1.5, 0.0, 0.0, 0.1));
 }
 
-fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
+fn lookup_face_multi_flags(body_id: u32, face_id: u32) -> u32 {
+    var flags: u32 = 0u;
+    let hov_id = face_id | 2147483648u;
     let n = arrayLength(&selected_faces);
     for (var i: u32 = 0u; i < n; i = i + 1u) {
         let sf = selected_faces[i];
         if (sf.body_id == 4294967295u) {
             break;
         }
-        if (sf.body_id == body_id && sf.face_id == face_id) {
-            return true;
+        if (sf.body_id == body_id) {
+            if (sf.face_id == face_id) {
+                flags = flags | 1u;
+            } else if (sf.face_id == hov_id) {
+                flags = flags | 2u;
+            }
         }
     }
-    return false;
+    return flags;
 }";
 
 const UNIFORM_LOOKUPS_WGSL: &str = "\
@@ -128,23 +137,33 @@ fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
     return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u), vec4<f32>(1.5, 0.0, 0.0, 0.1));
 }
 
-fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
+fn lookup_face_multi_flags(body_id: u32, face_id: u32) -> u32 {
+    var flags: u32 = 0u;
+    let hov_id = face_id | 2147483648u;
     for (var i: u32 = 0u; i < 128u; i = i + 1u) {
         let pair = selected_faces_ubo.pairs[i];
         if (pair.x == 4294967295u) {
             break;
         }
-        if (pair.x == body_id && pair.y == face_id) {
-            return true;
+        if (pair.x == body_id) {
+            if (pair.y == face_id) {
+                flags = flags | 1u;
+            } else if (pair.y == hov_id) {
+                flags = flags | 2u;
+            }
         }
         if (pair.z == 4294967295u) {
             break;
         }
-        if (pair.z == body_id && pair.w == face_id) {
-            return true;
+        if (pair.z == body_id) {
+            if (pair.w == face_id) {
+                flags = flags | 1u;
+            } else if (pair.w == hov_id) {
+                flags = flags | 2u;
+            }
         }
     }
-    return false;
+    return flags;
 }";
 
 /// Returns `true` when `limits` allows binding the fragment-stage read-only storage buffers
@@ -422,12 +441,24 @@ fn pack_selected_faces(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<Gp
         return Vec::new();
     }
     let max_faces = uniform_limit.map_or(usize::MAX, |max| max.saturating_sub(1));
-    let cap = scene.selection.selected_faces.len().min(max_faces) + 1;
-    let mut sel_faces = Vec::with_capacity(cap.max(2));
+    let total_entries = scene
+        .selection
+        .selected_faces
+        .len()
+        .saturating_add(scene.selection.hovered_faces.len())
+        .min(max_faces);
+    let mut sel_faces = Vec::with_capacity(total_entries.max(1) + 1);
     for &(bid, fid) in scene.selection.selected_faces.iter().take(max_faces) {
         sel_faces.push(GpuSelectedFace {
             body_id: u32::try_from(bid.0).unwrap_or(NO_ENTITY_ID),
-            face_id: fid.index(),
+            face_id: fid.index() & !HOVER_FACE_BIT,
+        });
+    }
+    let remaining = max_faces.saturating_sub(sel_faces.len());
+    for &(bid, fid) in scene.selection.hovered_faces.iter().take(remaining) {
+        sel_faces.push(GpuSelectedFace {
+            body_id: u32::try_from(bid.0).unwrap_or(NO_ENTITY_ID),
+            face_id: fid.index() | HOVER_FACE_BIT,
         });
     }
     sel_faces.push(GpuSelectedFace {

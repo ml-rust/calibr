@@ -46,6 +46,7 @@ pub use copilot_types::{
     ConnectionStatus, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
     CopilotTab, ToolTraceEntry, format_token_count,
 };
+pub(crate) use fea::collect_coplanar_extremal_faces;
 #[cfg(any(test, feature = "video-export"))]
 pub(crate) use fea_solve::face_anchor_and_normal;
 #[cfg(test)]

@@ -137,6 +137,30 @@ pub enum StudioAction {
         /// Parameter expression or value string (for example `"25 mm"`).
         value: String,
     },
+    /// Removes an unreferenced named model parameter via `PatchOp::RemoveParam`.
+    ParamRemove {
+        /// Parameter identifier to remove.
+        name: String,
+    },
+    /// Opens the Design Table modal for viewing and editing FamilyTable configurations.
+    DesignTableOpen,
+    /// Creates or updates a FamilyTable configuration via `PatchOp::UpsertConfig`.
+    DesignTableUpsertConfig {
+        /// Configuration display name.
+        name: String,
+        /// Per-configuration parameter expression overrides.
+        #[serde(default)]
+        param_overrides: BTreeMap<String, String>,
+        /// Optional configuration material designation override.
+        #[serde(default)]
+        material: Option<String>,
+        /// Optional configuration manufacturing part number override.
+        #[serde(default)]
+        part_number: Option<String>,
+        /// When `true`, immediately activates this configuration after upserting.
+        #[serde(default)]
+        activate: bool,
+    },
     /// Snaps the 3D viewport camera to a standard view
     /// (`"front"|"back"|"left"|"right"|"top"|"bottom"|"iso"`).
     ViewStandard {
@@ -891,6 +915,9 @@ impl StudioAction {
             Self::DocReset => "doc_reset",
             Self::DocApplyCst { .. } => "doc_apply_cst",
             Self::ParamSet { .. } => "param_set",
+            Self::ParamRemove { .. } => "param_remove",
+            Self::DesignTableOpen => "design_table_open",
+            Self::DesignTableUpsertConfig { .. } => "design_table_upsert_config",
             Self::ViewStandard { .. } => "view_standard",
             Self::ViewFit => "view_fit",
             Self::ViewShading { .. } => "view_shading",

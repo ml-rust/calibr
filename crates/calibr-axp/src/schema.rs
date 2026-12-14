@@ -1353,6 +1353,36 @@ pub(crate) fn studio_action_input_schema() -> Value {
             ]),
             &["target_edge_mm"],
         ),
+        branch(
+            "param_remove",
+            "Remove an unreferenced named model parameter.",
+            props(&[("name", json!({ "type": "string" }))]),
+            &["name"],
+        ),
+        branch(
+            "design_table_open",
+            "Open the Design Table modal for FamilyTable configurations.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "design_table_upsert_config",
+            "Create or update a FamilyTable configuration and optional parameter overrides.",
+            props(&[
+                ("name", json!({ "type": "string" })),
+                (
+                    "param_overrides",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    }),
+                ),
+                ("material", json!({ "type": ["string", "null"] })),
+                ("part_number", json!({ "type": ["string", "null"] })),
+                ("activate", json!({ "type": "boolean" })),
+            ]),
+            &["name"],
+        ),
     ];
 
     json!({

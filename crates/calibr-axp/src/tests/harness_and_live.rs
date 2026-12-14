@@ -1408,6 +1408,9 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::DocReset => "doc_reset",
             StudioAction::DocApplyCst { .. } => "doc_apply_cst",
             StudioAction::ParamSet { .. } => "param_set",
+            StudioAction::ParamRemove { .. } => "param_remove",
+            StudioAction::DesignTableOpen => "design_table_open",
+            StudioAction::DesignTableUpsertConfig { .. } => "design_table_upsert_config",
             StudioAction::ViewStandard { .. } => "view_standard",
             StudioAction::ViewFit => "view_fit",
             StudioAction::ViewShading { .. } => "view_shading",
@@ -1575,6 +1578,17 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         StudioAction::ParamSet {
             name: "w".to_owned(),
             value: "25 mm".to_owned(),
+        },
+        StudioAction::ParamRemove {
+            name: "w".to_owned(),
+        },
+        StudioAction::DesignTableOpen,
+        StudioAction::DesignTableUpsertConfig {
+            name: "Variant".to_owned(),
+            param_overrides: [("w".to_owned(), "30 mm".to_owned())].into_iter().collect(),
+            material: Some("Al 6061".to_owned()),
+            part_number: Some("PN-100".to_owned()),
+            activate: false,
         },
         StudioAction::ViewStandard {
             view: "iso".to_owned(),
@@ -1900,7 +1914,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             clear: Some(false),
         },
     ];
-    assert_eq!(samples.len(), 128);
+    assert_eq!(samples.len(), 131);
 
     let schema = studio_action_input_schema();
     let branches = schema

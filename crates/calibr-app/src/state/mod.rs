@@ -62,9 +62,9 @@ pub use part_types::{
 pub use sheet_metal::build_flat_pattern_dxf_string;
 pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{
-    MaterialCatalogEntry, MaterialLibraryModalState, SimCollectorTarget, SimLoadDirection,
-    SimLoadItem, SimLoadKind, SimMeshControlItem, SimSetupState, SimStudyKind, SimSupportItem,
-    SimSupportKind, SimTargetRegion,
+    DesignTableModalState, MaterialCatalogEntry, MaterialLibraryModalState, SimCollectorTarget,
+    SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshControlItem, SimSetupState, SimStudyKind,
+    SimSupportItem, SimSupportKind, SimTargetRegion,
 };
 pub(crate) use sketch::{sketch_constraint_glyph_hits_parts, sketch_dim_callout_hits_parts};
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};

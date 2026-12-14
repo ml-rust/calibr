@@ -811,6 +811,15 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     hash_str(&mut dom_h, &mat_modal.category);
     hash_str(&mut dom_h, &mat_modal.search);
     hash_str(&mut dom_h, &mat_modal.preview_slug);
+    let dt_modal = &state.design_table_modal;
+    dom_h.update(&[u8::from(dt_modal.open)]);
+    hash_str(&mut dom_h, &dt_modal.new_config_name);
+    dom_h.update(
+        &dt_modal
+            .selected_config_id
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
 
     if let Some(hud) = &state.dim_hud {
         dom_h.update(&[1]);
@@ -2549,6 +2558,29 @@ mod tests {
             let (mc, _, _, _, _) = dom_has_classes(&renderer);
             assert!(!mc, "inspector panel must not render .mode-chip");
         }
+
+        state.design_table_modal.open = true;
+        let _ = renderer.render_frame(&state, false, None)?;
+        let (mc_dt, _, vgrid_dt, _, _) = dom_has_classes(&renderer);
+        assert!(!mc_dt, "design_table modal must not render .mode-chip");
+        assert!(vgrid_dt, "design_table modal must render VirtualDataGrid");
+        assert!(
+            renderer
+                .element_rect_physical("design_table.modal")
+                .is_some(),
+            "missing semantic id 'design_table.modal'"
+        );
+        assert!(
+            renderer
+                .element_rect_physical("design_table.grid")
+                .is_some(),
+            "missing semantic id 'design_table.grid'"
+        );
+        state.dismiss_overlays();
+        assert!(
+            !state.design_table_modal.open,
+            "dismiss_overlays must close design_table_modal"
+        );
         Ok(())
     }
 

@@ -21,9 +21,9 @@ use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 
 use super::{
     ActiveGizmoDrag, ActiveSketchDrag, AssemblyComponentRecord, BodyTreeRow, CommandPaletteState,
-    ContextMenuState, CopilotState, DimHudState, DocumentTabEntry, DrawingSheetConfig,
-    ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel, MassPropsCache,
-    MaterialLibraryModalState, OnboardingTutorial, ParamRow, PartCollectorTarget,
+    ContextMenuState, CopilotState, DesignTableModalState, DimHudState, DocumentTabEntry,
+    DrawingSheetConfig, ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel,
+    MassPropsCache, MaterialLibraryModalState, OnboardingTutorial, ParamRow, PartCollectorTarget,
     PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget, SimSetupState,
     SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
 };
@@ -217,6 +217,8 @@ pub struct StudioState {
     pub sim_setup: SimSetupState,
     /// Transient modal state for the 2-pane Material Library picker.
     pub material_library_modal: MaterialLibraryModalState,
+    /// Transient modal state for the FamilyTable Design Table editor.
+    pub design_table_modal: DesignTableModalState,
     /// Active Class B face-selection collector in `InspectorPanel::SimSetup`, if any.
     pub active_sim_collector: Option<SimCollectorTarget>,
     /// Active Class B B-Rep selection collector in `FeatureBuilder` or `ToolSetup`, if any.
@@ -468,6 +470,7 @@ impl Default for StudioState {
             last_pick_index: 0,
             sim_setup: SimSetupState::default(),
             material_library_modal: MaterialLibraryModalState::default(),
+            design_table_modal: DesignTableModalState::default(),
             active_sim_collector: None,
             active_part_collector: None,
             pending_sketch_plane_pick: false,

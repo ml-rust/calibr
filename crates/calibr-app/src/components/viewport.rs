@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use blitz_traits::events::BlitzPointerId;
-use calibr::model::{Dimension, Unit};
+use calibr::model::{ConfigId, Configuration, Dimension, Unit};
 use calibr::view::{NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
@@ -21,7 +21,10 @@ use dioxus_native::{CustomWidgetAttr, NodeHandle};
 use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, ViewportInputFocus, register_mounted_node};
-use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
+use crate::components::widgets::{
+    GridCellEdit, GridColumnSpec, GridRowData, PopoverSelect, SelectOption, UnitExprInput,
+    VirtualDataGrid,
+};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
@@ -310,6 +313,11 @@ pub fn Viewport() -> Element {
         viewport_bounds,
         material_library_modal,
         sim_material_id,
+        design_table_modal,
+        design_table_configs,
+        design_table_params,
+        active_config_id,
+        active_config_name,
     ) = {
         let app = state.read();
         let live_dims = match (
@@ -359,6 +367,21 @@ pub fn Viewport() -> Element {
             app.viewport_size,
             app.material_library_modal.clone(),
             app.sim_setup.material_id.clone(),
+            app.design_table_modal.clone(),
+            app.history
+                .doc
+                .configs()
+                .into_iter()
+                .map(Configuration::from)
+                .collect::<Vec<_>>(),
+            app.history
+                .doc
+                .params()
+                .into_iter()
+                .map(|p| (p.name.clone(), p.expr.clone()))
+                .collect::<Vec<_>>(),
+            app.active_config_id.map(|id| id.0),
+            app.active_config.clone(),
         )
     };
 
@@ -2231,6 +2254,298 @@ pub fn Viewport() -> Element {
                                             sync_bridge(&bridge.read(), &app);
                                         },
                                         "Apply Material"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Centered FamilyTable Design Table Modal
+            if design_table_modal.open {
+                {
+                    let mut columns = vec![GridColumnSpec {
+                        key: "config".to_owned(),
+                        title: "Config".to_owned(),
+                        width_px: 132.0,
+                        editable: true,
+                        numeric: false,
+                    }];
+                    for (pname, _) in &design_table_params {
+                        columns.push(GridColumnSpec {
+                            key: format!("param:{pname}"),
+                            title: pname.clone(),
+                            width_px: 108.0,
+                            editable: true,
+                            numeric: true,
+                        });
+                    }
+                    columns.push(GridColumnSpec {
+                        key: "material".to_owned(),
+                        title: "Material".to_owned(),
+                        width_px: 112.0,
+                        editable: true,
+                        numeric: false,
+                    });
+                    columns.push(GridColumnSpec {
+                        key: "part_number".to_owned(),
+                        title: "Part #".to_owned(),
+                        width_px: 96.0,
+                        editable: true,
+                        numeric: false,
+                    });
+
+                    let rows: Vec<GridRowData> = design_table_configs
+                        .iter()
+                        .map(|cfg| {
+                            let mut cells = Vec::with_capacity(columns.len());
+                            cells.push(cfg.name.clone());
+                            for (pname, base_expr) in &design_table_params {
+                                let cell = cfg
+                                    .param_overrides
+                                    .get(pname)
+                                    .cloned()
+                                    .unwrap_or_else(|| base_expr.clone());
+                                cells.push(cell);
+                            }
+                            cells.push(cfg.material.clone().unwrap_or_default());
+                            cells.push(cfg.part_number.clone().unwrap_or_default());
+                            GridRowData {
+                                id: cfg.id.0.to_string(),
+                                cells,
+                            }
+                        })
+                        .collect();
+
+                    let selected_cfg_u64 = design_table_modal
+                        .selected_config_id
+                        .or(active_config_id)
+                        .or_else(|| design_table_configs.first().map(|c| c.id.0));
+                    let selected_cfg_name = selected_cfg_u64.and_then(|id| {
+                        design_table_configs
+                            .iter()
+                            .find(|c| c.id.0 == id)
+                            .map(|c| c.name.clone())
+                    });
+                    let selected_row_id = selected_cfg_u64.map(|id| id.to_string());
+                    let can_delete_cfg = design_table_configs.len() > 1
+                        && selected_cfg_u64.is_some()
+                        && selected_cfg_u64 != active_config_id;
+                    let grid_height = ((rows.len().clamp(3, 10) as f32) * 26.0).max(96.0);
+
+                    rsx! {
+                        div { class: "modal-backdrop",
+                            div {
+                                id: "design_table.modal",
+                                class: "modal-card design-table-modal-card",
+                                onmousedown: move |evt| evt.stop_propagation(),
+                                div { class: "modal-header material-modal-header",
+                                    span { class: "modal-title", "Design Table" }
+                                    span { class: "material-preview-meta mono",
+                                        "Active: {active_config_name}"
+                                    }
+                                    button {
+                                        id: "design_table.close_x",
+                                        class: "icon-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.design_table_modal.open = false;
+                                            app.text_input_focused = false;
+                                        },
+                                        "×"
+                                    }
+                                }
+                                div { class: "design-table-toolbar",
+                                    input {
+                                        id: "design_table.new_name",
+                                        class: "field-input design-table-name-input",
+                                        r#type: "text",
+                                        placeholder: "New configuration name...",
+                                        value: "{design_table_modal.new_config_name}",
+                                        onfocus: move |_| {
+                                            state.write().text_input_focused = true;
+                                        },
+                                        onblur: move |_| {
+                                            state.write().text_input_focused = false;
+                                        },
+                                        oninput: move |evt: FormEvent| {
+                                            state.write().design_table_modal.new_config_name =
+                                                evt.value();
+                                        },
+                                    }
+                                    button {
+                                        id: "design_table.add_config",
+                                        class: "secondary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let draft = app.design_table_modal.new_config_name.trim().to_owned();
+                                            let next_id = app
+                                                .history
+                                                .doc
+                                                .configs()
+                                                .into_iter()
+                                                .map(|c| c.id.0)
+                                                .max()
+                                                .unwrap_or(0)
+                                                .saturating_add(1);
+                                            let name = if draft.is_empty() {
+                                                format!("Config {next_id}")
+                                            } else {
+                                                draft
+                                            };
+                                            let cfg = Configuration::new(ConfigId(next_id), name);
+                                            match app.upsert_design_table_config(cfg, false) {
+                                                Ok(cid) => {
+                                                    app.design_table_modal.new_config_name.clear();
+                                                    app.design_table_modal.selected_config_id =
+                                                        Some(cid.0);
+                                                }
+                                                Err(err) => {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "+ Add Config"
+                                    }
+                                }
+                                div { class: "design-table-grid-wrap",
+                                    if rows.is_empty() {
+                                        div { class: "material-list-empty",
+                                            "No configurations defined. Add a configuration above to create a FamilyTable."
+                                        }
+                                    } else {
+                                        VirtualDataGrid {
+                                            id: "design_table.grid".to_owned(),
+                                            columns,
+                                            rows,
+                                            row_height_px: 26.0,
+                                            viewport_height_px: grid_height,
+                                            selected_row_id,
+                                            on_row_click: move |row_id: String| {
+                                                if let Ok(cid) = row_id.parse::<u64>() {
+                                                    state
+                                                        .write()
+                                                        .design_table_modal
+                                                        .selected_config_id = Some(cid);
+                                                }
+                                            },
+                                            on_cell_edit: move |edit: GridCellEdit| {
+                                                let Ok(cid_u64) = edit.row_id.parse::<u64>() else {
+                                                    return;
+                                                };
+                                                let mut app = state.write();
+                                                app.ensure_history_seeded();
+                                                let Some(decl) = app
+                                                    .history
+                                                    .doc
+                                                    .configs()
+                                                    .into_iter()
+                                                    .find(|c| c.id.0 == cid_u64)
+                                                else {
+                                                    return;
+                                                };
+                                                let mut cfg = Configuration::from(decl);
+                                                let trimmed = edit.value.trim();
+                                                if edit.col_key == "config" {
+                                                    if trimmed.is_empty() {
+                                                        return;
+                                                    }
+                                                    cfg.name = trimmed.to_owned();
+                                                } else if let Some(pname) =
+                                                    edit.col_key.strip_prefix("param:")
+                                                {
+                                                    if trimmed.is_empty() {
+                                                        cfg.param_overrides.remove(pname);
+                                                    } else {
+                                                        match crate::document::resolve_param_expr_with_unit(
+                                                            &app.history.doc,
+                                                            pname,
+                                                            trimmed,
+                                                        ) {
+                                                            Ok(resolved) => {
+                                                                cfg.param_overrides.insert(
+                                                                    pname.to_owned(),
+                                                                    resolved,
+                                                                );
+                                                            }
+                                                            Err(err) => {
+                                                                app.toast =
+                                                                    Some((true, format!("{err}")));
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
+                                                } else if edit.col_key == "material" {
+                                                    cfg.material = (!trimmed.is_empty())
+                                                        .then(|| trimmed.to_owned());
+                                                } else if edit.col_key == "part_number" {
+                                                    cfg.part_number = (!trimmed.is_empty())
+                                                        .then(|| trimmed.to_owned());
+                                                }
+                                                if let Err(err) =
+                                                    app.upsert_design_table_config(cfg, false)
+                                                {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                        }
+                                    }
+                                }
+                                div { class: "material-modal-footer",
+                                    button {
+                                        id: "design_table.delete",
+                                        class: "secondary-btn",
+                                        disabled: !can_delete_cfg,
+                                        onclick: move |_| {
+                                            let Some(cid) = selected_cfg_u64 else {
+                                                return;
+                                            };
+                                            let mut app = state.write();
+                                            match app.remove_design_table_config(ConfigId(cid)) {
+                                                Ok(()) => {
+                                                    app.design_table_modal.selected_config_id =
+                                                        app.active_config_id.map(|id| id.0);
+                                                }
+                                                Err(err) => {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Delete Config"
+                                    }
+                                    button {
+                                        id: "design_table.activate",
+                                        class: "primary-btn",
+                                        disabled: selected_cfg_name.is_none(),
+                                        onclick: move |_| {
+                                            let Some(ref cfg_name) = selected_cfg_name else {
+                                                return;
+                                            };
+                                            let mut app = state.write();
+                                            if let Err(err) = app.dispatch_human_action(
+                                                &StudioAction::SidebarApplyConfig {
+                                                    name: cfg_name.clone(),
+                                                },
+                                            ) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Activate Config"
+                                    }
+                                    button {
+                                        id: "design_table.close",
+                                        class: "secondary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.design_table_modal.open = false;
+                                            app.text_input_focused = false;
+                                        },
+                                        "Close"
                                     }
                                 }
                             }

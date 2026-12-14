@@ -764,6 +764,17 @@ impl Default for MaterialLibraryModalState {
     }
 }
 
+/// Transient modal state for the FamilyTable Design Table editor.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DesignTableModalState {
+    /// Whether the Design Table modal overlay is open.
+    pub open: bool,
+    /// Draft name for adding a new FamilyTable configuration row.
+    pub new_config_name: String,
+    /// Currently selected configuration identifier in the grid (`ConfigId::0`), if any.
+    pub selected_config_id: Option<u64>,
+}
+
 /// Structured engineering material entry populated from `matlr::MaterialRegistry::with_builtin_presets()`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialCatalogEntry {

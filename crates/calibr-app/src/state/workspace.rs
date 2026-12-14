@@ -971,6 +971,7 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) explode_draft_distance_text: String,
     pub(crate) sim_setup: SimSetupState,
     pub(crate) material_library_modal: super::MaterialLibraryModalState,
+    pub(crate) design_table_modal: super::DesignTableModalState,
     pub(crate) active_sim_collector: Option<SimCollectorTarget>,
     pub(crate) active_part_collector: Option<PartCollectorTarget>,
     pub(crate) collapsed_features: BTreeSet<u64>,

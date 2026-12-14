@@ -963,6 +963,87 @@ impl StudioState {
                     }),
                 )
             }
+            StudioAction::ParamRemove { name } => {
+                self.remove_param(name)?;
+                let rev = self.geometry_revision;
+                (
+                    format!("Removed parameter {name}"),
+                    json!({
+                        "name": name,
+                        "revision": rev,
+                        "param_count": self.params.len(),
+                        "undo_depth": self.history.undo_stack.undo_len(),
+                        "redo_depth": self.history.undo_stack.redo_len(),
+                    }),
+                )
+            }
+            StudioAction::DesignTableOpen => {
+                self.design_table_modal.open = true;
+                self.design_table_modal.selected_config_id = self.active_config_id.map(|id| id.0);
+                (
+                    "Opened Design Table".to_owned(),
+                    json!({
+                        "open": true,
+                        "config_count": self.configs.len(),
+                        "active_config": self.active_config,
+                    }),
+                )
+            }
+            StudioAction::DesignTableUpsertConfig {
+                name,
+                param_overrides,
+                material,
+                part_number,
+                activate,
+            } => {
+                self.ensure_history_seeded();
+                let trimmed = name.trim();
+                let mut cfg = self
+                    .history
+                    .doc
+                    .configs()
+                    .into_iter()
+                    .find(|decl| decl.name.eq_ignore_ascii_case(trimmed))
+                    .map(calibr::model::Configuration::from)
+                    .unwrap_or_else(|| {
+                        let next_id = self
+                            .history
+                            .doc
+                            .configs()
+                            .into_iter()
+                            .map(|c| c.id.0)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        calibr::model::Configuration::new(calibr::model::ConfigId(next_id), trimmed)
+                    });
+                for (k, v) in param_overrides {
+                    if v.trim().is_empty() {
+                        cfg.param_overrides.remove(k);
+                    } else {
+                        let resolved =
+                            crate::document::resolve_param_expr_with_unit(&self.history.doc, k, v)?;
+                        cfg.param_overrides.insert(k.clone(), resolved);
+                    }
+                }
+                if let Some(mat) = material {
+                    let m = mat.trim();
+                    cfg.material = (!m.is_empty()).then(|| m.to_owned());
+                }
+                if let Some(pn) = part_number {
+                    let p = pn.trim();
+                    cfg.part_number = (!p.is_empty()).then(|| p.to_owned());
+                }
+                let cid = self.upsert_design_table_config(cfg, *activate)?;
+                (
+                    format!("Updated Design Table config '{trimmed}'"),
+                    json!({
+                        "config_id": cid.0,
+                        "active_config": self.active_config,
+                        "config_count": self.configs.len(),
+                    }),
+                )
+            }
             StudioAction::ViewStandard { view } => {
                 let sv = parse_standard_view(view)?;
                 self.snap_view(sv);

@@ -5043,3 +5043,64 @@
   background-color: var(--bg-elevated);
   flex-shrink: 0;
 }
+
+/* Parameters Add/Delete & FamilyTable Design Table Modal */
+.params-header-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.params-add-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.params-name-input {
+  width: 62px;
+  min-width: 0;
+}
+
+.params-expr-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.compact-btn {
+  height: 2.0rem;
+  padding: 0 6px;
+  font-size: 1.05rem;
+}
+
+.modal-card.design-table-modal-card {
+  width: 720px;
+  max-width: 94%;
+  max-height: 480px;
+}
+
+.design-table-toolbar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.design-table-name-input {
+  flex: 1;
+  min-width: 140px;
+}
+
+.design-table-grid-wrap {
+  padding: 10px 14px;
+  overflow: auto;
+  flex: 1;
+  min-height: 120px;
+}

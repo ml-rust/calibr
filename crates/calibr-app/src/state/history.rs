@@ -1,8 +1,12 @@
 //! `StudioState` undo/redo history and CST patch application.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use calibr::model::{CstPatch, FeatureDag, FeatureId, ModelError, ModelStore, PatchOp};
+use calibr::model::{
+    CstPatch, Expr, FeatureDag, FeatureId, ModelError, ModelStore, ParameterTable, PatchOp,
+    is_valid_param_name,
+};
 
 use super::{InspectorPanel, StudioState};
 use crate::document::{CommandHistory, open_session_model_store_guarded};
@@ -120,6 +124,121 @@ impl StudioState {
             }
         }
         self.toast = Some((false, format!("Updated {trimmed_name} = {resolved_expr}")));
+        Ok(())
+    }
+
+    /// Adds a new named model parameter via `PatchOp::UpsertParam` with full undo/redo.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the name is invalid, already exists, or expression evaluation fails.
+    pub fn add_param(&mut self, name: &str, expr: &str) -> Result<(), AppError> {
+        let trimmed_name = name.trim();
+        let trimmed_expr = expr.trim();
+        if trimmed_name.is_empty() || trimmed_expr.is_empty() {
+            return Err(AppError::Cli(
+                "parameter name and expression must be non-empty".to_string(),
+            ));
+        }
+        if !is_valid_param_name(trimmed_name) {
+            return Err(AppError::Cli(format!(
+                "invalid parameter name '{trimmed_name}'"
+            )));
+        }
+        self.ensure_history_seeded();
+        if self
+            .history
+            .doc
+            .params()
+            .iter()
+            .any(|p| p.name == trimmed_name)
+        {
+            return Err(AppError::Cli(format!(
+                "parameter '{trimmed_name}' already exists"
+            )));
+        }
+        let mut raw_map = BTreeMap::new();
+        for p in self.history.doc.params() {
+            raw_map.insert(p.name.clone(), p.expr.clone());
+        }
+        raw_map.insert(trimmed_name.to_string(), trimmed_expr.to_string());
+        let _ = ParameterTable::from_exprs_with_unit(&raw_map, self.history.doc.header().units)?;
+
+        let patch = CstPatch::single(PatchOp::UpsertParam {
+            name: trimmed_name.to_string(),
+            expr: trimmed_expr.to_string(),
+        });
+        self.apply_cst_patch(patch, format!("Add {trimmed_name} = {trimmed_expr}"))?;
+        self.toast = Some((false, format!("Added {trimmed_name} = {trimmed_expr}")));
+        Ok(())
+    }
+
+    /// Removes an unreferenced named model parameter via `PatchOp::RemoveParam` with full undo/redo.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the parameter does not exist or is referenced by another parameter,
+    /// configuration override, or feature property.
+    pub fn remove_param(&mut self, name: &str) -> Result<(), AppError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AppError::Cli(
+                "parameter name must be non-empty".to_string(),
+            ));
+        }
+        self.ensure_history_seeded();
+        if !self
+            .history
+            .doc
+            .params()
+            .iter()
+            .any(|p| p.name == trimmed_name)
+        {
+            return Err(AppError::Model(ModelError::UnknownParameter(
+                trimmed_name.to_string(),
+            )));
+        }
+        for p in self.history.doc.params() {
+            if p.name != trimmed_name
+                && let Ok(ast) = Expr::parse(&p.expr)
+                && ast.referenced_params().contains(trimmed_name)
+            {
+                return Err(AppError::Cli(format!(
+                    "cannot delete '{trimmed_name}': referenced by parameter '{}'",
+                    p.name
+                )));
+            }
+        }
+        for cfg in self.history.doc.configs() {
+            if cfg.param_overrides.contains_key(trimmed_name)
+                || cfg.param_overrides.values().any(|v| {
+                    Expr::parse(v)
+                        .ok()
+                        .is_some_and(|ast| ast.referenced_params().contains(trimmed_name))
+                })
+            {
+                return Err(AppError::Cli(format!(
+                    "cannot delete '{trimmed_name}': referenced by configuration '{}'",
+                    cfg.name
+                )));
+            }
+        }
+        for feat in self.history.doc.features() {
+            for val in feat.params.values() {
+                if let Ok(ast) = Expr::parse(val)
+                    && ast.referenced_params().contains(trimmed_name)
+                {
+                    return Err(AppError::Cli(format!(
+                        "cannot delete '{trimmed_name}': referenced by feature '{}'",
+                        feat.name
+                    )));
+                }
+            }
+        }
+
+        let patch = CstPatch::single(PatchOp::RemoveParam(trimmed_name.to_string()));
+        self.apply_cst_patch(patch, format!("Delete {trimmed_name}"))?;
+        self.toast = Some((false, format!("Deleted parameter '{trimmed_name}'")));
         Ok(())
     }
 
@@ -241,8 +360,14 @@ impl StudioState {
     }
 
     pub(super) fn sync_params_from_history(&mut self) {
-        let extracted = self.history.extract_param_rows();
-        if !extracted.is_empty() {
+        let extracted = self
+            .history
+            .extract_param_rows_for_config(self.active_config_id);
+        if !extracted.is_empty()
+            || self.history.dirty
+            || self.history.undo_stack.undo_len() > 0
+            || self.history.undo_stack.redo_len() > 0
+        {
             self.params = extracted;
         }
         if let InspectorPanel::FeatureEdit { ref mut fields, .. } = self.inspector {

@@ -1,8 +1,9 @@
 //! `StudioState` family-table configuration actions.
 
-use calibr::model::{CstPatch, FamilyTable, PatchOp};
+use calibr::model::{ConfigId, Configuration, CstPatch, FamilyTable, PatchOp};
 
 use super::{ParamRow, StudioState};
+use crate::document::format_param_quantity;
 use crate::error::AppError;
 
 impl StudioState {
@@ -76,6 +77,7 @@ impl StudioState {
         self.sync_configs_from_doc();
 
         // Reflect resolved FamilyTable parameter values in the sidebar parameter table.
+        let doc_units = self.history.doc.header().units;
         self.params = self
             .history
             .doc
@@ -87,10 +89,10 @@ impl StudioState {
                     .get(&p.name)
                     .cloned()
                     .unwrap_or_else(|| p.expr.clone());
-                let value = resolved
-                    .parameters
-                    .get(&p.name)
-                    .map_or_else(|| expr.clone(), |q| format!("{:.3}", q.value));
+                let value = resolved.parameters.get(&p.name).map_or_else(
+                    || expr.clone(),
+                    |q| format_param_quantity(&expr, q, doc_units),
+                );
                 ParamRow {
                     name: p.name.clone(),
                     expr,
@@ -107,5 +109,96 @@ impl StudioState {
         }
         self.toast = Some((false, format!("Configuration: {}", self.active_config)));
         Ok(self.active_config.clone())
+    }
+
+    /// Creates or updates a [`Configuration`] entry in the CST document via `PatchOp::UpsertConfig`
+    /// with full undo/redo support, optionally activating it immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the configuration name is empty, duplicate, or fails evaluation.
+    pub fn upsert_design_table_config(
+        &mut self,
+        config: Configuration,
+        activate: bool,
+    ) -> Result<ConfigId, AppError> {
+        let trimmed_name = config.name.trim().to_string();
+        if trimmed_name.is_empty() {
+            return Err(AppError::Cli(
+                "configuration name must be non-empty".to_string(),
+            ));
+        }
+        self.ensure_history_seeded();
+        let existing_conflict = self
+            .history
+            .doc
+            .configs()
+            .into_iter()
+            .any(|c| c.id != config.id && c.name.eq_ignore_ascii_case(&trimmed_name));
+        if existing_conflict {
+            return Err(AppError::Cli(format!(
+                "configuration '{trimmed_name}' already exists"
+            )));
+        }
+
+        let mut normalized = config;
+        normalized.name = trimmed_name;
+        let cid = normalized.id;
+        let cfg_name = normalized.name.clone();
+
+        // Validate parameter overrides against current document parameters before patching.
+        let mut staged = self.history.doc.clone();
+        let mut ops = vec![PatchOp::UpsertConfig(Box::new(normalized))];
+        if activate {
+            ops.push(PatchOp::SetActiveConfig(Some(cid)));
+        }
+        let preview_patch = CstPatch::new(ops.clone());
+        staged.apply_patch(&preview_patch)?;
+        let table = FamilyTable::from_document(&staged)?;
+        let _ = table.resolve(&staged, Some(cid))?;
+
+        let patch = CstPatch::new(ops);
+        self.history
+            .apply_patch(patch, format!("Design Table: {cfg_name}"))?;
+        self.sync_configs_from_doc();
+        self.sync_params_from_history();
+        if !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        } else {
+            self.bump_geometry_revision();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
+        self.toast = Some((false, format!("Updated configuration '{cfg_name}'")));
+        Ok(cid)
+    }
+
+    /// Removes a non-active [`Configuration`] entry from the FamilyTable via `PatchOp::RemoveConfig`
+    /// with full undo/redo support.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the configuration is active, missing, or only one configuration exists.
+    pub fn remove_design_table_config(&mut self, config_id: ConfigId) -> Result<(), AppError> {
+        self.ensure_history_seeded();
+        let cfgs = self.history.doc.configs();
+        if cfgs.len() <= 1 {
+            return Err(AppError::Cli(
+                "cannot remove the only remaining configuration".to_string(),
+            ));
+        }
+        if self.active_config_id == Some(config_id)
+            || self.history.doc.header().active_config == Some(config_id)
+        {
+            return Err(AppError::Cli(
+                "switch to another configuration before deleting the active row".to_string(),
+            ));
+        }
+        let patch = CstPatch::single(PatchOp::RemoveConfig(config_id));
+        self.apply_cst_patch(patch, format!("Remove Config #{}", config_id.0))?;
+        self.sync_configs_from_doc();
+        self.sync_params_from_history();
+        self.toast = Some((false, format!("Removed configuration #{}", config_id.0)));
+        Ok(())
     }
 }

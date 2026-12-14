@@ -32,7 +32,7 @@ use calibr::io::{
 };
 use calibr::model::{
     BodyId, ConfigId, Configuration, CstDocument, CstItem, CstPatch, Dimension, Expr, ModelError,
-    ModelStore, ParameterTable, PatchOp, Quantity, UndoEntry, UndoStack, Unit,
+    ModelStore, ParameterTable, PatchOp, Quantity, UndoEntry, UndoStack, Unit, to_unit,
 };
 use calibr::step::{
     StepBody, StepBodyKind, StepExportConfig, StepImportConfig, StepImportReport, StepPlacement,
@@ -369,24 +369,44 @@ impl CommandHistory {
         self.wal_recovery_patches.clear();
     }
 
-    /// Extracts evaluated [`ParamRow`] entries from `self.doc`.
+    /// Extracts evaluated [`ParamRow`] entries from `self.doc` using the document's active configuration.
     #[must_use]
     pub fn extract_param_rows(&self) -> Vec<ParamRow> {
+        self.extract_param_rows_for_config(self.doc.header().active_config)
+    }
+
+    /// Extracts evaluated [`ParamRow`] entries from `self.doc`, applying parameter overrides
+    /// from `active_config_id` (falling back to `self.doc.header().active_config` when `None`).
+    #[must_use]
+    pub fn extract_param_rows_for_config(
+        &self,
+        active_config_id: Option<ConfigId>,
+    ) -> Vec<ParamRow> {
+        let doc_units = self.doc.header().units;
+        let target_cid = active_config_id.or_else(|| self.doc.header().active_config);
+        let active_cfg =
+            target_cid.and_then(|cid| self.doc.configs().into_iter().find(|cfg| cfg.id == cid));
+
         let mut raw_map = BTreeMap::new();
         let mut raw_params = Vec::new();
         for item in self.doc.items() {
             if let CstItem::Param(p) = item {
-                raw_params.push((p.name.clone(), p.expr.clone()));
-                raw_map.insert(p.name.clone(), p.expr.clone());
+                let effective_expr = active_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.param_overrides.get(&p.name))
+                    .cloned()
+                    .unwrap_or_else(|| p.expr.clone());
+                raw_params.push((p.name.clone(), effective_expr.clone()));
+                raw_map.insert(p.name.clone(), effective_expr);
             }
         }
-        let table = ParameterTable::from_exprs(&raw_map).ok();
+        let table = ParameterTable::from_exprs_with_unit(&raw_map, doc_units).ok();
         raw_params
             .into_iter()
             .map(|(name, expr)| {
                 let (value, error) = if let Some(ref tbl) = table {
                     if let Some(qty) = tbl.get(&name) {
-                        (format!("{:.3}", qty.value), None)
+                        (format_param_quantity(&expr, qty, doc_units), None)
                     } else {
                         (expr.clone(), None)
                     }
@@ -1473,6 +1493,47 @@ pub fn upsert_param_patch(name: impl Into<String>, expr: impl Into<String>) -> C
         name: name.into(),
         expr: expr.into(),
     })
+}
+
+/// Formats a resolved [`Quantity`] in its preferred unit (preserving explicit expression units
+/// or falling back to `doc_length_unit` / canonical dimension units).
+#[must_use]
+pub(crate) fn format_param_quantity(
+    expr_text: &str,
+    qty: Quantity,
+    doc_length_unit: Unit,
+) -> String {
+    if qty.dim == Dimension::DIMENSIONLESS {
+        return format!("{:.3}", qty.value);
+    }
+    let preferred_unit = Expr::parse(expr_text)
+        .ok()
+        .and_then(|ast| first_expr_unit(&ast).filter(|u| u.dimension() == qty.dim))
+        .or_else(|| {
+            if qty.dim == Dimension::LENGTH {
+                Some(doc_length_unit)
+            } else if qty.dim == Dimension::ANGLE {
+                Some(Unit::Deg)
+            } else if qty.dim == Dimension::MASS {
+                Some(Unit::Kg)
+            } else if qty.dim == Dimension::TIME {
+                Some(Unit::Second)
+            } else if qty.dim == Dimension::TEMPERATURE {
+                Some(Unit::Kelvin)
+            } else if qty.dim == Dimension::FORCE {
+                Some(Unit::Newton)
+            } else if qty.dim == Dimension::PRESSURE {
+                Some(Unit::Pascal)
+            } else {
+                None
+            }
+        });
+    if let Some(unit) = preferred_unit
+        && let Ok(converted) = to_unit(qty, unit)
+    {
+        return format!("{converted:.3} {}", unit.as_str());
+    }
+    format!("{:.3} {}", qty.value, qty.dim)
 }
 
 fn first_expr_unit(expr: &Expr) -> Option<Unit> {

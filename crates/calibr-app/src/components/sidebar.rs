@@ -91,6 +91,9 @@ fn render_active_rollback_bar(
 pub fn Sidebar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut selected_param = use_signal(|| None::<String>);
+    let mut new_param_name = use_signal(String::new);
+    let mut new_param_expr = use_signal(String::new);
 
     let (
         features,
@@ -774,7 +777,20 @@ pub fn Sidebar() -> Element {
                 section { class: "panel-section",
                     div { class: "section-header",
                         span { "Parameters" }
-                        span { class: "section-count", "{params.len()}" }
+                        div { class: "params-header-actions",
+                            button {
+                                id: "sidebar.design_table.open",
+                                class: "secondary-btn compact-btn",
+                                title: "Open FamilyTable Design Table",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    let _ = app.dispatch_human_action(&StudioAction::DesignTableOpen);
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Design Table"
+                            }
+                            span { class: "section-count", "{params.len()}" }
+                        }
                     }
                     if configs.len() > 1 {
                         {
@@ -808,6 +824,86 @@ pub fn Sidebar() -> Element {
                             }
                         }
                     }
+                    div { class: "params-add-row",
+                        input {
+                            id: "sidebar.params.new_name",
+                            class: "field-input params-name-input",
+                            r#type: "text",
+                            placeholder: "name",
+                            value: "{new_param_name}",
+                            onfocus: move |_| {
+                                state.write().text_input_focused = true;
+                            },
+                            onblur: move |_| {
+                                state.write().text_input_focused = false;
+                            },
+                            oninput: move |evt: FormEvent| {
+                                new_param_name.set(evt.value());
+                            },
+                        }
+                        input {
+                            id: "sidebar.params.new_expr",
+                            class: "field-input params-expr-input",
+                            r#type: "text",
+                            placeholder: "10 mm",
+                            value: "{new_param_expr}",
+                            onfocus: move |_| {
+                                state.write().text_input_focused = true;
+                            },
+                            onblur: move |_| {
+                                state.write().text_input_focused = false;
+                            },
+                            oninput: move |evt: FormEvent| {
+                                new_param_expr.set(evt.value());
+                            },
+                        }
+                        button {
+                            id: "sidebar.params.add",
+                            class: "secondary-btn compact-btn",
+                            title: "Add parameter",
+                            onclick: move |_| {
+                                let name = new_param_name.read().trim().to_owned();
+                                let expr = new_param_expr.read().trim().to_owned();
+                                let mut app = state.write();
+                                match app.add_param(&name, &expr) {
+                                    Ok(()) => {
+                                        new_param_name.set(String::new());
+                                        new_param_expr.set(String::new());
+                                        selected_param.set(Some(name));
+                                    }
+                                    Err(err) => {
+                                        app.toast = Some((true, format!("{err}")));
+                                    }
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "+ Add"
+                        }
+                        button {
+                            id: "sidebar.params.delete",
+                            class: "secondary-btn compact-btn",
+                            title: "Delete selected parameter",
+                            disabled: selected_param.read().is_none(),
+                            onclick: move |_| {
+                                let Some(target_name) = selected_param.read().clone() else {
+                                    return;
+                                };
+                                let mut app = state.write();
+                                match app.dispatch_human_action(&StudioAction::ParamRemove {
+                                    name: target_name,
+                                }) {
+                                    Ok(_) => {
+                                        selected_param.set(None);
+                                    }
+                                    Err(err) => {
+                                        app.toast = Some((true, format!("{err}")));
+                                    }
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Delete"
+                        }
+                    }
                     if params.is_empty() {
                         div { class: "tree-row",
                             span { class: "tree-row-label", "No parameters" }
@@ -818,15 +914,22 @@ pub fn Sidebar() -> Element {
                                 GridColumnSpec {
                                     key: "name".to_owned(),
                                     title: "Name".to_owned(),
-                                    width_px: 100.0,
+                                    width_px: 68.0,
                                     editable: false,
+                                    numeric: false,
+                                },
+                                GridColumnSpec {
+                                    key: "expr".to_owned(),
+                                    title: "Expr".to_owned(),
+                                    width_px: 76.0,
+                                    editable: true,
                                     numeric: false,
                                 },
                                 GridColumnSpec {
                                     key: "value".to_owned(),
                                     title: "Value".to_owned(),
-                                    width_px: 118.0,
-                                    editable: true,
+                                    width_px: 74.0,
+                                    editable: false,
                                     numeric: true,
                                 },
                             ];
@@ -834,10 +937,15 @@ pub fn Sidebar() -> Element {
                                 .iter()
                                 .map(|param| GridRowData {
                                     id: param.name.clone(),
-                                    cells: vec![param.name.clone(), param.value.clone()],
+                                    cells: vec![
+                                        param.name.clone(),
+                                        param.expr.clone(),
+                                        param.value.clone(),
+                                    ],
                                 })
                                 .collect();
                             let grid_height = ((rows.len().min(8) as f32) * 24.0).max(48.0);
+                            let selected_row_id = selected_param.read().clone();
                             rsx! {
                                 VirtualDataGrid {
                                     id: "sidebar.params.grid".to_owned(),
@@ -845,7 +953,14 @@ pub fn Sidebar() -> Element {
                                     rows,
                                     row_height_px: 24.0,
                                     viewport_height_px: grid_height,
+                                    selected_row_id,
+                                    on_row_click: move |row_id: String| {
+                                        selected_param.set(Some(row_id));
+                                    },
                                     on_cell_edit: move |edit: GridCellEdit| {
+                                        if edit.col_key != "expr" {
+                                            return;
+                                        }
                                         let mut app = state.write();
                                         if let Err(err) = app.apply_param_edit(&edit.row_id, &edit.value) {
                                             app.toast = Some((true, format!("{err}")));

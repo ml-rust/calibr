@@ -3952,3 +3952,103 @@ fn g2_2_exact_brep_measure_and_inertia_tensor_readout() -> Result<(), AppError> 
     assert!(cyl_res.radius_a_mm.unwrap_or(0.0) > 0.0);
     Ok(())
 }
+
+#[test]
+fn g3_params_3col_add_edit_remove_undo_redo_and_design_table()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // 1. Switch to Heavy-Duty (height overridden to 24 mm), edit another param, undo/redo,
+    //    and confirm extract_param_rows_for_config preserves active config overrides + units.
+    state.apply_config("Heavy-Duty")?;
+    let height_row = state
+        .params
+        .iter()
+        .find(|p| p.name == "height")
+        .ok_or("missing height param")?;
+    assert_eq!(height_row.expr, "24 mm");
+    assert_eq!(height_row.value, "24.000 mm");
+
+    state.apply_param_edit("width", "96 mm")?;
+    let height_after_edit = state
+        .params
+        .iter()
+        .find(|p| p.name == "height")
+        .ok_or("missing height param after edit")?;
+    assert_eq!(height_after_edit.expr, "24 mm");
+    assert_eq!(height_after_edit.value, "24.000 mm");
+
+    assert!(state.undo()?);
+    let height_after_undo = state
+        .params
+        .iter()
+        .find(|p| p.name == "height")
+        .ok_or("missing height param after undo")?;
+    assert_eq!(height_after_undo.expr, "24 mm");
+    assert_eq!(height_after_undo.value, "24.000 mm");
+
+    assert!(state.redo()?);
+    let width_after_redo = state
+        .params
+        .iter()
+        .find(|p| p.name == "width")
+        .ok_or("missing width param after redo")?;
+    assert_eq!(width_after_redo.expr, "96 mm");
+    assert_eq!(width_after_redo.value, "96.000 mm");
+
+    // 2. Add + Remove Parameter with full undo/redo and reference guard.
+    state.add_param("rib_thick", "6 mm")?;
+    assert!(
+        state
+            .params
+            .iter()
+            .any(|p| p.name == "rib_thick" && p.expr == "6 mm" && p.value == "6.000 mm")
+    );
+    assert!(state.remove_param("width").is_err());
+
+    state.dispatch_action(&StudioAction::ParamRemove {
+        name: "rib_thick".to_owned(),
+    })?;
+    assert!(!state.params.iter().any(|p| p.name == "rib_thick"));
+
+    assert!(state.undo()?);
+    assert!(state.params.iter().any(|p| p.name == "rib_thick"));
+    assert!(state.redo()?);
+    assert!(!state.params.iter().any(|p| p.name == "rib_thick"));
+
+    // 3. Design Table modal open + FamilyTable upsert + config switch + undo/redo.
+    let open_res = state.dispatch_action(&StudioAction::DesignTableOpen)?;
+    assert_eq!(open_res.data["open"], serde_json::json!(true));
+    assert!(state.design_table_modal.open);
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("height".to_owned(), "32 mm".to_owned());
+    let upsert_res = state.dispatch_action(&StudioAction::DesignTableUpsertConfig {
+        name: "Extra-Tall".to_owned(),
+        param_overrides: overrides,
+        material: Some("Al 7075-T6".to_owned()),
+        part_number: Some("BRK-XL".to_owned()),
+        activate: true,
+    })?;
+    assert_eq!(
+        upsert_res.data["active_config"],
+        serde_json::json!("Extra-Tall")
+    );
+    assert_eq!(state.active_config, "Extra-Tall");
+    let xl_height = state
+        .params
+        .iter()
+        .find(|p| p.name == "height")
+        .ok_or("missing Extra-Tall height")?;
+    assert_eq!(xl_height.expr, "32 mm");
+    assert_eq!(xl_height.value, "32.000 mm");
+
+    assert!(state.undo()?);
+    assert_eq!(state.active_config, "Heavy-Duty");
+    assert!(state.redo()?);
+    assert_eq!(state.active_config, "Extra-Tall");
+    Ok(())
+}

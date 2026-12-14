@@ -714,6 +714,8 @@ impl StudioState {
             WorkspaceMode::Drawing => "Drawing",
             WorkspaceMode::SheetMetal => "SheetMetal",
             WorkspaceMode::Sim => "Simulation",
+            WorkspaceMode::Cam => "CAM",
+            WorkspaceMode::Motion => "Motion",
             WorkspaceMode::Inspect => "Inspect",
             WorkspaceMode::Render => "Render",
         }
@@ -818,6 +820,8 @@ impl StudioState {
             InspectorPanel::RenderStudio => Some("RenderStudio".to_owned()),
             InspectorPanel::Ergonomics => Some("Ergonomics".to_owned()),
             InspectorPanel::PrintPreflight => Some("PrintPreflight".to_owned()),
+            InspectorPanel::CamSetup => Some("CamSetup".to_owned()),
+            InspectorPanel::MotionSetup => Some("MotionSetup".to_owned()),
             InspectorPanel::AssemblyBom => Some("AssemblyBom".to_owned()),
             InspectorPanel::AssemblyInterference => Some("AssemblyInterference".to_owned()),
             InspectorPanel::DrawingSetup => Some("DrawingSetup".to_owned()),

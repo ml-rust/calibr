@@ -235,6 +235,10 @@ pub struct StudioState {
     pub ergo: crate::ergo::ErgoPanelState,
     /// Interactive 3D Print Pre-Flight configuration and latest verification report.
     pub print_preflight: crate::print_preflight::PrintPreflightState,
+    /// Interactive CNC CAM Workbench state (stock, WCS, tool library, operations, dexel grid, G-code).
+    pub cam: crate::cam::CamWorkbenchState,
+    /// Interactive Motion / MBD Workbench state (joints/drivers, solver config, trajectory, playback).
+    pub motion: crate::motion::MotionWorkbenchState,
     /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
     /// Extracted Tet4/Tet10 surface boundary triangle edges rendered while pre-solve FEA mesh is active.
@@ -479,6 +483,8 @@ impl Default for StudioState {
             render_studio: crate::render_studio::RenderStudioState::default(),
             ergo: crate::ergo::ErgoPanelState::default(),
             print_preflight: crate::print_preflight::PrintPreflightState::default(),
+            cam: crate::cam::CamWorkbenchState::default(),
+            motion: crate::motion::MotionWorkbenchState::default(),
             overlay_3d_lines: Vec::new(),
             sim_mesh_wireframe_lines: Vec::new(),
             active_gizmo_handles: Vec::new(),

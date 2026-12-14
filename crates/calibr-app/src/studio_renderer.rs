@@ -2552,6 +2552,8 @@ mod tests {
             InspectorPanel::Ergonomics,
             InspectorPanel::PrintPreflight,
             InspectorPanel::RenderStudio,
+            InspectorPanel::CamSetup,
+            InspectorPanel::MotionSetup,
         ] {
             state.inspector = panel;
             let _ = renderer.render_frame(&state, false, None)?;

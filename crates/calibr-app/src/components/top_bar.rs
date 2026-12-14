@@ -65,10 +65,11 @@ pub fn TopBar() -> Element {
         .map(|mode| {
             let opt = SelectOption::new(mode.switcher_slug(), mode.label())
                 .with_semantic_id(format!("workspace.{}", ui_semantic_slug(mode.label())));
-            if matches!(mode, WorkspaceMode::Sim) {
-                opt.with_hint("FEA")
-            } else {
-                opt
+            match mode {
+                WorkspaceMode::Sim => opt.with_hint("FEA"),
+                WorkspaceMode::Cam => opt.with_hint("CNC"),
+                WorkspaceMode::Motion => opt.with_hint("MBD"),
+                _ => opt,
             }
         })
         .collect();

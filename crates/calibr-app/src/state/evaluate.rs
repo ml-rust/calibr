@@ -110,6 +110,20 @@ impl StudioState {
         self.exploded_offsets.clear();
         self.exploded_base_positions.clear();
         self.kinematic_base_meshes.clear();
+        self.motion.playing = false;
+        self.motion.playback_step = 0;
+        self.motion.result = None;
+        self.motion.base_meshes.clear();
+        self.cam.program = None;
+        self.cam.dexel_grid = None;
+        self.cam.gouge_report = None;
+        self.cam.collision_report = None;
+        if self.workspace == super::WorkspaceMode::Cam
+            || self.inspector == super::InspectorPanel::CamSetup
+        {
+            self.overlay_3d_lines.clear();
+            self.scene.overlay_meshes.clear();
+        }
         self.bodies.clear();
         self.hole_bodies.clear();
 

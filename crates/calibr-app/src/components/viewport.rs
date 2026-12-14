@@ -191,6 +191,10 @@ fn mode_pill_label(
         "Sheet Metal · Bend".to_string()
     } else if workspace == WorkspaceMode::Sim {
         "Sim FEA · Von Mises".to_string()
+    } else if workspace == WorkspaceMode::Cam {
+        "CAM · Toolpaths".to_string()
+    } else if workspace == WorkspaceMode::Motion {
+        "Motion · MBD".to_string()
     } else {
         tool.label().to_string()
     }

@@ -57,6 +57,10 @@ pub enum WorkspaceMode {
     SheetMetal,
     /// Structural FEA and modal simulation setup and contours.
     Sim,
+    /// CNC CAM toolpath generation, dexel stock removal verification, and G-code post-processing.
+    Cam,
+    /// Multi-body rigid-body dynamics simulation and kinematic motion playback.
+    Motion,
     /// Diagnostics, multi-plane sections, measurement, and STEP/Diff inspection.
     Inspect,
     /// Physically based Render Studio with procedural HDRI, lens DOF, and progressive path tracing.
@@ -64,8 +68,8 @@ pub enum WorkspaceMode {
 }
 
 impl WorkspaceMode {
-    /// All 9 workspace variants in legacy compatibility order.
-    pub const ALL: [Self; 9] = [
+    /// All 11 workspace variants in legacy compatibility order.
+    pub const ALL: [Self; 11] = [
         Self::Part,
         Self::Surface,
         Self::Sketch,
@@ -73,18 +77,22 @@ impl WorkspaceMode {
         Self::Drawing,
         Self::SheetMetal,
         Self::Sim,
+        Self::Cam,
+        Self::Motion,
         Self::Inspect,
         Self::Render,
     ];
 
     /// Top-level workbenches exposed in the `TopBar` Workspace Switcher (`Sketch` is contextual modal).
-    pub const SWITCHER: [Self; 8] = [
+    pub const SWITCHER: [Self; 10] = [
         Self::Part,
         Self::Surface,
         Self::Assembly,
         Self::Drawing,
         Self::SheetMetal,
         Self::Sim,
+        Self::Cam,
+        Self::Motion,
         Self::Inspect,
         Self::Render,
     ];
@@ -100,6 +108,8 @@ impl WorkspaceMode {
             Self::Drawing => "drawing",
             Self::SheetMetal => "sheetmetal",
             Self::Sim => "sim",
+            Self::Cam => "cam",
+            Self::Motion => "motion",
             Self::Inspect => "inspect",
             Self::Render => "render",
         }
@@ -116,6 +126,8 @@ impl WorkspaceMode {
             Self::Drawing => "Drawing",
             Self::SheetMetal => "SheetMetal",
             Self::Sim => "Sim",
+            Self::Cam => "CAM",
+            Self::Motion => "Motion",
             Self::Inspect => "Inspect",
             Self::Render => "Render",
         }
@@ -132,6 +144,8 @@ impl WorkspaceMode {
             Self::Drawing => CadIcon::Drawing,
             Self::SheetMetal => CadIcon::SheetMetal,
             Self::Sim => CadIcon::Sim,
+            Self::Cam => CadIcon::PatternLinear,
+            Self::Motion => CadIcon::Revolve,
             Self::Inspect => CadIcon::Inspect,
             Self::Render => CadIcon::Sun,
         }
@@ -708,6 +722,10 @@ pub enum InspectorPanel {
     Ergonomics,
     /// Interactive 3D Print Pre-Flight inspector (floating parts, disconnected islands, overhangs, open edges, Drop to Build Plate).
     PrintPreflight,
+    /// Interactive CNC CAM Workbench setup (Stock/WCS, Tool Library, Operations, Post-Processor).
+    CamSetup,
+    /// Interactive Motion / MBD Workbench setup (Joints & Drivers, Solver Setup, Playback Timeline).
+    MotionSetup,
     /// Pre-execution parameter setup panel opened by multi-parameter toolbar or palette tools.
     ToolSetup(Box<ToolSetupState>),
 }
@@ -983,6 +1001,8 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) render_studio: crate::render_studio::RenderStudioState,
     pub(crate) ergo: crate::ergo::ErgoPanelState,
     pub(crate) print_preflight: crate::print_preflight::PrintPreflightState,
+    pub(crate) cam: crate::cam::CamWorkbenchState,
+    pub(crate) motion: crate::motion::MotionWorkbenchState,
     pub(crate) active_measures: Vec<(MeasureResult, MeasurePrecision)>,
     pub(crate) world_triad_anchor: Option<[f64; 3]>,
     pub(crate) mass_summary: Option<String>,

@@ -15,9 +15,11 @@ use calibr::view::FeaPlotMode;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::components::cam_panel::CamPanel;
 use crate::components::design_study_panel::DesignStudyPanel;
 use crate::components::ergo_panel::ErgoPanel;
 use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::motion_panel::MotionPanel;
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
@@ -149,6 +151,8 @@ pub fn Inspector() -> Element {
         InspectorPanel::RenderStudio => "Render Studio".to_string(),
         InspectorPanel::Ergonomics => "Ergonomic Analysis".to_string(),
         InspectorPanel::PrintPreflight => "3D Print Pre-Flight".to_string(),
+        InspectorPanel::CamSetup => "CAM Workbench".to_string(),
+        InspectorPanel::MotionSetup => "Motion / MBD".to_string(),
         InspectorPanel::ToolSetup(ts) => ts.kind.title().to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
@@ -3046,6 +3050,12 @@ pub fn Inspector() -> Element {
                     },
                     InspectorPanel::PrintPreflight => rsx! {
                         PrintPreflightPanel {}
+                    },
+                    InspectorPanel::CamSetup => rsx! {
+                        CamPanel {}
+                    },
+                    InspectorPanel::MotionSetup => rsx! {
+                        MotionPanel {}
                     },
                     InspectorPanel::MoldTooling(report) => {
                         let pull_opts: [(&str, [f32; 3]); 3] = [

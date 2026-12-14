@@ -391,6 +391,8 @@ impl StudioState {
             self.close_explode_panel();
         }
         self.clear_sim_ui_on_workspace_switch(prev_workspace, mode);
+        self.clear_cam_ui_on_workspace_switch(prev_workspace, mode);
+        self.clear_motion_ui_on_workspace_switch(prev_workspace, mode);
         self.open_popover_id = None;
         self.material_library_modal.open = false;
         self.design_table_modal.open = false;
@@ -431,6 +433,8 @@ impl StudioState {
                         | WorkspaceMode::Assembly
                         | WorkspaceMode::SheetMetal
                         | WorkspaceMode::Sim
+                        | WorkspaceMode::Cam
+                        | WorkspaceMode::Motion
                         | WorkspaceMode::Inspect
                         | WorkspaceMode::Render
                 )
@@ -445,6 +449,12 @@ impl StudioState {
             self.inspector = InspectorPanel::RenderStudio;
             self.scene.shading = ShadingMode::RealisticPbr;
             self.bump_scene_revision();
+        }
+        if mode == WorkspaceMode::Cam {
+            self.open_cam_setup();
+        }
+        if mode == WorkspaceMode::Motion {
+            self.open_motion_setup();
         }
         if mode == WorkspaceMode::Drawing && !self.scene.bodies.is_empty() {
             let needs_rebuild = self.scene.drawing_sheet.is_none()
@@ -891,6 +901,8 @@ impl StudioState {
             render_studio: self.render_studio.clone(),
             ergo: self.ergo.clone(),
             print_preflight: self.print_preflight.clone(),
+            cam: self.cam.clone(),
+            motion: self.motion.clone(),
             active_measures: self.active_measures.clone(),
             world_triad_anchor: self.world_triad_anchor,
             mass_summary: self.mass_summary.clone(),
@@ -969,6 +981,8 @@ impl StudioState {
         self.render_studio = snap.render_studio;
         self.ergo = snap.ergo;
         self.print_preflight = snap.print_preflight;
+        self.cam = snap.cam;
+        self.motion = snap.motion;
         self.active_measures = snap.active_measures;
         self.world_triad_anchor = snap.world_triad_anchor;
         self.mass_summary = snap.mass_summary;
@@ -1128,6 +1142,8 @@ impl StudioState {
             render_studio: crate::render_studio::RenderStudioState::default(),
             ergo: crate::ergo::ErgoPanelState::default(),
             print_preflight: crate::print_preflight::PrintPreflightState::default(),
+            cam: crate::cam::CamWorkbenchState::default(),
+            motion: crate::motion::MotionWorkbenchState::default(),
             active_measures: Vec::new(),
             world_triad_anchor: None,
             mass_summary: None,

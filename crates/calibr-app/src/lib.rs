@@ -2,10 +2,12 @@
 
 pub mod assembly_diag;
 pub mod automation;
+pub mod cam;
 pub mod components;
 pub mod document;
 pub mod ergo;
 pub mod error;
+pub mod motion;
 pub mod print_preflight;
 pub mod render_studio;
 pub mod scenes;
@@ -31,6 +33,7 @@ pub use automation::{
     prune_stale_manifests, start_live_automation_server, start_live_automation_server_in,
     sync_automation_snapshots, ui_semantic_slug,
 };
+pub use cam::{CamOpEntry, CamOpKind, CamWorkbenchState};
 pub use components::register_live_action_receiver;
 pub use components::{
     BrandMark, CadIcon, CadIconSvg, CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot,
@@ -42,6 +45,7 @@ pub use document::{
 };
 pub use ergo::{ErgoAnalysisReport, ErgoPanelState};
 pub use error::AppError;
+pub use motion::{MotionJointCreateSpec, MotionJointEntry, MotionJointKind, MotionWorkbenchState};
 pub use print_preflight::PrintPreflightState;
 pub use render_studio::{
     RenderJobInput, RenderJobOutput, RenderQualityPreset, RenderStudioSettings, RenderStudioState,

@@ -287,8 +287,10 @@ const fn is_heavy_compute_action(action: &StudioAction) -> bool {
             | StudioAction::RenderStudioRun { .. }
             | StudioAction::ExportExecute { .. }
             | StudioAction::CamGenerate { .. }
+            | StudioAction::CamSimulateStock
             | StudioAction::SimRunCfd { .. }
             | StudioAction::SimRunMbd { .. }
+            | StudioAction::MotionSimulate { .. }
             | StudioAction::DrawingGenerate { .. }
     )
 }

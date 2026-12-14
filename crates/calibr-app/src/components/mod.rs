@@ -1,11 +1,13 @@
 //! Modular Dioxus Native UI components for Calibr Studio.
 
 pub mod assistant;
+pub mod cam_panel;
 pub mod design_study_panel;
 pub mod ergo_panel;
 pub mod icons;
 pub mod inspector;
 pub mod markdown;
+pub mod motion_panel;
 pub mod print_preflight_panel;
 pub mod render_studio_panel;
 pub mod root;

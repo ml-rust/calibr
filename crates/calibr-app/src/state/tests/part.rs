@@ -4052,3 +4052,175 @@ fn g3_params_3col_add_edit_remove_undo_redo_and_design_table()
     assert_eq!(state.active_config, "Extra-Tall");
     Ok(())
 }
+
+#[test]
+fn g3_2_cam_workbench_extracts_brep_generates_backplot_dexel_and_gcode() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    let cyl_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"FlangePlate\"\n",
+        "feature 1 cylinder \"Blank\" body=1 {\n",
+        "    radius = 20 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 hole \"CenterBore\" body=1 deps=1 {\n",
+        "    diameter = 8 mm\n",
+        "    entry_point = (0 mm, 0 mm, 10 mm)\n",
+        "    direction = (0, 0, -1)\n",
+        "}\n",
+    );
+    state.dispatch_action(&StudioAction::DocApplyCst {
+        cst_source: cyl_cst.to_owned(),
+    })?;
+    state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "cam".to_owned(),
+    })?;
+    assert_eq!(state.workspace, WorkspaceMode::Cam);
+    assert_eq!(state.inspector, InspectorPanel::CamSetup);
+
+    let features =
+        state.cam.extracted_features.as_ref().ok_or_else(|| {
+            AppError::Cli("expected extracted B-Rep machining features".to_owned())
+        })?;
+    assert!(
+        features.outer_profile_xy.len() > 4,
+        "expected non-AABB circular contour, got {} vertices",
+        features.outer_profile_xy.len()
+    );
+    assert!(
+        !features.holes.is_empty(),
+        "expected vertical cylindrical hole extracted from B-Rep"
+    );
+
+    state.generate_cam_workbench_program()?;
+    assert!(state.cam.program.is_some());
+    assert!(
+        !state.overlay_3d_lines.is_empty(),
+        "expected 3D toolpath backplot overlay lines"
+    );
+    assert!(state.cam.gcode_text.contains("G00") || state.cam.gcode_text.contains("G01"));
+
+    let sim_res = state.dispatch_action(&StudioAction::CamSimulateStock)?;
+    assert!(sim_res.ok);
+    assert!(state.cam.dexel_grid.is_some());
+    assert!(
+        !state.scene.overlay_meshes.is_empty(),
+        "expected dexel stock preview overlay mesh"
+    );
+    assert!(
+        state
+            .cam
+            .gouge_report
+            .as_ref()
+            .is_some_and(|g| g.removed_volume_mm3 > 0.0)
+    );
+
+    let post_res = state.dispatch_action(&StudioAction::CamSetDialect {
+        dialect: "haas".to_owned(),
+    })?;
+    assert!(post_res.ok);
+    assert_eq!(state.cam.dialect, calibr::cam::PostDialect::Haas);
+    assert!(state.cam.gcode_text.contains("G53"));
+
+    state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "part".to_owned(),
+    })?;
+    assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.scene.overlay_meshes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn g3_2_motion_workbench_exact_inertia_joints_scrub_and_baseline_restore() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    state.dispatch_action(&StudioAction::DocOpenSample {
+        sample_id: "mounting-bracket".to_owned(),
+    })?;
+    let (&bid, body_before) = state
+        .scene
+        .bodies
+        .iter()
+        .next()
+        .ok_or_else(|| AppError::Cli("missing body in mounting-bracket".to_owned()))?;
+    let baseline_pos = body_before.mesh.welded_positions.clone();
+
+    state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "motion".to_owned(),
+    })?;
+    assert_eq!(state.workspace, WorkspaceMode::Motion);
+    assert_eq!(state.inspector, InspectorPanel::MotionSetup);
+
+    let add_res = state.dispatch_action(&StudioAction::MotionAddJoint {
+        name: Some("DrivePin".to_owned()),
+        kind: "revolute".to_owned(),
+        parent_body: None,
+        child_body: bid.0,
+        axis: Some([0.0, 0.0, 1.0]),
+        torque_nm: Some(4.0),
+        force_n: None,
+        stiffness_n_per_m: None,
+    })?;
+    assert!(add_res.ok);
+    assert_eq!(state.motion.joints.len(), 1);
+
+    let sim_res = state.dispatch_action(&StudioAction::MotionSimulate {
+        duration_s: Some(0.4),
+        time_step_s: Some(0.02),
+        gravity_m_s2: Some(9.806_65),
+    })?;
+    assert!(sim_res.ok);
+    let step_count = state.motion.result.as_ref().map_or(0, |r| r.steps.len());
+    assert!(step_count > 10);
+
+    let scrub_res = state.dispatch_action(&StudioAction::MotionScrub {
+        step: step_count - 1,
+    })?;
+    assert!(scrub_res.ok);
+    let moved_pos = &state
+        .scene
+        .bodies
+        .get(&bid)
+        .ok_or_else(|| AppError::Cli("missing body after scrub".to_owned()))?
+        .mesh
+        .welded_positions;
+    assert_ne!(
+        moved_pos, &baseline_pos,
+        "scrubbing Motion timeline must update scene body transforms"
+    );
+
+    let reset_res = state.dispatch_action(&StudioAction::MotionReset)?;
+    assert!(reset_res.ok);
+    let restored_pos = &state
+        .scene
+        .bodies
+        .get(&bid)
+        .ok_or_else(|| AppError::Cli("missing body after reset".to_owned()))?
+        .mesh
+        .welded_positions;
+    assert_eq!(
+        restored_pos, &baseline_pos,
+        "Motion reset must restore exact baseline mesh positions without drift"
+    );
+
+    // Scrub again and verify leaving Motion workspace also restores baseline cleanly.
+    state.dispatch_action(&StudioAction::MotionScrub {
+        step: step_count / 2,
+    })?;
+    state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "part".to_owned(),
+    })?;
+    let after_exit_pos = &state
+        .scene
+        .bodies
+        .get(&bid)
+        .ok_or_else(|| AppError::Cli("missing body after workspace exit".to_owned()))?
+        .mesh
+        .welded_positions;
+    assert_eq!(
+        after_exit_pos, &baseline_pos,
+        "exiting Motion workspace must restore baseline transforms cleanly"
+    );
+    Ok(())
+}

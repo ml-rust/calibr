@@ -181,10 +181,12 @@ pub(crate) fn parse_workspace_mode(raw: &str) -> Result<WorkspaceMode, AppError>
             Ok(WorkspaceMode::SheetMetal)
         }
         "sim" | "simulation" => Ok(WorkspaceMode::Sim),
+        "cam" | "cnc" => Ok(WorkspaceMode::Cam),
+        "motion" | "mbd" => Ok(WorkspaceMode::Motion),
         "inspect" => Ok(WorkspaceMode::Inspect),
         "render" => Ok(WorkspaceMode::Render),
         other => Err(AppError::Cli(format!(
-            "unknown workspace '{other}'; expected part, surface, sketch, assembly, drawing, sheetmetal, sim, inspect, or render"
+            "unknown workspace '{other}'; expected part, surface, sketch, assembly, drawing, sheetmetal, sim, cam, motion, inspect, or render"
         ))),
     }
 }
@@ -2703,8 +2705,14 @@ impl StudioState {
                         "no evaluated 3D bodies available for MBD simulation".to_owned(),
                     )
                 })?;
-                let data = calibr_axp::compute_mbd_for_eval(eval, *duration_s, *gravity_m_s2)
-                    .map_err(|err| AppError::Render(err.to_string()))?;
+                let joints = calibr_axp::mates_to_mbd_joints(eval, &self.assembly_mates);
+                let data = calibr_axp::compute_mbd_for_eval_with_joints(
+                    eval,
+                    &joints,
+                    *duration_s,
+                    *gravity_m_s2,
+                )
+                .map_err(|err| AppError::Render(err.to_string()))?;
                 let steps = data["steps"].as_u64().unwrap_or(0);
                 let summary = format!("MBD simulation complete ({steps} steps)");
                 self.toast = Some((false, summary.clone()));
@@ -3174,6 +3182,176 @@ impl StudioState {
                         "id": id,
                         "count": self.sim_setup.mesh_controls.len(),
                         "target_edge_mm": target_edge_mm,
+                    }),
+                )
+            }
+            StudioAction::CamOpenSetup => {
+                self.open_cam_setup();
+                (
+                    "Opened CAM Setup".to_owned(),
+                    json!({
+                        "inspector": "CamSetup",
+                        "operation_count": self.cam.operations.len(),
+                        "tool_count": self.cam.tools.len(),
+                    }),
+                )
+            }
+            StudioAction::CamSimulateStock => {
+                self.simulate_cam_stock()?;
+                let removed = self
+                    .cam
+                    .dexel_grid
+                    .as_ref()
+                    .and_then(|g| g.removed_volume_mm3().ok())
+                    .unwrap_or(0.0);
+                let passed = self.cam.gouge_report.is_none_or(|g| g.passed);
+                (
+                    self.cam
+                        .status
+                        .clone()
+                        .unwrap_or_else(|| "Simulated dexel stock".to_owned()),
+                    json!({
+                        "removed_volume_mm3": removed,
+                        "gouge_passed": passed,
+                    }),
+                )
+            }
+            StudioAction::CamSetDialect { dialect } => {
+                let parsed = crate::cam::parse_post_dialect(dialect)?;
+                self.post_process_cam_dialect(parsed)?;
+                let lines = self.cam.gcode_summary.as_ref().map_or(0, |s| s.line_count);
+                (
+                    format!(
+                        "Set CAM post dialect to {}",
+                        crate::cam::post_dialect_label(parsed)
+                    ),
+                    json!({
+                        "dialect": dialect,
+                        "gcode_line_count": lines,
+                    }),
+                )
+            }
+            StudioAction::CamToggleOverlay { backplot, stock } => {
+                self.cam.show_backplot = backplot.unwrap_or(!self.cam.show_backplot);
+                self.cam.show_dexel_preview = stock.unwrap_or(self.cam.show_dexel_preview);
+                self.refresh_cam_overlays();
+                (
+                    format!(
+                        "CAM overlays: backplot={}, stock={}",
+                        self.cam.show_backplot, self.cam.show_dexel_preview
+                    ),
+                    json!({
+                        "show_backplot": self.cam.show_backplot,
+                        "show_dexel_preview": self.cam.show_dexel_preview,
+                        "overlay_lines": self.overlay_3d_lines.len(),
+                        "overlay_meshes": self.scene.overlay_meshes.len(),
+                    }),
+                )
+            }
+            StudioAction::MotionOpenSetup => {
+                self.open_motion_setup();
+                (
+                    "Opened Motion Setup".to_owned(),
+                    json!({
+                        "inspector": "MotionSetup",
+                        "joint_count": self.motion.joints.len(),
+                    }),
+                )
+            }
+            StudioAction::MotionAddJoint {
+                name,
+                kind,
+                parent_body,
+                child_body,
+                axis,
+                torque_nm,
+                force_n,
+                stiffness_n_per_m,
+            } => {
+                let parsed = crate::motion::parse_motion_joint_kind(kind)?;
+                let id = self.add_motion_joint(crate::motion::MotionJointCreateSpec {
+                    name: name.clone(),
+                    kind: parsed,
+                    parent_body: parent_body.map(BodyId),
+                    child_body: BodyId(*child_body),
+                    axis: *axis,
+                    motor_torque_nm: *torque_nm,
+                    force_n: *force_n,
+                    stiffness_n_per_m: *stiffness_n_per_m,
+                })?;
+                self.inspector = InspectorPanel::MotionSetup;
+                let summary = format!("Added {} joint #{id}", parsed.label());
+                self.toast = Some((false, summary.clone()));
+                (
+                    summary,
+                    json!({
+                        "id": id,
+                        "joint_count": self.motion.joints.len(),
+                    }),
+                )
+            }
+            StudioAction::MotionSimulate {
+                duration_s,
+                time_step_s,
+                gravity_m_s2,
+            } => {
+                if let Some(d) = duration_s {
+                    self.motion.duration_s = *d;
+                }
+                if let Some(dt) = time_step_s {
+                    self.motion.time_step_s = *dt;
+                }
+                if let Some(g) = gravity_m_s2 {
+                    self.motion.gravity_m_s2 = *g;
+                }
+                self.run_motion_simulation()?;
+                let steps = self.motion.result.as_ref().map_or(0, |r| r.steps.len());
+                (
+                    self.motion
+                        .status
+                        .clone()
+                        .unwrap_or_else(|| "Motion simulation complete".to_owned()),
+                    json!({
+                        "step_count": steps,
+                        "joint_count": self.motion.joints.len(),
+                    }),
+                )
+            }
+            StudioAction::MotionScrub { step } => {
+                self.motion.playing = false;
+                self.scrub_motion_step(*step)?;
+                let actual = self.motion.playback_step;
+                (
+                    format!("Scrubbed Motion timeline to step {actual}"),
+                    json!({
+                        "playback_step": actual,
+                    }),
+                )
+            }
+            StudioAction::MotionReset => {
+                self.reset_motion_playback();
+                (
+                    "Reset Motion timeline to baseline".to_owned(),
+                    json!({
+                        "playback_step": 0,
+                        "playing": false,
+                    }),
+                )
+            }
+            StudioAction::MotionTogglePlay => {
+                if self.motion.result.is_none() {
+                    self.run_motion_simulation()?;
+                }
+                self.motion.playing = !self.motion.playing;
+                (
+                    if self.motion.playing {
+                        "Motion playback started".to_owned()
+                    } else {
+                        "Motion playback paused".to_owned()
+                    },
+                    json!({
+                        "playing": self.motion.playing,
+                        "playback_step": self.motion.playback_step,
                     }),
                 )
             }

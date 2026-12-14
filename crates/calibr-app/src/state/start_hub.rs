@@ -565,6 +565,8 @@ impl StudioState {
         self.explode_steps.clear();
         self.assembly_joints.clear();
         self.kinematic_base_meshes.clear();
+        self.clear_motion_runtime();
+        self.cam = crate::cam::CamWorkbenchState::default();
         self.isolated_body = None;
         self.isolated_instance = None;
         self.pre_isolation_visibility.clear();
@@ -615,6 +617,8 @@ impl StudioState {
             WorkspaceMode::Inspect => "untitled_mesh.calibr",
             WorkspaceMode::Sketch => "untitled_sketch.calibr",
             WorkspaceMode::Sim => "untitled_sim.calibr",
+            WorkspaceMode::Cam => "untitled_cam.calibr",
+            WorkspaceMode::Motion => "untitled_motion.calibr",
             WorkspaceMode::Part => "untitled_part.calibr",
             WorkspaceMode::Render => "untitled_render.calibr",
         };
@@ -645,6 +649,8 @@ impl StudioState {
         self.explode_steps.clear();
         self.assembly_joints.clear();
         self.kinematic_base_meshes.clear();
+        self.clear_motion_runtime();
+        self.cam = crate::cam::CamWorkbenchState::default();
         self.isolated_body = None;
         self.isolated_instance = None;
         self.pre_isolation_visibility.clear();

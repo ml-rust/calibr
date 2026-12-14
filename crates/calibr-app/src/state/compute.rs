@@ -94,6 +94,7 @@ pub(crate) enum PreparedComputeJob {
     },
     SimRunMbd {
         eval: Option<Arc<PartEvaluation>>,
+        joints: Vec<calibr::mbd::JointMotorSpec>,
         duration_s: Option<f64>,
         gravity_m_s2: Option<f64>,
         stamp: ComputeRevisionStamp,
@@ -228,6 +229,7 @@ pub(crate) fn execute_compute_job(job: PreparedComputeJob) -> ComputeJobOutcome 
         }
         PreparedComputeJob::SimRunMbd {
             eval,
+            joints,
             duration_s,
             gravity_m_s2,
             stamp,
@@ -240,8 +242,13 @@ pub(crate) fn execute_compute_job(job: PreparedComputeJob) -> ComputeJobOutcome 
                     )
                 })
                 .and_then(|ev| {
-                    calibr_axp::compute_mbd_for_eval(ev, duration_s, gravity_m_s2)
-                        .map_err(|err| AppError::Render(err.to_string()))
+                    calibr_axp::compute_mbd_for_eval_with_joints(
+                        ev,
+                        &joints,
+                        duration_s,
+                        gravity_m_s2,
+                    )
+                    .map_err(|err| AppError::Render(err.to_string()))
                 });
             ComputeJobOutcome::SimRunMbd { stamp, result }
         }
@@ -398,9 +405,14 @@ impl StudioState {
                     return PreparedLiveAction::Immediate(Box::new(Err(err.to_string())));
                 }
                 let eval = self.last_eval.clone();
+                let joints = eval
+                    .as_deref()
+                    .map(|ev| calibr_axp::mates_to_mbd_joints(ev, &self.assembly_mates))
+                    .unwrap_or_default();
                 let stamp = self.next_compute_stamp();
                 PreparedLiveAction::Offloaded(Box::new(PreparedComputeJob::SimRunMbd {
                     eval,
+                    joints,
                     duration_s: *duration_s,
                     gravity_m_s2: *gravity_m_s2,
                     stamp,

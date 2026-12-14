@@ -970,6 +970,88 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                 flyout: false,
             }],
         ],
+        WorkspaceMode::Cam => &[
+            &[
+                ToolSpec {
+                    icon: CadIcon::Part,
+                    label: "CAM Setup",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Hole,
+                    label: "Add Tool",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Extrude,
+                    label: "Add Op",
+                    flyout: false,
+                },
+            ],
+            &[
+                ToolSpec {
+                    icon: CadIcon::PatternLinear,
+                    label: "Generate",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Check,
+                    label: "Simulate",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Layers,
+                    label: "Backplot",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Cube,
+                    label: "Stock",
+                    flyout: false,
+                },
+            ],
+            &[ToolSpec {
+                icon: CadIcon::Export,
+                label: "Post G-Code",
+                flyout: false,
+            }],
+        ],
+        WorkspaceMode::Motion => &[
+            &[
+                ToolSpec {
+                    icon: CadIcon::Part,
+                    label: "Motion Setup",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Constraint,
+                    label: "Add Joint",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Assembly,
+                    label: "Sync Mates",
+                    flyout: false,
+                },
+            ],
+            &[
+                ToolSpec {
+                    icon: CadIcon::Sim,
+                    label: "Run MBD",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Revolve,
+                    label: "Play",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Undo,
+                    label: "Reset",
+                    flyout: false,
+                },
+            ],
+        ],
     }
 }
 
@@ -1305,6 +1387,124 @@ pub fn execute_toolbar_action(
         }
         "Studio PBR" => {
             app.set_shading_mode(calibr::view::ShadingMode::RealisticPbr);
+        }
+
+        // --- CAM Workbench ---
+        "CAM Setup" => {
+            app.cam.tab = "Setup".to_owned();
+            app.open_cam_setup();
+            app.toast = Some((false, "Opened CAM Setup".to_owned()));
+        }
+        "Add Tool" => {
+            app.open_cam_setup();
+            app.cam.tab = "Tools".to_owned();
+            app.add_cam_tool(calibr::cam::ToolKind::FlatEndMill);
+            let tool_count = app.cam.tools.len();
+            app.toast = Some((false, format!("Added endmill tool (library: {tool_count})")));
+        }
+        "Add Op" => {
+            app.open_cam_setup();
+            app.cam.tab = "Operations".to_owned();
+            app.add_cam_operation(crate::cam::CamOpKind::Contour2d);
+            let op_count = app.cam.operations.len();
+            app.toast = Some((
+                false,
+                format!("Added 2D Contour operation ({op_count} ops)"),
+            ));
+        }
+        "Generate" => {
+            app.open_cam_setup();
+            app.cam.tab = "Operations".to_owned();
+            app.generate_cam_workbench_program()?;
+        }
+        "Simulate" => {
+            app.open_cam_setup();
+            app.cam.tab = "Post".to_owned();
+            app.simulate_cam_stock()?;
+        }
+        "Backplot" => {
+            app.open_cam_setup();
+            app.cam.show_backplot = !app.cam.show_backplot;
+            app.refresh_cam_overlays();
+            app.toast = Some((
+                false,
+                if app.cam.show_backplot {
+                    "3D toolpath backplot enabled".to_owned()
+                } else {
+                    "3D toolpath backplot hidden".to_owned()
+                },
+            ));
+        }
+        "Stock" => {
+            app.open_cam_setup();
+            app.cam.show_dexel_preview = !app.cam.show_dexel_preview;
+            app.refresh_cam_overlays();
+            app.toast = Some((
+                false,
+                if app.cam.show_dexel_preview {
+                    "Dexel stock preview enabled".to_owned()
+                } else {
+                    "Dexel stock preview hidden".to_owned()
+                },
+            ));
+        }
+        "Post G-Code" => {
+            app.open_cam_setup();
+            app.cam.tab = "Post".to_owned();
+            app.post_process_cam_dialect(app.cam.dialect)?;
+        }
+
+        // --- Motion / MBD Workbench ---
+        "Motion Setup" => {
+            app.open_motion_setup();
+            app.toast = Some((false, "Opened Motion Setup".to_owned()));
+        }
+        "Add Joint" => {
+            let child_bid = app.scene.bodies.keys().next().copied().ok_or_else(|| {
+                crate::error::AppError::Render("no 3D body available for joint".to_owned())
+            })?;
+            app.open_motion_setup();
+            let jid = app.add_motion_joint(crate::motion::MotionJointCreateSpec {
+                name: None,
+                kind: crate::motion::MotionJointKind::RevoluteMotor,
+                parent_body: None,
+                child_body: child_bid,
+                axis: Some([0.0, 0.0, 1.0]),
+                motor_torque_nm: Some(2.0),
+                force_n: None,
+                stiffness_n_per_m: None,
+            })?;
+            app.toast = Some((false, format!("Added Revolute Motor #{jid}")));
+        }
+        "Sync Mates" => {
+            app.open_motion_setup();
+            app.sync_motion_from_assembly(true);
+            let n = app.motion.joints.len();
+            app.toast = Some((false, format!("Synced {n} assembly joints")));
+        }
+        "Run MBD" => {
+            app.open_motion_setup();
+            app.run_motion_simulation()?;
+        }
+        "Play" => {
+            app.open_motion_setup();
+            if app.motion.result.is_none() {
+                app.run_motion_simulation()?;
+            }
+            app.motion.playing = !app.motion.playing;
+            app.toast = Some((
+                false,
+                if app.motion.playing {
+                    "Motion playback running".to_owned()
+                } else {
+                    "Motion playback paused".to_owned()
+                },
+            ));
+        }
+        "Reset" => {
+            app.open_motion_setup();
+            app.reset_motion_playback();
+            app.toast = Some((false, "Motion playback reset to baseline".to_owned()));
         }
 
         // --- Export variants ---

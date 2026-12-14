@@ -173,6 +173,17 @@ impl StudioState {
         self.close_explode_panel();
         self.explode_steps.clear();
         self.kinematic_base_meshes.clear();
+        self.clear_motion_runtime();
+        self.cam.program = None;
+        self.cam.dexel_grid = None;
+        self.cam.gouge_report = None;
+        self.cam.collision_report = None;
+        if self.workspace == super::WorkspaceMode::Cam
+            || self.inspector == super::InspectorPanel::CamSetup
+        {
+            self.overlay_3d_lines.clear();
+            self.scene.overlay_meshes.clear();
+        }
         self.assembly_components.clear();
         self.assembly_instance_transforms.clear();
         self.assembly_mates.clear();
@@ -402,6 +413,17 @@ impl StudioState {
             self.exploded_offsets.clear();
             self.exploded_base_positions.clear();
             self.kinematic_base_meshes.clear();
+            self.clear_motion_runtime();
+            self.cam.program = None;
+            self.cam.dexel_grid = None;
+            self.cam.gouge_report = None;
+            self.cam.collision_report = None;
+            if self.workspace == super::WorkspaceMode::Cam
+                || self.inspector == super::InspectorPanel::CamSetup
+            {
+                self.overlay_3d_lines.clear();
+                self.scene.overlay_meshes.clear();
+            }
             self.bodies.clear();
             self.features.clear();
             self.hole_bodies.clear();

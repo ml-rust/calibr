@@ -139,7 +139,7 @@ fn is_heavy_eval_tool(label: &str) -> bool {
 #[test]
 fn every_workspace_profile_and_toolbar_button_dispatches_via_unified_action_bus()
 -> Result<(), AppError> {
-    // 1. Every WorkspaceMode::ALL (9 tabs) and WorkspaceProfile::ALL (6 profiles) dispatches cleanly.
+    // 1. Every WorkspaceMode::ALL (11 tabs) and WorkspaceProfile::ALL (6 profiles) dispatches cleanly.
     let mut nav_state = StudioState::blank();
     nav_state.automation_enabled = true;
 

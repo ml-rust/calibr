@@ -1,0 +1,560 @@
+//! Inspector panel component for Motion / MBD Workbench (`InspectorPanel::MotionSetup`):
+//! Joints & Drivers, Solver Setup (`UnitExprInput`), and Playback Timeline (`NumericSlider` + Play/Pause/Reset).
+
+use calibr::model::{BodyId, Dimension, Unit};
+use calibr_axp::StudioAction;
+use dioxus_native::prelude::*;
+
+use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
+use crate::motion::{MotionJointKind, MotionWorkbenchState};
+use crate::state::{StudioState, WorkspaceMode};
+use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+const AXIS_PRESETS: [(&str, [f64; 3]); 3] = [
+    ("+X", [1.0, 0.0, 0.0]),
+    ("+Y", [0.0, 1.0, 0.0]),
+    ("+Z", [0.0, 0.0, 1.0]),
+];
+
+/// Renders the `InspectorPanel::MotionSetup` body inside the right docked inspector.
+#[component]
+pub fn MotionPanel() -> Element {
+    let mut state = use_context::<Signal<StudioState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let playing = use_memo(move || state.read().motion.playing);
+
+    use_effect(move || {
+        if !playing() {
+            return;
+        }
+        let Ok(rt) = crate::state::shared_axp_tokio_rt() else {
+            return;
+        };
+        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        rt.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(33));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if tick_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        dioxus_native::prelude::spawn(async move {
+            while tick_rx.recv().await.is_some() {
+                let Ok(mut app) = state.try_write() else {
+                    break;
+                };
+                if !app.motion.playing || app.workspace != WorkspaceMode::Motion {
+                    app.motion.playing = false;
+                    break;
+                }
+                if let Some(ref res) = app.motion.result
+                    && !res.steps.is_empty()
+                {
+                    let next_step = (app.motion.playback_step + 1) % res.steps.len();
+                    let _ = app.scrub_motion_step(next_step);
+                    sync_bridge(&bridge.read(), &app);
+                } else {
+                    app.motion.playing = false;
+                    break;
+                }
+            }
+        });
+    });
+
+    let (motion, body_list) = {
+        let app = state.read();
+        let bodies: Vec<(u64, String)> = app
+            .scene
+            .bodies
+            .iter()
+            .map(|(bid, b)| (bid.0, b.name.clone()))
+            .collect();
+        (app.motion.clone(), bodies)
+    };
+
+    rsx! {
+        {joints_and_drivers_card(state, &motion, &body_list)}
+        {solver_setup_card(state, bridge, &motion)}
+        {playback_timeline_card(state, bridge, &motion)}
+
+        if let Some(ref status) = motion.status {
+            div { class: "inspector-card",
+                div { class: "field-label mono", "{status}" }
+            }
+        }
+        if let Some(ref err) = motion.error {
+            div { class: "error-box",
+                div { class: "error-detail", "{err}" }
+            }
+        }
+    }
+}
+
+fn joints_and_drivers_card(
+    mut state: Signal<StudioState>,
+    motion: &MotionWorkbenchState,
+    body_list: &[(u64, String)],
+) -> Element {
+    let first_child_id = body_list.first().map(|(id, _)| *id);
+    let sel_idx = motion
+        .selected_joint_idx
+        .min(motion.joints.len().saturating_sub(1));
+    let selected_joint = motion.joints.get(sel_idx).cloned();
+
+    let mut parent_options = vec![SelectOption::new("ground", "Ground")];
+    for (id, name) in body_list {
+        parent_options.push(SelectOption::new(id.to_string(), format!("{name} (#{id})")));
+    }
+    let child_options: Vec<SelectOption> = body_list
+        .iter()
+        .map(|(id, name)| SelectOption::new(id.to_string(), format!("{name} (#{id})")))
+        .collect();
+
+    rsx! {
+        div { class: "inspector-card",
+            div {
+                style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 4px;",
+                span { class: "field-label", "Joints & Drivers ({motion.joints.len()})" }
+                button {
+                    class: "secondary-btn",
+                    onclick: move |_| state.write().sync_motion_from_assembly(true),
+                    "Sync Mates"
+                }
+            }
+            div { style: "display: flex; flex-direction: row; flex-wrap: wrap; gap: 4px; margin-bottom: 6px;",
+                for (lbl, kind_slug) in [
+                    ("+ Revolute", "revolute"),
+                    ("+ Slider", "slider"),
+                    ("+ Spring", "spring_damper"),
+                ] {
+                    button {
+                        key: "motion-add-{kind_slug}",
+                        class: "secondary-btn",
+                        disabled: first_child_id.is_none(),
+                        onclick: move |_| {
+                            let Some(cid) = first_child_id else {
+                                return;
+                            };
+                            let mut app = state.write();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::MotionAddJoint {
+                                name: None,
+                                kind: kind_slug.to_owned(),
+                                parent_body: None,
+                                child_body: cid,
+                                axis: Some([0.0, 0.0, 1.0]),
+                                torque_nm: Some(2.0),
+                                force_n: Some(25.0),
+                                stiffness_n_per_m: Some(500.0),
+                            }) {
+                                app.motion.error = Some(format!("{err}"));
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                        },
+                        "{lbl}"
+                    }
+                }
+            }
+
+            if motion.joints.is_empty() {
+                div { class: "field-label", "No joints configured (free-fall dynamics)." }
+            } else {
+                div { class: "checkbox-group",
+                    for (idx, j) in motion.joints.iter().enumerate() {
+                        div {
+                            key: "motion-joint-{j.id}",
+                            style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 4px;",
+                            button {
+                                class: "checkbox-row",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if let Some(entry) = app.motion.joints.get_mut(idx) {
+                                        entry.enabled = !entry.enabled;
+                                    }
+                                    app.motion.selected_joint_idx = idx;
+                                },
+                                span {
+                                    class: if j.enabled { "checkbox-box checked" } else { "checkbox-box" },
+                                    if j.enabled { "✓" }
+                                }
+                                span { class: "checkbox-label", "{j.name}" }
+                            }
+                            button {
+                                class: if sel_idx == idx { "seg-btn active" } else { "seg-btn" },
+                                onclick: move |_| state.write().motion.selected_joint_idx = idx,
+                                "Edit"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(joint) = selected_joint {
+            div { class: "inspector-card",
+                div { class: "field-label", "{joint.name} ({joint.kind.label()})" }
+                div { class: "field-row",
+                    span { class: "field-label", "Parent" }
+                    PopoverSelect {
+                        id: "motion.joint_parent".to_owned(),
+                        label: String::new(),
+                        options: parent_options,
+                        selected: joint
+                            .parent_body
+                            .map_or_else(|| "ground".to_owned(), |b| b.0.to_string()),
+                        compact: true,
+                        preferred_width: Some(150.0),
+                        on_select: move |raw: String| {
+                            let mut app = state.write();
+                            if raw == "ground" {
+                                if let Some(j) = app.motion.joints.get_mut(sel_idx) {
+                                    j.parent_body = None;
+                                }
+                            } else if let Ok(v) = app.eval_inline_expr(
+                                &raw,
+                                Some(Dimension::DIMENSIONLESS),
+                                Unit::Dimensionless,
+                            ) {
+                                let bid = BodyId(v.round().max(1.0) as u64);
+                                if let Some(j) = app.motion.joints.get_mut(sel_idx)
+                                    && j.child_body != bid
+                                {
+                                    j.parent_body = Some(bid);
+                                }
+                            }
+                        },
+                    }
+                }
+                if !child_options.is_empty() {
+                    div { class: "field-row",
+                        span { class: "field-label", "Child" }
+                        PopoverSelect {
+                            id: "motion.joint_child".to_owned(),
+                            label: String::new(),
+                            options: child_options,
+                            selected: joint.child_body.0.to_string(),
+                            compact: true,
+                            preferred_width: Some(150.0),
+                            on_select: move |raw: String| {
+                                let mut app = state.write();
+                                if let Ok(v) = app.eval_inline_expr(
+                                    &raw,
+                                    Some(Dimension::DIMENSIONLESS),
+                                    Unit::Dimensionless,
+                                ) {
+                                    let bid = BodyId(v.round().max(1.0) as u64);
+                                    if let Some(j) = app.motion.joints.get_mut(sel_idx)
+                                        && j.parent_body != Some(bid)
+                                    {
+                                        j.child_body = bid;
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+                div { class: "segmented-control",
+                    for (lbl, ax) in AXIS_PRESETS {
+                        button {
+                            key: "motion-axis-{lbl}",
+                            class: if (joint.axis[0] - ax[0]).abs() < 0.05
+                                && (joint.axis[1] - ax[1]).abs() < 0.05
+                                && (joint.axis[2] - ax[2]).abs() < 0.05
+                            {
+                                "seg-btn active"
+                            } else {
+                                "seg-btn"
+                            },
+                            onclick: move |_| {
+                                if let Some(j) = state.write().motion.joints.get_mut(sel_idx) {
+                                    j.axis = ax;
+                                }
+                            },
+                            "{lbl}"
+                        }
+                    }
+                }
+                match joint.kind {
+                    MotionJointKind::RevoluteMotor => rsx! {
+                        UnitExprInput {
+                            id: Some("motion.torque".to_owned()),
+                            label: "Torque".to_owned(),
+                            value: format!("{:.2}", joint.motor_torque_nm),
+                            unit: "N·m".to_owned(),
+                            on_commit: move |raw: String| {
+                                let mut app = state.write();
+                                match app.eval_inline_expr(
+                                    &raw,
+                                    Some(Dimension::DIMENSIONLESS),
+                                    Unit::Dimensionless,
+                                ) {
+                                    Ok(v) => {
+                                        if let Some(j) = app.motion.joints.get_mut(sel_idx) {
+                                            j.motor_torque_nm = v;
+                                        }
+                                    }
+                                    Err(err) => app.toast = Some((true, format!("{err}"))),
+                                }
+                            },
+                        }
+                    },
+                    MotionJointKind::SliderForce => rsx! {
+                        UnitExprInput {
+                            id: Some("motion.force".to_owned()),
+                            label: "Force".to_owned(),
+                            value: format!("{:.2}", joint.force_n),
+                            unit: "N".to_owned(),
+                            on_commit: move |raw: String| {
+                                let mut app = state.write();
+                                match app.eval_inline_expr(
+                                    &raw,
+                                    Some(Dimension::DIMENSIONLESS),
+                                    Unit::Dimensionless,
+                                ) {
+                                    Ok(v) => {
+                                        if let Some(j) = app.motion.joints.get_mut(sel_idx) {
+                                            j.force_n = v;
+                                        }
+                                    }
+                                    Err(err) => app.toast = Some((true, format!("{err}"))),
+                                }
+                            },
+                        }
+                    },
+                    MotionJointKind::SpringDamper => rsx! {
+                        UnitExprInput {
+                            id: Some("motion.stiffness".to_owned()),
+                            label: "Stiffness".to_owned(),
+                            value: format!("{:.1}", joint.stiffness_n_per_m),
+                            unit: "N/m".to_owned(),
+                            on_commit: move |raw: String| {
+                                let mut app = state.write();
+                                match app.eval_inline_expr(
+                                    &raw,
+                                    Some(Dimension::DIMENSIONLESS),
+                                    Unit::Dimensionless,
+                                ) {
+                                    Ok(v) if v >= 0.0 => {
+                                        if let Some(j) = app.motion.joints.get_mut(sel_idx) {
+                                            j.stiffness_n_per_m = v;
+                                        }
+                                    }
+                                    Ok(_) => app.toast = Some((true, "Stiffness must be >= 0".to_owned())),
+                                    Err(err) => app.toast = Some((true, format!("{err}"))),
+                                }
+                            },
+                        }
+                    },
+                }
+                UnitExprInput {
+                    id: Some("motion.damping".to_owned()),
+                    label: "Damping".to_owned(),
+                    value: format!("{:.3}", joint.damping),
+                    unit: String::new(),
+                    on_commit: move |raw: String| {
+                        let mut app = state.write();
+                        match app.eval_inline_expr(
+                            &raw,
+                            Some(Dimension::DIMENSIONLESS),
+                            Unit::Dimensionless,
+                        ) {
+                            Ok(v) if v >= 0.0 => {
+                                if let Some(j) = app.motion.joints.get_mut(sel_idx) {
+                                    j.damping = v;
+                                }
+                            }
+                            Ok(_) => app.toast = Some((true, "Damping must be >= 0".to_owned())),
+                            Err(err) => app.toast = Some((true, format!("{err}"))),
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn solver_setup_card(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    motion: &MotionWorkbenchState,
+) -> Element {
+    rsx! {
+        div { class: "inspector-card",
+            div { class: "field-label", "Solver Setup" }
+            UnitExprInput {
+                id: Some("motion.duration".to_owned()),
+                label: "Duration".to_owned(),
+                value: format!("{:.2}", motion.duration_s),
+                unit: "s".to_owned(),
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_expr(
+                        &raw,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    ) {
+                        Ok(v) if v > 0.0 && v <= 60.0 => app.motion.duration_s = v,
+                        Ok(_) => app.toast = Some((true, "Duration must be in (0, 60] s".to_owned())),
+                        Err(err) => app.toast = Some((true, format!("{err}"))),
+                    }
+                },
+            }
+            UnitExprInput {
+                id: Some("motion.timestep".to_owned()),
+                label: "Time Step".to_owned(),
+                value: format!("{:.3}", motion.time_step_s),
+                unit: "s".to_owned(),
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_expr(
+                        &raw,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    ) {
+                        Ok(v) if v > 0.0 && v <= 1.0 => app.motion.time_step_s = v,
+                        Ok(_) => app.toast = Some((true, "Time step must be in (0, 1] s".to_owned())),
+                        Err(err) => app.toast = Some((true, format!("{err}"))),
+                    }
+                },
+            }
+            UnitExprInput {
+                id: Some("motion.gravity".to_owned()),
+                label: "Gravity Z".to_owned(),
+                value: format!("{:.3}", motion.gravity_m_s2),
+                unit: "m/s²".to_owned(),
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_expr(
+                        &raw,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    ) {
+                        Ok(v) => app.motion.gravity_m_s2 = v,
+                        Err(err) => app.toast = Some((true, format!("{err}"))),
+                    }
+                },
+            }
+            div { style: "display: flex; flex-direction: row; justify-content: flex-end; margin-top: 6px;",
+                button {
+                    id: "motion.simulate",
+                    class: "primary-btn",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::MotionSimulate {
+                            duration_s: None,
+                            time_step_s: None,
+                            gravity_m_s2: None,
+                        }) {
+                            app.motion.error = Some(format!("{err}"));
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Simulate MBD"
+                }
+            }
+        }
+    }
+}
+
+fn playback_timeline_card(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    motion: &MotionWorkbenchState,
+) -> Element {
+    let Some(ref res) = motion.result else {
+        return rsx! {
+            div { class: "inspector-card",
+                div { class: "field-label", "Playback Timeline" }
+                div { class: "field-label", "Run Simulate MBD to record trajectory." }
+            }
+        };
+    };
+
+    let max_step = res.steps.len().saturating_sub(1);
+    let cur_step = motion.playback_step.min(max_step);
+    let frame = res.steps.get(cur_step);
+
+    rsx! {
+        div { class: "inspector-card",
+            div { class: "field-label", "Playback Timeline" }
+            NumericSlider {
+                id: "motion.timeline".to_owned(),
+                label: "Step".to_owned(),
+                value: cur_step as f64,
+                min: 0.0,
+                max: max_step.max(1) as f64,
+                step: 1.0,
+                unit: "",
+                disabled: max_step == 0,
+                on_preview: move |v: f64| {
+                    if v.is_finite() {
+                        let mut app = state.write();
+                        app.motion.playing = false;
+                        let _ = app.scrub_motion_step(v.round().max(0.0) as usize);
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+                on_commit: move |v: f64| {
+                    if v.is_finite() {
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::MotionScrub {
+                            step: v.round().max(0.0) as usize,
+                        });
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+            }
+            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
+                button {
+                    id: "motion.reset",
+                    class: "secondary-btn",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::MotionReset);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Reset"
+                }
+                button {
+                    id: "motion.play",
+                    class: "primary-btn",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::MotionTogglePlay);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    if motion.playing { "Pause" } else { "Play" }
+                }
+            }
+            if let Some(step_frame) = frame {
+                div { class: "readout-row",
+                    span { class: "field-label", "Time" }
+                    span { class: "field-value mono", "{step_frame.time_s:.3} s" }
+                }
+                div { class: "readout-row",
+                    span { class: "field-label", "Kinetic E" }
+                    span { class: "field-value mono", "{step_frame.kinetic_energy_j:.4} J" }
+                }
+                div { class: "readout-row",
+                    span { class: "field-label", "Potential E" }
+                    span { class: "field-value mono", "{step_frame.potential_energy_j:.4} J" }
+                }
+                div { class: "readout-row",
+                    span { class: "field-label", "Max Drift" }
+                    span { class: "field-value mono", "{res.max_energy_drift_j:.3e} J" }
+                }
+                div { class: "readout-row",
+                    span { class: "field-label", "Constraint Err" }
+                    span { class: "field-value mono", "{res.max_constraint_violation:.3e}" }
+                }
+                div { class: "readout-row",
+                    span { class: "field-label", "Reactions" }
+                    span { class: "field-value mono", "{step_frame.joint_reactions.len()}" }
+                }
+            }
+        }
+    }
+}

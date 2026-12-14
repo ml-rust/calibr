@@ -434,7 +434,7 @@
         "workspace": "simulation"
       },
       "target_semantic_id": "workspace.sim",
-      "duration_ms": 1800,
+      "duration_ms": 4200,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -469,13 +469,13 @@
     {
       "chapter": "04 Structural FEA",
       "title": "Assign Aluminum 6061-T6",
-      "narration": "Select the Aluminum 6061-T6 material preset.",
+      "narration": "Open the Material Library, filter Metals for 6061-T6, preview properties, and apply.",
       "action": {
         "action": "sim_apply_material",
         "slug": "al_6061_t6"
       },
       "target_semantic_id": "sim.mat.al_6061_t6",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -531,18 +531,24 @@
     {
       "chapter": "04 Structural FEA",
       "title": "Assign Fixed Support",
-      "narration": "Click the Fixed face collector and assign X-min as support.",
+      "narration": "Click Fixed Set and pick the visible X-min face as support.",
       "action": {
         "action": "sim_set_fixed_support",
         "face_set": "X-min"
       },
       "target_semantic_id": "sim.fixed_set",
-      "duration_ms": 1800,
+      "camera": {
+        "eye": [165.0, -85.0, 80.0],
+        "target": [38.0, 20.0, 25.0],
+        "up": [0.0, 0.0, 1.0],
+        "fov_y": 40.0
+      },
+      "duration_ms": 5000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
-        "camera_ms": 0
+        "camera_ms": 700
       },
       "assert": {
         "workspace": "sim",
@@ -552,14 +558,14 @@
     {
       "chapter": "04 Structural FEA",
       "title": "Assign Structural Load",
-      "narration": "Click the Load face collector and apply a 1000 N downward force.",
+      "narration": "Click Load Set and pick the visible X-max face for a 1000 N downward load.",
       "action": {
         "action": "sim_set_load",
         "face_set": "X-max",
         "force_n": [0.0, 0.0, -1000.0]
       },
       "target_semantic_id": "sim.load_set",
-      "duration_ms": 1800,
+      "duration_ms": 5000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -600,7 +606,7 @@
         "workspace": "drawing"
       },
       "target_semantic_id": "workspace.drawing",
-      "duration_ms": 2200,
+      "duration_ms": 4200,
       "motion": true,
       "transition": {
         "glide_ms": 450,

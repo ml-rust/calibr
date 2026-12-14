@@ -1211,24 +1211,28 @@ where
             &mut remaining,
             &mut spent_ticks,
             trigger_pos,
-            350,
-            180,
+            380,
+            240,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
     }
 
     state.open_popover_id = Some(trigger_id.to_owned());
     let _ = renderer.render_frame(state, false, None)?;
-    emit_hold_frames(
-        renderer,
-        state,
-        cur_ptr,
-        300,
-        sched.frame_ticks,
-        &mut remaining,
-        &mut spent_ticks,
-        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
-    )?;
+    let option_reserve_ticks = 900 * MIN_TICK_UNIT;
+    let open_hold_ms = ((remaining.saturating_sub(option_reserve_ticks)) / MIN_TICK_UNIT).min(950);
+    if open_hold_ms > 0 {
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            open_hold_ms,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
 
     if let Some(opt_pos) =
         resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, option_id)
@@ -1243,8 +1247,8 @@ where
             &mut remaining,
             &mut spent_ticks,
             opt_pos,
-            350,
-            200,
+            400,
+            300,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
     }
@@ -1254,6 +1258,14 @@ where
         spent_ticks,
         end_pointer: cur_ptr,
     })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn material_search_query(slug: &str, display_name: &str) -> String {
+    display_name
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .find(|tok| tok.len() >= 3 && tok.chars().any(|c| c.is_ascii_digit()))
+        .map_or_else(|| slug.to_owned(), str::to_owned)
 }
 
 #[cfg(any(test, feature = "video-export"))]
@@ -1295,8 +1307,8 @@ where
             &mut remaining,
             &mut spent_ticks,
             trigger_pos,
-            350,
-            180,
+            420,
+            280,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
     }
@@ -1322,12 +1334,18 @@ where
     let apply_rect = renderer.element_rect_physical("sim.material.apply");
     let mut mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
         .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
-    if mat_pos.is_none()
-        && let Some(entry) = SimSetupState::material_catalog()
-            .into_iter()
-            .find(|e| e.slug == slug)
+    let entry = SimSetupState::material_catalog()
+        .into_iter()
+        .find(|e| e.slug == slug);
+    let apply_reserve_ticks = 750 * MIN_TICK_UNIT;
+    let select_reserve_ticks = 950 * MIN_TICK_UNIT;
+
+    if let Some(ref cat_entry) = entry
+        && cat_entry.category_group != "all"
+        && (mat_pos.is_none()
+            || remaining > apply_reserve_ticks + select_reserve_ticks + 750 * MIN_TICK_UNIT)
     {
-        let cat_id = format!("sim.material.cat.{}", entry.category_group);
+        let cat_id = format!("sim.material.cat.{}", cat_entry.category_group);
         if let Some(cat_pos) =
             resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &cat_id)
         {
@@ -1341,21 +1359,91 @@ where
                 &mut remaining,
                 &mut spent_ticks,
                 cat_pos,
-                260,
-                150,
+                280,
+                160,
                 |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
             )?;
         }
-        state.material_library_modal.category = entry.category_group.to_owned();
+        state.material_library_modal.category = cat_entry.category_group.to_owned();
         let _ = renderer.render_frame(state, false, None)?;
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            240,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
         mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
             .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
-        if mat_pos.is_none() {
-            state.material_library_modal.search = slug.to_owned();
-            let _ = renderer.render_frame(state, false, None)?;
-            mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id);
-        }
     }
+
+    if mat_pos.is_none()
+        || remaining > apply_reserve_ticks + select_reserve_ticks + 850 * MIN_TICK_UNIT
+    {
+        let query = entry
+            .as_ref()
+            .map_or_else(|| slug.to_owned(), |e| material_search_query(slug, &e.name));
+        if let Some(search_pos) = resolve_step_pointer_pos(
+            renderer,
+            state,
+            phys_w,
+            phys_h,
+            scale,
+            "sim.material.search",
+        ) {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                search_pos,
+                280,
+                160,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.text_input_focused = true;
+        for ch in query.chars() {
+            state.material_library_modal.search.push(ch);
+            let _ = renderer.render_frame(state, false, None)?;
+            emit_hold_frames(
+                renderer,
+                state,
+                cur_ptr,
+                65,
+                sched.frame_ticks,
+                &mut remaining,
+                &mut spent_ticks,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            250,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
+            .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
+    }
+
+    if mat_pos.is_none() {
+        state.material_library_modal.search = slug.to_owned();
+        let _ = renderer.render_frame(state, false, None)?;
+        mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id);
+    }
+
     if let Some(pos) = mat_pos {
         glide_and_click_pos(
             renderer,
@@ -1367,19 +1455,20 @@ where
             &mut remaining,
             &mut spent_ticks,
             pos,
-            320,
+            300,
             180,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
     }
 
+    state.text_input_focused = false;
     state.material_library_modal.preview_slug = slug.to_owned();
     let _ = renderer.render_frame(state, false, None)?;
     emit_hold_frames(
         renderer,
         state,
         cur_ptr,
-        450,
+        500,
         sched.frame_ticks,
         &mut remaining,
         &mut spent_ticks,
@@ -1400,12 +1489,13 @@ where
             &mut spent_ticks,
             apply_pos,
             320,
-            180,
+            220,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
     }
 
     state.material_library_modal.open = false;
+    state.text_input_focused = false;
     Ok(DragChoreographyOutcome {
         spent_ticks,
         end_pointer: cur_ptr,
@@ -1609,8 +1699,8 @@ where
             &mut remaining,
             &mut spent_ticks,
             collector_pos,
-            350,
-            220,
+            380,
+            260,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
     }
@@ -1621,7 +1711,7 @@ where
         renderer,
         state,
         cur_ptr,
-        400,
+        550,
         sched.frame_ticks,
         &mut remaining,
         &mut spent_ticks,
@@ -1650,7 +1740,7 @@ where
             &mut remaining,
             &mut spent_ticks,
             face_pos,
-            400,
+            420,
             0,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
@@ -1672,13 +1762,13 @@ where
             renderer,
             state,
             Some(face_pos),
-            350,
+            550,
             sched.frame_ticks,
             &mut remaining,
             &mut spent_ticks,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
-        let click_ticks = 650_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
+        let click_ticks = 750_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
         let c = emit_click_frames(
             renderer,
             state,
@@ -1834,7 +1924,7 @@ where
         remaining = remaining.saturating_sub(s);
         cur_ptr = Some(btn_pos);
 
-        let tool_click_ticks = (180 * MIN_TICK_UNIT).min(remaining);
+        let tool_click_ticks = (260 * MIN_TICK_UNIT).min(remaining);
         let c = emit_click_frames(
             renderer,
             state,
@@ -3694,8 +3784,9 @@ mod tests {
             .dispatch_action(&StudioAction::SimOpenSetup)
             .map_err(|e| format!("SimOpenSetup failed: {e}"))?;
 
-        // 3. SimApplyMaterial choreography opens material_library_modal, selects sim.mat.al_6061_t6, and clicks Apply.
+        // 3. SimApplyMaterial choreography opens material_library_modal, filters Metals, selects sim.mat.al_6061_t6, and clicks Apply.
         let mut saw_mat_modal = false;
+        let mut saw_metals_filter = false;
         let mut saw_al_preview = false;
         let mat_out = run_material_library_choreography(
             &mut sim_renderer,
@@ -3709,6 +3800,9 @@ mod tests {
             |_rgba, _fticks, st, _ptr| {
                 if st.material_library_modal.open {
                     saw_mat_modal = true;
+                    if st.material_library_modal.category == "metals" {
+                        saw_metals_filter = true;
+                    }
                     if st.material_library_modal.preview_slug == "al_6061_t6" {
                         saw_al_preview = true;
                     }
@@ -3718,6 +3812,10 @@ mod tests {
         )?;
         assert!(mat_out.spent_ticks > 0);
         assert!(saw_mat_modal, "expected material_library_modal open hold");
+        assert!(
+            saw_metals_filter,
+            "expected sim.material.cat.metals category filter hold"
+        );
         assert!(
             saw_al_preview,
             "expected sim.mat.al_6061_t6 selection preview hold"
@@ -3819,12 +3917,30 @@ mod tests {
             state.scene.hover.face_id.is_some(),
             "projected X-min pixel {xmin_px:?} must hit actual rendered face via hover_at"
         );
-        let x_vx = f64::from((xmax_px[0] - dom_vp[0]) / scale);
-        let x_vy = f64::from((xmax_px[1] - dom_vp[1]) / scale);
+
+        // Execute step 25 (Fixed support + camera orbit to front-right 3/4 view), then verify X-max hits an actual visible face.
+        let fixed_step = &traj.steps[24];
+        state
+            .dispatch_action(&fixed_step.action)
+            .map_err(|e| format!("step `{}` failed: {e}", fixed_step.title))?;
+        if let Some(cam) = &fixed_step.camera {
+            apply_trajectory_camera(&mut state, cam)?;
+        }
+        let xmax_px_post = project_world_to_physical(&state, &metrics, scale, xmax_pt)
+            .ok_or("X-max did not project after step 25 orbit")?;
+        assert!(
+            xmax_px_post[0] > dom_vp[0]
+                && xmax_px_post[0] < dom_vp[0] + dom_vp[2]
+                && xmax_px_post[1] > dom_vp[1]
+                && xmax_px_post[1] < dom_vp[1] + dom_vp[3],
+            "X-max projected {xmax_px_post:?} outside viewport.surface {dom_vp:?}"
+        );
+        let x_vx = f64::from((xmax_px_post[0] - dom_vp[0]) / scale);
+        let x_vy = f64::from((xmax_px_post[1] - dom_vp[1]) / scale);
         state.hover_at(x_vx, x_vy);
         assert!(
-            state.scene.hover.body_id.is_some(),
-            "projected X-max pixel {xmax_px:?} must land on rendered body"
+            state.scene.hover.body_id.is_some() && state.scene.hover.face_id.is_some(),
+            "projected X-max pixel {xmax_px_post:?} must hit actual visible X-max face via hover_at"
         );
         Ok(())
     }

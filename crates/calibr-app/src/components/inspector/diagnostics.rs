@@ -2,6 +2,7 @@ use cadr::brep::MassProperties;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use super::part::{flat_readout_row, flat_section_head};
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::state::{InspectorPanel, StudioState};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -19,19 +20,11 @@ pub(super) fn render_diagnostics(
             ptn_status,
             ..
         } => rsx! {
-            div { class: "inspector-card",
-                div { class: "readout-row",
-                    span { class: "field-label", "Operation" }
-                    span { class: "field-value", "{op_name}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Delta" }
-                    span { class: "field-value", "{delta_label}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "PTN Health" }
-                    span { class: "field-value", "{ptn_status}" }
-                }
+            div { class: "inspector-flat-section", style: "border-top: none;",
+                {flat_section_head("Direct Edit")}
+                {flat_readout_row("Operation", op_name, false)}
+                {flat_readout_row("Delta", delta_label, true)}
+                {flat_readout_row("PTN Health", ptn_status, false)}
                 div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
                     button {
                         class: "primary-btn",
@@ -48,38 +41,19 @@ pub(super) fn render_diagnostics(
             }
         },
         InspectorPanel::HealReport(report) => rsx! {
-            div { class: "inspector-card",
-                div { class: "readout-row",
-                    span { class: "field-label", "Entities" }
-                    span { class: "field-value", "{report.entity_count}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Closed Solids" }
-                    span { class: "field-value", "{report.closed_solids}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Open Surfaces" }
-                    span { class: "field-value", "{report.open_surfaces}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Merged Vertices" }
-                    span { class: "field-value", "{report.merged_vertices}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Merged Edges" }
-                    span { class: "field-value", "{report.merged_edges}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Flipped Faces" }
-                    span { class: "field-value", "{report.flipped_faces}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Repaired PCurves" }
-                    span { class: "field-value", "{report.repaired_pcurves}" }
-                }
+            div { class: "inspector-flat-section", style: "border-top: none;",
+                {flat_section_head("STEP Healing Summary")}
+                {flat_readout_row("Entities", report.entity_count.to_string(), true)}
+                {flat_readout_row("Closed Solids", report.closed_solids.to_string(), true)}
+                {flat_readout_row("Open Surfaces", report.open_surfaces.to_string(), true)}
+                {flat_readout_row("Merged Vertices", report.merged_vertices.to_string(), true)}
+                {flat_readout_row("Merged Edges", report.merged_edges.to_string(), true)}
+                {flat_readout_row("Flipped Faces", report.flipped_faces.to_string(), true)}
+                {flat_readout_row("Repaired PCurves", report.repaired_pcurves.to_string(), true)}
             }
             if !report.warnings.is_empty() {
-                div { class: "inspector-card",
+                div { class: "inspector-flat-section",
+                    {flat_section_head("Warnings")}
                     for warn in report.warnings {
                         div { class: "field-label", "{warn}" }
                     }
@@ -87,22 +61,14 @@ pub(super) fn render_diagnostics(
             }
         },
         InspectorPanel::Measure(m) => rsx! {
-            div { class: "inspector-card",
-                div { class: "readout-row",
-                    span { class: "field-label", "Min Distance" }
-                    span { class: "field-value mono", "{m.min_distance_mm:.3} mm" }
-                }
+            div { class: "inspector-flat-section", style: "border-top: none;",
+                {flat_section_head("Measurement")}
+                {flat_readout_row("Min Distance", format!("{:.3} mm", m.min_distance_mm), true)}
                 if let Some(center) = m.center_distance_mm {
-                    div { class: "readout-row",
-                        span { class: "field-label", "Center Dist" }
-                        span { class: "field-value mono", "{center:.3} mm" }
-                    }
+                    {flat_readout_row("Center Dist", format!("{center:.3} mm"), true)}
                 }
                 if let Some(max_d) = m.max_distance_mm {
-                    div { class: "readout-row",
-                        span { class: "field-label", "Max Distance" }
-                        span { class: "field-value mono", "{max_d:.3} mm" }
-                    }
+                    {flat_readout_row("Max Distance", format!("{max_d:.3} mm"), true)}
                 }
                 div { class: "readout-row field-stacked",
                     span { class: "field-label", "dX / dY / dZ" }
@@ -112,34 +78,19 @@ pub(super) fn render_diagnostics(
                     }
                 }
                 if let Some(ang) = m.angle_deg {
-                    div { class: "readout-row",
-                        span { class: "field-label", "Angle" }
-                        span { class: "field-value mono", "{ang:.2}°" }
-                    }
+                    {flat_readout_row("Angle", format!("{ang:.2}°"), true)}
                 }
                 if let Some(ra) = m.radius_a_mm {
-                    div { class: "readout-row",
-                        span { class: "field-label", "Radius A" }
-                        span { class: "field-value mono", "R {ra:.3} mm (Ø {ra * 2.0:.3})" }
-                    }
+                    {flat_readout_row("Radius A", format!("R {ra:.3} mm (Ø {:.3})", ra * 2.0), true)}
                 }
                 if let Some(rb) = m.radius_b_mm {
-                    div { class: "readout-row",
-                        span { class: "field-label", "Radius B" }
-                        span { class: "field-value mono", "R {rb:.3} mm (Ø {rb * 2.0:.3})" }
-                    }
+                    {flat_readout_row("Radius B", format!("R {rb:.3} mm (Ø {:.3})", rb * 2.0), true)}
                 }
                 if let Some(la) = m.length_a_mm {
-                    div { class: "readout-row",
-                        span { class: "field-label", "Length A" }
-                        span { class: "field-value mono", "{la:.3} mm" }
-                    }
+                    {flat_readout_row("Length A", format!("{la:.3} mm"), true)}
                 }
                 if let Some(lb) = m.length_b_mm {
-                    div { class: "readout-row",
-                        span { class: "field-label", "Length B" }
-                        span { class: "field-value mono", "{lb:.3} mm" }
-                    }
+                    {flat_readout_row("Length B", format!("{lb:.3} mm"), true)}
                 }
             }
             if let Some(mp) = measure_mass {
@@ -150,19 +101,11 @@ pub(super) fn render_diagnostics(
                     let ic = mp.inertia_centroid;
                     let pm = mp.principal_moments;
                     rsx! {
-                        div { class: "inspector-card",
-                            div { class: "readout-row",
-                                span { class: "field-label", "Volume" }
-                                span { class: "field-value mono", "{vol_cm3:.3} cm³" }
-                            }
-                            div { class: "readout-row",
-                                span { class: "field-label", "Surface Area" }
-                                span { class: "field-value mono", "{area_cm2:.3} cm²" }
-                            }
-                            div { class: "readout-row",
-                                span { class: "field-label", "Mass" }
-                                span { class: "field-value mono", "{mass_g:.2} g ({mp.mass:.4} kg)" }
-                            }
+                        div { class: "inspector-flat-section",
+                            {flat_section_head("Mass Properties")}
+                            {flat_readout_row("Volume", format!("{vol_cm3:.3} cm³"), true)}
+                            {flat_readout_row("Surface Area", format!("{area_cm2:.3} cm²"), true)}
+                            {flat_readout_row("Mass", format!("{mass_g:.2} g ({:.4} kg)", mp.mass), true)}
                             div { class: "readout-row field-stacked",
                                 span { class: "field-label", "CG [X, Y, Z]" }
                                 span {
@@ -202,35 +145,35 @@ pub(super) fn render_diagnostics(
             volume_delta_mm3,
             mass_delta_g,
         } => rsx! {
-            div { class: "inspector-card",
-                div { class: "readout-row",
-                    span { class: "field-label", "Volume Δ" }
-                    span { class: "field-value", "{volume_delta_mm3:+.1} mm³" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Mass Δ" }
-                    span { class: "field-value", "{mass_delta_g:+.2} g" }
-                }
+            div { class: "inspector-flat-section", style: "border-top: none;",
+                {flat_section_head("CST Diff")}
+                {flat_readout_row("Volume Δ", format!("{volume_delta_mm3:+.1} mm³"), true)}
+                {flat_readout_row("Mass Δ", format!("{mass_delta_g:+.2} g"), true)}
             }
-            div { class: "diff-block",
-                for line in old_lines.iter().take(6) {
-                    div { class: "diff-line-old", "- {line}" }
-                }
-                for line in new_lines.iter().take(6) {
-                    div { class: "diff-line-new", "+ {line}" }
+            div { class: "inspector-flat-section",
+                {flat_section_head("Delta Lines")}
+                div { class: "diff-block",
+                    for line in old_lines.iter().take(6) {
+                        div { class: "diff-line-old", "- {line}" }
+                    }
+                    for line in new_lines.iter().take(6) {
+                        div { class: "diff-line-new", "+ {line}" }
+                    }
                 }
             }
         },
         InspectorPanel::ErrorDetail {
             code, detail, hint, ..
         } => rsx! {
-            div { class: "error-box",
-                div { class: "error-code",
-                    CadIconSvg { icon: CadIcon::Error, size: 13 }
-                    span { " {code}" }
+            div { class: "inspector-flat-section", style: "border-top: none;",
+                div { class: "error-box",
+                    div { class: "error-code",
+                        CadIconSvg { icon: CadIcon::Error, size: 13 }
+                        span { " {code}" }
+                    }
+                    div { class: "error-detail", "{detail}" }
+                    div { class: "error-hint", "{hint}" }
                 }
-                div { class: "error-detail", "{detail}" }
-                div { class: "error-hint", "{hint}" }
             }
         },
         InspectorPanel::ModelStoreDrawer {
@@ -243,34 +186,32 @@ pub(super) fn render_diagnostics(
             undo_capacity,
             undo_entries,
         } => rsx! {
-            div { class: "inspector-card",
-                div { class: "readout-row",
-                    span { class: "field-label", "Manifold Check" }
-                    span { class: "field-value", if check_ok { "PASS" } else { "FAIL" } }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Solids" }
-                    span { class: "field-value", "{solid_count}" }
-                }
+            div { class: "inspector-flat-section", style: "border-top: none;",
+                {flat_section_head("Model Store")}
+                {flat_readout_row(
+                    "Manifold Check",
+                    if check_ok { "PASS" } else { "FAIL" }.to_owned(),
+                    true,
+                )}
+                {flat_readout_row("Solids", solid_count.to_string(), true)}
                 div { class: "readout-row field-stacked",
                     span { class: "field-label", "V / E / F" }
                     span { class: "field-value", "{vef.0} / {vef.1} / {vef.2}" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Euler χ (R={euler_r})" }
-                    span { class: "field-value", "{euler_chi}" }
+                    span { class: "field-value mono", "{euler_chi}" }
                 }
-                div { class: "readout-row",
-                    span { class: "field-label", "BLAKE3" }
-                    span { class: "field-value", "{digest_short}" }
-                }
-                div { class: "readout-row",
-                    span { class: "field-label", "Undo Ring" }
-                    span { class: "field-value", "{undo_entries.len()} / {undo_capacity}" }
-                }
+                {flat_readout_row("BLAKE3", digest_short, true)}
+                {flat_readout_row(
+                    "Undo Ring",
+                    format!("{} / {undo_capacity}", undo_entries.len()),
+                    true,
+                )}
             }
             if !undo_entries.is_empty() {
-                div { class: "inspector-card",
+                div { class: "inspector-flat-section",
+                    {flat_section_head("Recent Undo Entries")}
                     for entry in undo_entries.iter().take(8) {
                         div { class: "field-label mono", "{entry}" }
                     }

@@ -189,7 +189,8 @@
   min-width: 8.2rem;
   width: auto;
   justify-content: space-between;
-  padding: 0 4px;
+  gap: 8px;
+  padding: 0 10px;
   flex-shrink: 0;
 }
 
@@ -1544,15 +1545,123 @@
 }
 
 /* Viewport Floating HUD Pills */
+.viewport-hud-left,
 .vp-hud-top-left {
   position: absolute;
-  top: 10px;
-  left: 10px;
+  top: 12px;
+  left: 12px;
   display: flex;
   flex-direction: row;
   align-items: center;
   gap: 6px;
-  z-index: 5;
+  z-index: 12;
+}
+
+.viewport-display-bar,
+.viewport-camera-bar {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  height: 3.4rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-hud);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-hud);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.viewport-display-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 2px 0 10px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.viewport-hud-sep {
+  width: 1px;
+  height: 2.0rem;
+  background-color: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.viewport-hud-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 3.2rem;
+  height: 3.2rem;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.viewport-hud-icon-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.viewport-hud-text-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 3.2rem;
+  padding: 0 9px;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--text-secondary);
+  font-size: 1.15rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.viewport-hud-text-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.viewport-display-bar .popover-select-trigger,
+.viewport-display-bar .popover-select-trigger.compact,
+[data-theme="light"] .viewport-display-bar .popover-select-trigger,
+[data-theme="light"] .viewport-display-bar .popover-select-trigger.compact {
+  height: 3.2rem;
+  padding: 0 8px 0 6px;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-size: 1.2rem;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.viewport-display-bar .popover-select-trigger:hover,
+.viewport-display-bar .popover-select-trigger.open,
+.viewport-display-bar .popover-select-trigger:focus,
+[data-theme="light"] .viewport-display-bar .popover-select-trigger:hover,
+[data-theme="light"] .viewport-display-bar .popover-select-trigger.open,
+[data-theme="light"] .viewport-display-bar .popover-select-trigger:focus {
+  background-color: var(--bg-hover);
+  border: none;
+  color: var(--text-primary);
+}
+
+.fea-legend-card,
+.sim-legend {
+  position: absolute;
+  top: 52px;
+  left: 12px;
+  z-index: 10;
 }
 
 .vp-hud-top-right {

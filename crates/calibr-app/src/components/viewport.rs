@@ -759,29 +759,142 @@ pub fn Viewport() -> Element {
                 }
             }
 
-            // Top-left HUD pills
-            if !zen_mode && !in_drawing_workspace {
-                div { class: "vp-hud-top-left",
-                    if let Some(tool) = active_tool {
-                        div { class: "hud-pill accent",
-                            CadIconSvg { icon: tool, size: 14 }
-                            span { "{mode_pill_label(workspace, active_profile, shading, tool)}" }
-                        }
-                    }
-                    if let Some(summary) = mass_summary {
-                        div { class: "hud-pill mono", "{summary}" }
-                    }
-                    if isolated_body.is_some() {
-                        button {
-                            class: "hud-pill accent",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                if let Some(bid) = app.isolated_body {
-                                    app.toggle_isolate_body(bid);
-                                    sync_bridge(&bridge.read(), &app);
+            // Top-left Viewport Display HUD (Shading dropdown, Fit, Persp/Ortho, Iso) & Context Pills
+            if !in_drawing_workspace {
+                {
+                    let shading_options: Vec<SelectOption> = ALL_SHADING_MODES
+                        .iter()
+                        .map(|&mode| SelectOption::new(format!("{mode:?}"), shading_label(mode)))
+                        .collect();
+                    let selected_shading = format!("{shading:?}");
+                    rsx! {
+                        div {
+                            class: "viewport-hud-left",
+                            onmousedown: move |evt| evt.stop_propagation(),
+                            div { class: "viewport-display-bar",
+                                span { class: "viewport-display-icon",
+                                    CadIconSvg { icon: CadIcon::Layers, size: 15 }
                                 }
-                            },
-                            "Exit Isolate"
+                                PopoverSelect {
+                                    id: "hud.shading".to_owned(),
+                                    label: String::new(),
+                                    options: shading_options,
+                                    selected: selected_shading,
+                                    compact: true,
+                                    preferred_width: Some(176.0),
+                                    on_select: move |mode: String| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(&StudioAction::ViewShading { mode });
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                }
+                                span { class: "viewport-hud-sep" }
+                                button {
+                                    id: "hud.fit",
+                                    class: "viewport-hud-icon-btn",
+                                    title: "Fit View (F)",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "hud.fit",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onmousedown: move |evt| evt.stop_propagation(),
+                                    onclick: {
+                                        let live = live_fit;
+                                        move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(&StudioAction::ViewFit);
+                                            sync_bridge(&bridge.read(), &app);
+                                            live.reset_from_state(&app);
+                                        }
+                                    },
+                                    CadIconSvg { icon: CadIcon::Fit, size: 15 }
+                                }
+                            }
+                            div { class: "viewport-camera-bar",
+                                button {
+                                    id: "hud.projection",
+                                    class: "viewport-hud-text-btn mono",
+                                    title: "Toggle Perspective / Orthographic",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "hud.projection",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onmousedown: move |evt| evt.stop_propagation(),
+                                    onclick: {
+                                        let live = live_proj;
+                                        move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(
+                                                &StudioAction::ViewProjectionToggle,
+                                            );
+                                            sync_bridge(&bridge.read(), &app);
+                                            live.reset_from_state(&app);
+                                        }
+                                    },
+                                    "{proj_label}"
+                                }
+                                span { class: "viewport-hud-sep" }
+                                button {
+                                    id: "hud.iso",
+                                    class: "viewport-hud-text-btn",
+                                    title: "Isometric View",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "hud.iso",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onmousedown: move |evt| evt.stop_propagation(),
+                                    onclick: {
+                                        let live = live_iso;
+                                        move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(
+                                                &StudioAction::ViewStandard {
+                                                    view: "iso".to_owned(),
+                                                },
+                                            );
+                                            sync_bridge(&bridge.read(), &app);
+                                            live.reset_from_state(&app);
+                                        }
+                                    },
+                                    "Iso"
+                                }
+                            }
+                            if !zen_mode {
+                                if let Some(tool) = active_tool {
+                                    div { class: "hud-pill accent",
+                                        CadIconSvg { icon: tool, size: 14 }
+                                        span { "{mode_pill_label(workspace, active_profile, shading, tool)}" }
+                                    }
+                                }
+                                if let Some(summary) = mass_summary {
+                                    div { class: "hud-pill mono", "{summary}" }
+                                }
+                                if isolated_body.is_some() {
+                                    button {
+                                        class: "hud-pill accent",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Some(bid) = app.isolated_body {
+                                                app.toggle_isolate_body(bid);
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
+                                        "Exit Isolate"
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1317,102 +1430,6 @@ pub fn Viewport() -> Element {
                         }
                     }
                 }
-            }
-
-            // Top-right HUD pills (Shading dropdown, Persp/Ortho, Fit, Iso)
-            if !in_drawing_workspace {
-            {
-                let shading_options: Vec<SelectOption> = ALL_SHADING_MODES
-                    .iter()
-                    .map(|&mode| {
-                        SelectOption::new(format!("{mode:?}"), shading_label(mode))
-                    })
-                    .collect();
-                let selected_shading = format!("{shading:?}");
-                rsx! {
-                    div {
-                        class: "vp-hud-top-right",
-                        onmousedown: move |evt| evt.stop_propagation(),
-                        div { style: "display: flex; flex-direction: row; gap: 6px; align-items: center;",
-                            PopoverSelect {
-                                id: "hud.shading".to_owned(),
-                                label: String::new(),
-                                options: shading_options,
-                                selected: selected_shading,
-                                compact: true,
-                                preferred_width: Some(176.0),
-                                on_select: move |mode: String| {
-                                    let mut app = state.write();
-                                    let _ = app.dispatch_human_action(&StudioAction::ViewShading { mode });
-                                    sync_bridge(&bridge.read(), &app);
-                                },
-                            }
-                            button {
-                                id: "hud.projection",
-                        class: "hud-pill mono",
-                        onmounted: move |evt| {
-                            register_mounted_node(
-                                mounted_nodes,
-                                state,
-                                "hud.projection",
-                                evt.data(),
-                            );
-                        },
-                        onmousedown: move |evt| evt.stop_propagation(),
-                        onclick: {
-                            let live = live_proj;
-                            move |_| {
-                                let mut app = state.write();
-                                let _ = app
-                                    .dispatch_human_action(&StudioAction::ViewProjectionToggle);
-                                sync_bridge(&bridge.read(), &app);
-                                live.reset_from_state(&app);
-                            }
-                        },
-                        "{proj_label}"
-                    }
-                    button {
-                        id: "hud.fit",
-                        class: "hud-pill",
-                        onmounted: move |evt| {
-                            register_mounted_node(mounted_nodes, state, "hud.fit", evt.data());
-                        },
-                        onmousedown: move |evt| evt.stop_propagation(),
-                        onclick: {
-                            let live = live_fit;
-                            move |_| {
-                                let mut app = state.write();
-                                let _ = app.dispatch_human_action(&StudioAction::ViewFit);
-                                sync_bridge(&bridge.read(), &app);
-                                live.reset_from_state(&app);
-                            }
-                        },
-                        "Fit"
-                    }
-                            button {
-                                id: "hud.iso",
-                                class: "hud-pill",
-                                onmounted: move |evt| {
-                                    register_mounted_node(mounted_nodes, state, "hud.iso", evt.data());
-                                },
-                                onmousedown: move |evt| evt.stop_propagation(),
-                                onclick: {
-                                    let live = live_iso;
-                                    move |_| {
-                                        let mut app = state.write();
-                                        let _ = app.dispatch_human_action(&StudioAction::ViewStandard {
-                                            view: "iso".to_owned(),
-                                        });
-                                        sync_bridge(&bridge.read(), &app);
-                                        live.reset_from_state(&app);
-                                    }
-                                },
-                                "Iso"
-                            }
-                        }
-                    }
-                }
-            }
             }
 
             // Contrast & DPI calibration matrix

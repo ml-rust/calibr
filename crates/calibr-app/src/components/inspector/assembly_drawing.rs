@@ -6,6 +6,7 @@ use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use super::collectors::{plain_opt, strip_matching_unit_suffix};
+use super::part::{flat_readout_row, flat_row_class, flat_section_head, flat_select_row};
 use crate::components::widgets::{
     GridColumnSpec, GridRowData, NumericSlider, PopoverSelect, SelectOption, UnitExprInput,
     VirtualDataGrid,
@@ -28,9 +29,11 @@ pub(super) fn render_mold_tooling(
         ("+X", [1.0, 0.0, 0.0]),
         ("+Y", [0.0, 1.0, 0.0]),
     ];
+    let row_cls = flat_row_class();
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-row",
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Mold Setup")}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Pull Dir" }
                 div { class: "segmented-control",
                     for (label, dir) in pull_opts {
@@ -63,6 +66,7 @@ pub(super) fn render_mold_tooling(
                 label: "Min Draft".to_owned(),
                 value: format!("{min_draft_deg:.1}"),
                 unit: "deg".to_owned(),
+                wrapper_class: row_cls,
                 on_commit: move |raw: String| {
                     let mut app = state.write();
                     let normalized = raw.trim().replace('°', " deg");
@@ -83,31 +87,18 @@ pub(super) fn render_mold_tooling(
                 },
             }
         }
-        div { class: "inspector-card",
-            div { class: "readout-row",
-                span { class: "field-label", "Tooling" }
-                span { class: "field-value mono", if report.tooling_ready { "READY" } else { "CHECK" } }
-            }
-            div { class: "readout-row",
-                span { class: "field-label", "Core Area" }
-                span { class: "field-value mono", "{report.core_area_mm2:.1} mm²" }
-            }
-            div { class: "readout-row",
-                span { class: "field-label", "Cavity Area" }
-                span { class: "field-value mono", "{report.cavity_area_mm2:.1} mm²" }
-            }
-            div { class: "readout-row",
-                span { class: "field-label", "Marginal" }
-                span { class: "field-value mono", "{report.marginal_draft_area_mm2:.1} mm²" }
-            }
-            div { class: "readout-row",
-                span { class: "field-label", "Undercut" }
-                span { class: "field-value mono", "{report.undercut_area_mm2:.1} mm²" }
-            }
-            div { class: "readout-row",
-                span { class: "field-label", "Parting Loops" }
-                span { class: "field-value mono", "{report.parting_lines.len()}" }
-            }
+        div { class: "inspector-flat-section",
+            {flat_section_head("Tooling Analysis")}
+            {flat_readout_row(
+                "Tooling",
+                if report.tooling_ready { "READY" } else { "CHECK" }.to_owned(),
+                true,
+            )}
+            {flat_readout_row("Core Area", format!("{:.1} mm²", report.core_area_mm2), true)}
+            {flat_readout_row("Cavity Area", format!("{:.1} mm²", report.cavity_area_mm2), true)}
+            {flat_readout_row("Marginal", format!("{:.1} mm²", report.marginal_draft_area_mm2), true)}
+            {flat_readout_row("Undercut", format!("{:.1} mm²", report.undercut_area_mm2), true)}
+            {flat_readout_row("Parting Loops", report.parting_lines.len().to_string(), true)}
         }
     }
 }
@@ -120,21 +111,18 @@ pub(super) fn render_surface_knit(
     thicken_mm: f64,
     open_body_count: usize,
 ) -> Element {
+    let row_cls = flat_row_class();
     rsx! {
-    div { class: "inspector-card",
-        div { class: "readout-row",
-            span { class: "field-label", "Open Shells" }
-            span { class: "field-value mono", "{open_body_count}" }
-        }
-        div { class: "readout-row",
-            span { class: "field-label", "Free Edges" }
-            span { class: "field-value mono", "{free_edges}" }
-        }
+    div { class: "inspector-flat-section", style: "border-top: none;",
+        {flat_section_head("Surface Knit & Thicken")}
+        {flat_readout_row("Open Shells", open_body_count.to_string(), true)}
+        {flat_readout_row("Free Edges", free_edges.to_string(), true)}
         UnitExprInput {
             id: Some("surface_knit.tolerance".to_owned()),
             label: "Heal Tol".to_owned(),
             value: format!("{tolerance_mm:.4}"),
             unit: "mm".to_owned(),
+            wrapper_class: row_cls.clone(),
             on_input: move |raw: String| {
                 let mut app = state.write();
                 if let Ok(v) = app.eval_inline_length_mm(&raw)
@@ -173,6 +161,7 @@ pub(super) fn render_surface_knit(
             label: "Thickness".to_owned(),
             value: format!("{thicken_mm:.2}"),
             unit: "mm".to_owned(),
+            wrapper_class: row_cls,
             on_input: move |raw: String| {
                 let mut app = state.write();
                 if let Ok(v) = app.eval_inline_length_mm(&raw)
@@ -267,33 +256,34 @@ pub(super) fn render_exploded_view(
         ("+Z", "+Z"),
         ("−Z", "-Z"),
     ];
+    let row_cls = flat_row_class();
     rsx! {
-        div { class: "explode-actions",
-            button {
-                class: "primary-btn explode-action-btn",
-                onclick: move |_| {
-                    let mut app = state.write();
-                    if let Err(err) = app.dispatch_human_action(&StudioAction::ExplodeAuto) {
-                        app.toast = Some((true, format!("{err}")));
-                    }
-                    sync_bridge(&bridge.read(), &app);
-                },
-                "Auto Explode"
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Exploded View")}
+            div { class: "explode-actions",
+                button {
+                    class: "primary-btn explode-action-btn",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::ExplodeAuto) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Auto Explode"
+                }
+                button {
+                    class: "secondary-btn explode-action-btn",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::ExplodeCollapse) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Collapse"
+                }
             }
-            button {
-                class: "secondary-btn explode-action-btn",
-                onclick: move |_| {
-                    let mut app = state.write();
-                    if let Err(err) = app.dispatch_human_action(&StudioAction::ExplodeCollapse) {
-                        app.toast = Some((true, format!("{err}")));
-                    }
-                    sync_bridge(&bridge.read(), &app);
-                },
-                "Collapse"
-            }
-        }
-
-        div { class: "inspector-card",
             NumericSlider {
                 id: "explode.factor".to_owned(),
                 label: "Explode".to_owned(),
@@ -316,7 +306,7 @@ pub(super) fn render_exploded_view(
             }
         }
 
-        div { class: "inspector-card",
+        div { class: "inspector-flat-section",
             div { class: "explode-slider-header",
                 span { class: "field-label", "Explode Steps" }
                 span { class: "field-value mono", "{explode_steps.len()}" }
@@ -379,11 +369,9 @@ pub(super) fn render_exploded_view(
             }
         }
 
-        div { class: "inspector-card",
-            div { class: "explode-slider-header",
-                span { class: "field-label", "Manual Step" }
-            }
-            div { class: "field-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head("Manual Step")}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Part" }
                 PopoverSelect {
                     id: "explode.part".to_owned(),
@@ -403,7 +391,7 @@ pub(super) fn render_exploded_view(
                     },
                 }
             }
-            div { class: "field-row",
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Axis" }
                 div { class: "segmented-control",
                     for (axis_label, axis_opt) in axis_pills {
@@ -427,6 +415,7 @@ pub(super) fn render_exploded_view(
                 label: "Dist".to_owned(),
                 value: strip_matching_unit_suffix(&explode_draft_distance_text, "mm"),
                 unit: "mm".to_owned(),
+                wrapper_class: row_cls,
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     if let Ok(v) = app.eval_inline_length_mm(&raw)
@@ -560,15 +549,15 @@ pub(super) fn render_assembly_bom(
     let total_mass = assembly_last_bom.as_ref().map_or(0.0, |b| b.total_mass_kg);
     let grid_h = ((line_count.min(10) as f32) * 24.0).max(56.0);
     rsx! {
-        div { class: "inspector-card",
-            PopoverSelect {
-                id: "assembly.bom.kind".to_owned(),
-                label: "BOM View".to_owned(),
-                options: bom_kind_opts,
-                selected: cur_bom_label,
-                compact: true,
-                preferred_width: Some(220.0),
-                on_select: move |val: String| {
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Bill of Materials")}
+            {flat_select_row(
+                "BOM View",
+                "assembly.bom.kind",
+                bom_kind_opts,
+                cur_bom_label,
+                false,
+                Callback::new(move |val: String| {
                     let mut app = state.write();
                     app.assembly_bom_kind = if val.contains("mBOM") {
                         BomKind::Manufacturing
@@ -577,16 +566,10 @@ pub(super) fn render_assembly_bom(
                     };
                     let _ = app.refresh_assembly_bom();
                     sync_bridge(&bridge.read(), &app);
-                },
-            }
-            div { class: "readout-row",
-                span { class: "readout-label", "Line Items" }
-                span { class: "readout-value mono", "{line_count}" }
-            }
-            div { class: "readout-row",
-                span { class: "readout-label", "Total Mass" }
-                span { class: "readout-value mono", "{total_mass:.3} kg" }
-            }
+                }),
+            )}
+            {flat_readout_row("Line Items", line_count.to_string(), true)}
+            {flat_readout_row("Total Mass", format!("{total_mass:.3} kg"), true)}
             if !bom_rows.is_empty() {
                 VirtualDataGrid {
                     id: "assembly.bom.grid".to_owned(),
@@ -672,19 +655,11 @@ pub(super) fn render_assembly_interference(
     }
     let grid_h = ((rows.len().min(10) as f32) * 24.0).max(56.0);
     rsx! {
-        div { class: "inspector-card",
-            div { class: "readout-row",
-                span { class: "readout-label", "Broad-Phase Pairs" }
-                span { class: "readout-value mono", "{pairs}" }
-            }
-            div { class: "readout-row",
-                span { class: "readout-label", "Interference Hits" }
-                span { class: "readout-value mono", "{hits}" }
-            }
-            div { class: "readout-row",
-                span { class: "readout-label", "Clearance Violations" }
-                span { class: "readout-value mono", "{clearances}" }
-            }
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Interference & Clearance")}
+            {flat_readout_row("Broad-Phase Pairs", pairs.to_string(), true)}
+            {flat_readout_row("Interference Hits", hits.to_string(), true)}
+            {flat_readout_row("Clearance Violations", clearances.to_string(), true)}
             if !rows.is_empty() {
                 VirtualDataGrid {
                     id: "assembly.interference.grid".to_owned(),
@@ -733,20 +708,22 @@ pub(super) fn render_drawing_setup(
         ProjectionStandard::IsoFirstAngle => "ISO First-Angle".to_string(),
     };
     let scale_str = format!("{:.2}", active_cfg.scale);
+    let row_cls = flat_row_class();
     rsx! {
-        div { class: "inspector-card",
-            div { class: "readout-row",
-                span { class: "readout-label", "Active Sheet" }
-                span { class: "readout-value", "{active_cfg.name} · {drawing_setup_tab}" }
-            }
-            PopoverSelect {
-                id: "drawing.sheet_size".to_owned(),
-                label: "Paper Size".to_owned(),
-                options: size_opts,
-                selected: active_cfg.size_label().to_string(),
-                compact: true,
-                preferred_width: Some(220.0),
-                on_select: move |sz: String| {
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Sheet Setup")}
+            {flat_readout_row(
+                "Active Sheet",
+                format!("{} · {drawing_setup_tab}", active_cfg.name),
+                false,
+            )}
+            {flat_select_row(
+                "Paper Size",
+                "drawing.sheet_size",
+                size_opts,
+                active_cfg.size_label().to_string(),
+                false,
+                Callback::new(move |sz: String| {
                     let mut app = state.write();
                     let idx = app.active_sheet_index;
                     if let Some(sheet) = app.paper_sheets.get_mut(idx) {
@@ -760,16 +737,15 @@ pub(super) fn render_drawing_setup(
                     }
                     let _ = app.rebuild_active_drawing_sheet();
                     sync_bridge(&bridge.read(), &app);
-                },
-            }
-            PopoverSelect {
-                id: "drawing.projection_standard".to_owned(),
-                label: "Standard".to_owned(),
-                options: std_opts,
-                selected: cur_std,
-                compact: true,
-                preferred_width: Some(220.0),
-                on_select: move |std_lbl: String| {
+                }),
+            )}
+            {flat_select_row(
+                "Standard",
+                "drawing.projection_standard",
+                std_opts,
+                cur_std,
+                false,
+                Callback::new(move |std_lbl: String| {
                     let mut app = state.write();
                     let idx = app.active_sheet_index;
                     if let Some(sheet) = app.paper_sheets.get_mut(idx) {
@@ -782,13 +758,14 @@ pub(super) fn render_drawing_setup(
                     }
                     let _ = app.rebuild_active_drawing_sheet();
                     sync_bridge(&bridge.read(), &app);
-                },
-            }
+                }),
+            )}
             UnitExprInput {
                 id: Some("drawing.scale".to_owned()),
                 label: "Scale".to_owned(),
                 value: scale_str,
                 unit: String::new(),
+                wrapper_class: row_cls,
                 on_input: move |raw: String| {
                     let parsed = {
                         let app = state.read();
@@ -875,7 +852,7 @@ pub(super) fn render_drawing_setup(
                     span { class: "checkbox-label", "Title Block" }
                 }
             }
-            div { class: "field-row",
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Title" }
                 input {
                     id: "drawing.title_block.title",
@@ -894,7 +871,7 @@ pub(super) fn render_drawing_setup(
                     },
                 }
             }
-            div { class: "field-row",
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Part No" }
                 input {
                     id: "drawing.title_block.part_number",
@@ -913,7 +890,7 @@ pub(super) fn render_drawing_setup(
                     },
                 }
             }
-            div { class: "field-row",
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Material" }
                 input {
                     id: "drawing.title_block.material",
@@ -932,7 +909,7 @@ pub(super) fn render_drawing_setup(
                     },
                 }
             }
-            div { class: "field-row",
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Rev" }
                 input {
                     id: "drawing.title_block.rev",

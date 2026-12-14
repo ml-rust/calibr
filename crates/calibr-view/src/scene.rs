@@ -1413,7 +1413,7 @@ pub fn scalar_colorbar_rect(
         254.0_f32
     }) * s;
     let x0 = 16.0_f32 * s;
-    let base_y0 = 16.0_f32 * s;
+    let base_y0 = 56.0_f32 * s;
     let triad_clearance = (viewport_h - card_h - 104.0 * s).max(16.0 * s);
     let max_y0 = (viewport_h - card_h - 14.0 * s).max(14.0 * s);
     let y0 = base_y0.min(triad_clearance).min(max_y0);
@@ -1754,19 +1754,19 @@ mod tests {
     fn scalar_colorbar_rect_docks_left_and_clears_triad_and_bottom_edge() {
         let with_vc = scalar_colorbar_rect(true, true, 1280.0, 720.0, 1.0);
         let without_vc = scalar_colorbar_rect(true, false, 1280.0, 720.0, 1.0);
-        assert_eq!(with_vc, Some([16.0, 16.0, 200.0, 302.0]));
-        assert_eq!(without_vc, Some([16.0, 16.0, 200.0, 302.0]));
+        assert_eq!(with_vc, Some([16.0, 56.0, 200.0, 342.0]));
+        assert_eq!(without_vc, Some([16.0, 56.0, 200.0, 342.0]));
 
         // 2x DPI scaling preserves logical top-left dock clear of right-side load callouts and ViewCube.
         let hidpi = scalar_colorbar_rect(false, true, 2560.0, 1440.0, 2.0);
-        assert_eq!(hidpi, Some([32.0, 32.0, 400.0, 540.0]));
+        assert_eq!(hidpi, Some([32.0, 112.0, 400.0, 620.0]));
 
         let short = scalar_colorbar_rect(true, true, 800.0, 360.0, 1.0);
         assert!(short.is_some());
         if let Some([x0, y0, x1, y1]) = short {
             assert_eq!(x0, 16.0);
             assert!(x1 <= 200.0 + 1e-4);
-            assert!(y0 <= 16.0 + 1e-4);
+            assert!(y0 <= 56.0 + 1e-4);
             assert!(y1 <= 360.0 - 14.0 + 1e-4);
         }
     }

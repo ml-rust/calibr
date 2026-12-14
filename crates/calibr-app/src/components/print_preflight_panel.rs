@@ -8,9 +8,28 @@ use calibr::sim::{BodyPreflightFinding, PrintPreflightReport};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::widgets::UnitExprInput;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+fn flat_section_head(title: &str) -> Element {
+    rsx! {
+        div {
+            class: "inspector-flat-section-head",
+            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
+            span {
+                style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+            }
+            span { "{title}" }
+        }
+    }
+}
+
+fn flat_row_class() -> Option<String> {
+    Some("inspector-flat-row field-row".to_owned())
+}
 
 /// Renders the `InspectorPanel::PrintPreflight` body inside the right docked inspector.
 #[component]
@@ -64,18 +83,24 @@ pub fn PrintPreflightPanel() -> Element {
         0.8
     };
 
+    let has_summary = summary_el.is_some();
+    let row_cls = flat_row_class();
+
     rsx! {
         if let Some(card) = summary_el {
             {card}
         }
 
-        div { class: "inspector-card",
-            div { class: "field-label", "Pre-Flight Settings" }
+        div {
+            class: "inspector-flat-section",
+            style: if has_summary { "" } else { "border-top: none;" },
+            {flat_section_head("Pre-Flight Settings")}
             UnitExprInput {
                 id: Some("preflight.overhang".to_owned()),
                 label: "Overhang".to_owned(),
                 value: format!("{overhang_deg:.1}"),
                 unit: "deg".to_owned(),
+                wrapper_class: row_cls.clone(),
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     let normalized = raw.trim().replace('°', " deg");
@@ -110,6 +135,7 @@ pub fn PrintPreflightPanel() -> Element {
                 label: "Bed Z".to_owned(),
                 value: format!("{bed_z_mm:.2}"),
                 unit: "mm".to_owned(),
+                wrapper_class: row_cls.clone(),
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     if let Ok(v) = app.eval_inline_length_mm(&raw) {
@@ -137,6 +163,7 @@ pub fn PrintPreflightPanel() -> Element {
                 label: "Bed X".to_owned(),
                 value: format!("{bed_x_mm:.1}"),
                 unit: "mm".to_owned(),
+                wrapper_class: row_cls.clone(),
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     if let Ok(v) = app.eval_inline_length_mm(&raw) && v > 0.0 {
@@ -167,6 +194,7 @@ pub fn PrintPreflightPanel() -> Element {
                 label: "Bed Y".to_owned(),
                 value: format!("{bed_y_mm:.1}"),
                 unit: "mm".to_owned(),
+                wrapper_class: row_cls.clone(),
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     if let Ok(v) = app.eval_inline_length_mm(&raw) && v > 0.0 {
@@ -197,6 +225,7 @@ pub fn PrintPreflightPanel() -> Element {
                 label: "Max Z".to_owned(),
                 value: format!("{max_z_mm:.1}"),
                 unit: "mm".to_owned(),
+                wrapper_class: row_cls.clone(),
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     if let Ok(v) = app.eval_inline_length_mm(&raw) && v > 0.0 {
@@ -227,6 +256,7 @@ pub fn PrintPreflightPanel() -> Element {
                 label: "Min Wall".to_owned(),
                 value: format!("{min_wall_mm:.2}"),
                 unit: "mm".to_owned(),
+                wrapper_class: row_cls,
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     if let Ok(v) = app.eval_inline_length_mm(&raw) && v >= 0.0 {
@@ -296,8 +326,9 @@ fn summary_card(
     };
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "readout-row",
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Pre-Flight Summary")}
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Status" }
                 span {
                     class: "field-value mono",
@@ -305,11 +336,11 @@ fn summary_card(
                     "{badge_text}"
                 }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Floating Parts" }
                 span { class: "field-value mono", "{report.floating_body_count}" }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Islands" }
                 span { class: "field-value mono", "{report.disconnected_island_count}" }
             }
@@ -320,7 +351,7 @@ fn summary_card(
                     "{report.total_overhang_triangles} ({report.total_overhang_area_mm2:.1} mm²)"
                 }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Open Surfaces" }
                 span { class: "field-value mono", "{report.open_surface_count}" }
             }
@@ -384,13 +415,13 @@ fn body_finding_card(
     rsx! {
         div {
             key: "preflight-body-{body_id.0}",
-            class: "inspector-card",
-            div { class: "field-label", "{finding.name}" }
-            div { class: "readout-row",
+            class: "inspector-flat-section",
+            {flat_section_head(&finding.name)}
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Bed Contact" }
                 span { class: "field-value mono", "{floating_label}" }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Island" }
                 span { class: "field-value mono", "{island_label}" }
             }
@@ -401,11 +432,11 @@ fn body_finding_card(
                     "{finding.overhang_triangle_count} ({finding.overhang_area_mm2:.1} mm²)"
                 }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Open Edges" }
                 span { class: "field-value mono", "{finding.open_boundary_edge_count}" }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Build Vol" }
                 span {
                     class: "field-value mono",
@@ -416,7 +447,7 @@ fn body_finding_card(
                     }
                 }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Thin Walls" }
                 span {
                     class: "field-value mono",

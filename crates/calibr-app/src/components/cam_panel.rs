@@ -10,9 +10,28 @@ use dioxus_native::prelude::*;
 use crate::cam::{
     CamOpKind, CamWorkbenchState, parse_work_offset, post_dialect_label, work_offset_label,
 };
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+fn flat_section_head(title: &str) -> Element {
+    rsx! {
+        div {
+            class: "inspector-flat-section-head",
+            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
+            span {
+                style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+            }
+            span { "{title}" }
+        }
+    }
+}
+
+fn flat_row_class() -> Option<String> {
+    Some("inspector-flat-row field-row".to_owned())
+}
 
 const CAM_TABS: [&str; 4] = ["Setup", "Tools", "Operations", "Post"];
 
@@ -64,7 +83,7 @@ pub fn CamPanel() -> Element {
     };
 
     rsx! {
-        div { class: "inspector-card",
+        div { class: "inspector-flat-section", style: "border-top: none;",
             div { class: "segmented-control",
                 for tab_name in CAM_TABS {
                     button {
@@ -87,13 +106,15 @@ pub fn CamPanel() -> Element {
         }
 
         if let Some(ref status) = cam.status {
-            div { class: "inspector-card",
+            div { class: "inspector-flat-section",
                 div { class: "field-label mono", "{status}" }
             }
         }
         if let Some(ref err) = cam.error {
-            div { class: "error-box",
-                div { class: "error-detail", "{err}" }
+            div { class: "inspector-flat-section",
+                div { class: "error-box",
+                    div { class: "error-detail", "{err}" }
+                }
             }
         }
     }
@@ -133,11 +154,21 @@ fn setup_tab(
         ("cam.wcs_z", "WCS Z", 2, cam.wcs.origin_mm[2]),
     ];
 
+    let row_cls = flat_row_class();
+
     rsx! {
-        div { class: "inspector-card",
+        div { class: "inspector-flat-section",
             div {
                 style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 4px;",
-                span { class: "field-label", "Stock Box (mm)" }
+                div {
+                    class: "inspector-flat-section-head",
+                    style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary);",
+                    span {
+                        style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                        CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+                    }
+                    span { "Stock Box (mm)" }
+                }
                 button {
                     class: "secondary-btn",
                     onclick: move |_| {
@@ -157,6 +188,7 @@ fn setup_tab(
                     label: label.to_owned(),
                     value: format!("{val:.2}"),
                     unit: "mm".to_owned(),
+                    wrapper_class: row_cls.clone(),
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_length_mm(&raw) {
@@ -191,6 +223,7 @@ fn setup_tab(
                     label: label.to_owned(),
                     value: format!("{val:.2}"),
                     unit: "mm".to_owned(),
+                    wrapper_class: row_cls.clone(),
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_length_mm(&raw) {
@@ -220,9 +253,9 @@ fn setup_tab(
             }
         }
 
-        div { class: "inspector-card",
-            div { class: "field-label", "Work Coordinate System" }
-            div { class: "field-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head("Work Coordinate System")}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Offset" }
                 PopoverSelect {
                     id: "cam.wcs_offset".to_owned(),
@@ -246,6 +279,7 @@ fn setup_tab(
                     label: label.to_owned(),
                     value: format!("{val:.2}"),
                     unit: "mm".to_owned(),
+                    wrapper_class: row_cls.clone(),
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_length_mm(&raw) {
@@ -260,6 +294,7 @@ fn setup_tab(
                 label: "Safe Z".to_owned(),
                 value: format!("{:.2}", cam.safe_z_mm),
                 unit: "mm".to_owned(),
+                wrapper_class: row_cls,
                 on_commit: move |raw: String| {
                     let mut app = state.write();
                     match app.eval_inline_length_mm(&raw) {
@@ -271,17 +306,17 @@ fn setup_tab(
         }
 
         if let Some(ref feat) = cam.extracted_features {
-            div { class: "inspector-card",
-                div { class: "field-label", "B-Rep Features" }
-                div { class: "readout-row",
+            div { class: "inspector-flat-section",
+                {flat_section_head("B-Rep Features")}
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Outer Contour" }
                     span { class: "field-value mono", "{feat.outer_profile_xy.len()} pts" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Vertical Holes" }
                     span { class: "field-value mono", "{feat.holes.len()}" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Pockets" }
                     span { class: "field-value mono", "{feat.pockets.len()}" }
                 }
@@ -314,10 +349,12 @@ fn tools_tab(mut state: Signal<StudioState>, cam: &CamWorkbenchState) -> Element
         .map(|(lbl, _)| SelectOption::new(*lbl, *lbl))
         .collect();
 
+    let row_cls = flat_row_class();
+
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Tool Library ({cam.tools.len()})" }
-            div { class: "field-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head(&format!("Tool Library ({})", cam.tools.len()))}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Active Tool" }
                 PopoverSelect {
                     id: "cam.tool_select".to_owned(),
@@ -360,9 +397,9 @@ fn tools_tab(mut state: Signal<StudioState>, cam: &CamWorkbenchState) -> Element
         }
 
         if let Some(tool) = selected_tool {
-            div { class: "inspector-card",
-                div { class: "field-label", "T{tool.id} Geometry & Feeds" }
-                div { class: "field-row",
+            div { class: "inspector-flat-section",
+                {flat_section_head(&format!("T{} Geometry & Feeds", tool.id))}
+                div { class: "inspector-flat-row field-row",
                     span { class: "field-label", "Kind" }
                     PopoverSelect {
                         id: "cam.tool_kind".to_owned(),
@@ -398,6 +435,7 @@ fn tools_tab(mut state: Signal<StudioState>, cam: &CamWorkbenchState) -> Element
                     label: "Diameter".to_owned(),
                     value: format!("{:.2}", tool.diameter_mm),
                     unit: "mm".to_owned(),
+                    wrapper_class: row_cls.clone(),
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_length_mm(&raw) {
@@ -421,6 +459,7 @@ fn tools_tab(mut state: Signal<StudioState>, cam: &CamWorkbenchState) -> Element
                     label: "Flute Len".to_owned(),
                     value: format!("{:.2}", tool.flute_length_mm),
                     unit: "mm".to_owned(),
+                    wrapper_class: row_cls.clone(),
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_length_mm(&raw) {
@@ -440,6 +479,7 @@ fn tools_tab(mut state: Signal<StudioState>, cam: &CamWorkbenchState) -> Element
                     label: "Spindle".to_owned(),
                     value: format!("{:.0}", tool.rpm),
                     unit: "rpm".to_owned(),
+                    wrapper_class: row_cls.clone(),
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_expr(
@@ -462,6 +502,7 @@ fn tools_tab(mut state: Signal<StudioState>, cam: &CamWorkbenchState) -> Element
                     label: "Feed".to_owned(),
                     value: format!("{:.0}", tool.feed_mm_min),
                     unit: "mm/min".to_owned(),
+                    wrapper_class: row_cls.clone(),
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_expr(
@@ -484,6 +525,7 @@ fn tools_tab(mut state: Signal<StudioState>, cam: &CamWorkbenchState) -> Element
                     label: "Plunge".to_owned(),
                     value: format!("{:.0}", tool.plunge_mm_min),
                     unit: "mm/min".to_owned(),
+                    wrapper_class: row_cls,
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_expr(
@@ -521,9 +563,11 @@ fn operations_tab(
         .map(|t| SelectOption::new(t.id.to_string(), format!("T{} Ø{:.1}", t.id, t.diameter_mm)))
         .collect();
 
+    let row_cls = flat_row_class();
+
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Operations ({cam.operations.len()})" }
+        div { class: "inspector-flat-section",
+            {flat_section_head(&format!("Operations ({})", cam.operations.len()))}
             div { style: "display: flex; flex-direction: row; flex-wrap: wrap; gap: 4px; margin-bottom: 6px;",
                 button {
                     class: "secondary-btn",
@@ -581,9 +625,9 @@ fn operations_tab(
         }
 
         if let Some(op) = selected_op {
-            div { class: "inspector-card",
-                div { class: "field-label", "{op.name}" }
-                div { class: "field-row",
+            div { class: "inspector-flat-section",
+                {flat_section_head(&op.name)}
+                div { class: "inspector-flat-row field-row",
                     span { class: "field-label", "Tool" }
                     PopoverSelect {
                         id: "cam.op_tool".to_owned(),
@@ -613,6 +657,7 @@ fn operations_tab(
                         label: "Stepdown".to_owned(),
                         value: format!("{:.2}", op.stepdown_mm),
                         unit: "mm".to_owned(),
+                        wrapper_class: row_cls.clone(),
                         on_commit: move |raw: String| {
                             let mut app = state.write();
                             match app.eval_inline_length_mm(&raw) {
@@ -633,6 +678,7 @@ fn operations_tab(
                         label: "Stepover".to_owned(),
                         value: format!("{:.2}", op.stepover_mm),
                         unit: "mm".to_owned(),
+                        wrapper_class: row_cls.clone(),
                         on_commit: move |raw: String| {
                             let mut app = state.write();
                             match app.eval_inline_length_mm(&raw) {
@@ -669,6 +715,7 @@ fn operations_tab(
                         label: "Scan Angle".to_owned(),
                         value: format!("{:.1}", op.scan_angle_deg),
                         unit: "deg".to_owned(),
+                        wrapper_class: row_cls.clone(),
                         on_commit: move |raw: String| {
                             let mut app = state.write();
                             let normalized = raw.trim().replace('°', " deg");
@@ -688,6 +735,7 @@ fn operations_tab(
                     label: "Allowance".to_owned(),
                     value: format!("{:.2}", op.stock_to_leave_mm),
                     unit: "mm".to_owned(),
+                    wrapper_class: row_cls,
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_length_mm(&raw) {
@@ -704,7 +752,8 @@ fn operations_tab(
             }
         }
 
-        div { class: "inspector-card",
+        div { class: "inspector-flat-section",
+            {flat_section_head("Simulation & Toolpath")}
             div { class: "checkbox-group",
                 button {
                     class: "checkbox-row",
@@ -770,19 +819,19 @@ fn operations_tab(
                 }
             }
             if let Some(ref prog) = cam.program {
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Operations" }
                     span { class: "field-value mono", "{prog.operations.len()}" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Moves" }
                     span { class: "field-value mono", "{prog.total_move_count()}" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Length" }
                     span { class: "field-value mono", "{cam.toolpath_length_mm:.1} mm" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Cycle Time" }
                     span { class: "field-value mono", "{cam.cycle_time_min:.2} min" }
                 }
@@ -814,9 +863,9 @@ fn post_tab(
         .join("\n");
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "G-Code Post-Processor" }
-            div { class: "field-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head("G-Code Post-Processor")}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Dialect" }
                 PopoverSelect {
                     id: "cam.dialect".to_owned(),
@@ -869,20 +918,20 @@ fn post_tab(
         }
 
         if let Some(ref gouge) = cam.gouge_report {
-            div { class: "inspector-card",
-                div { class: "field-label", "Verification" }
-                div { class: "readout-row",
+            div { class: "inspector-flat-section",
+                {flat_section_head("Verification")}
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Gouge Check" }
                     span {
                         class: "field-value mono",
                         if gouge.passed { "PASS" } else { "GOUGE" }
                     }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Max Gouge" }
                     span { class: "field-value mono", "{gouge.max_gouge_mm:.3} mm" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Removed Vol" }
                     span { class: "field-value mono", "{gouge.removed_volume_mm3:.1} mm³" }
                 }
@@ -899,7 +948,7 @@ fn post_tab(
                             )
                         };
                         rsx! {
-                            div { class: "readout-row",
+                            div { class: "inspector-flat-row readout-row",
                                 span { class: "field-label", "Holder / Rapid" }
                                 span { class: "field-value mono", "{coll_label}" }
                             }
@@ -910,13 +959,14 @@ fn post_tab(
         }
 
         if let Some(ref summary) = cam.gcode_summary {
-            div { class: "inspector-card",
-                div { class: "readout-row",
+            div { class: "inspector-flat-section",
+                {flat_section_head("G-Code Output")}
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "G-Code Lines" }
                     span { class: "field-value mono", "{summary.line_count}" }
                 }
                 if let Some(ref lint) = cam.gcode_lint {
-                    div { class: "readout-row",
+                    div { class: "inspector-flat-row readout-row",
                         span { class: "field-label", "Safety Lint" }
                         span {
                             class: "field-value mono",

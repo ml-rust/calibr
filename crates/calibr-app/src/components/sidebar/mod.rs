@@ -2,6 +2,7 @@
 
 mod model_browser;
 mod sketch_browser;
+mod workbench_browsers;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -297,15 +298,15 @@ pub(super) fn render_active_rollback_bar(
     }
 }
 
-/// Left Studio browser panel (`320 px`) rendering the Simulation, Contextual Sketch, or Model browser.
+/// Left Studio browser panel (`320 px`) rendering the Simulation, Contextual Sketch, dedicated workbench, or Model browser.
 #[component]
 pub fn Sidebar() -> Element {
     let state = use_context::<Signal<StudioState>>();
-    let (is_sim, in_sketch) = {
+    let (workspace, in_sketch) = {
         let app = state.read();
-        (app.workspace == WorkspaceMode::Sim, app.in_sketch_session())
+        (app.workspace, app.in_sketch_session())
     };
-    if is_sim {
+    if workspace == WorkspaceMode::Sim {
         return rsx! {
             SimBrowser {}
         };
@@ -315,7 +316,29 @@ pub fn Sidebar() -> Element {
             SketchBrowser {}
         };
     }
-    rsx! {
-        ModelBrowser {}
+    match workspace {
+        WorkspaceMode::Cam => rsx! {
+            workbench_browsers::ManufacturingBrowser {}
+        },
+        WorkspaceMode::Drawing => rsx! {
+            workbench_browsers::DrawingBrowser {}
+        },
+        WorkspaceMode::Inspect => rsx! {
+            workbench_browsers::InspectBrowser {}
+        },
+        WorkspaceMode::Motion => rsx! {
+            workbench_browsers::MotionBrowser {}
+        },
+        WorkspaceMode::Render => rsx! {
+            workbench_browsers::RenderBrowser {}
+        },
+        WorkspaceMode::Part
+        | WorkspaceMode::Surface
+        | WorkspaceMode::Sketch
+        | WorkspaceMode::Assembly
+        | WorkspaceMode::SheetMetal
+        | WorkspaceMode::Sim => rsx! {
+            ModelBrowser {}
+        },
     }
 }

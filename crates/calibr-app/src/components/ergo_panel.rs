@@ -6,10 +6,29 @@ use calibr_axp::StudioAction;
 use calibr_ergo::{ArmSide, CouplingQuality, ManikinProfile, PostureMode, Sex};
 use dioxus_native::prelude::*;
 
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::widgets::{NumericSlider, UnitExprInput};
 use crate::ergo::{ErgoAnalysisReport, ErgoPanelState};
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+fn flat_section_head(title: &str) -> Element {
+    rsx! {
+        div {
+            class: "inspector-flat-section-head",
+            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
+            span {
+                style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+            }
+            span { "{title}" }
+        }
+    }
+}
+
+fn flat_row_class() -> Option<String> {
+    Some("inspector-flat-row field-row".to_owned())
+}
 
 const SEX_OPTIONS: [(&str, Sex); 2] = [("Female", Sex::Female), ("Male", Sex::Male)];
 
@@ -93,6 +112,7 @@ fn numeric_field_row(
             label: spec.label.to_owned(),
             value: format!("{display_val:.1}"),
             unit: spec.unit.to_owned(),
+            wrapper_class: flat_row_class(),
             on_input: move |raw: String| {
                 let mut app = state.write();
                 let normalized = if target_unit == Unit::Deg {
@@ -139,8 +159,8 @@ fn manikin_card(
     ergo: &ErgoPanelState,
 ) -> Element {
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Manikin (ANSUR II)" }
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Manikin (ANSUR II)")}
             div { class: "segmented-control",
                 for (label, sex) in SEX_OPTIONS {
                     button {
@@ -242,8 +262,8 @@ fn reach_and_task_card(
     ];
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Reach & Task Inputs" }
+        div { class: "inspector-flat-section",
+            {flat_section_head("Reach & Task Inputs")}
             div { class: "segmented-control",
                 for (label, side) in ARM_OPTIONS {
                     button {
@@ -314,7 +334,7 @@ fn reach_and_task_card(
                     span { class: "checkbox-label", "Static / Repeated" }
                 }
             }
-            div { class: "field-row",
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Coupling" }
                 div { class: "segmented-control",
                     for (label, coupling) in COUPLING_OPTIONS {
@@ -375,8 +395,8 @@ fn niosh_card(
     ergo: &ErgoPanelState,
 ) -> Element {
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "NIOSH Lifting Equation (1991)" }
+        div { class: "inspector-flat-section",
+            {flat_section_head("NIOSH Lifting Equation (1991)")}
             {numeric_field_row(
                 state,
                 bridge,
@@ -497,9 +517,9 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
     };
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Live Ergonomic Readouts" }
-            div { class: "readout-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head("Live Ergonomic Readouts")}
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "RULA" }
                 span {
                     class: "field-value mono",

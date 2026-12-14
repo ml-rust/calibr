@@ -1354,6 +1354,10 @@ fn g0d4_global_control_sweep_removes_mode_chips_and_wires_virtual_primitives() -
             include_str!("../components/sidebar/model_browser.rs"),
         ),
         (
+            "sidebar/workbench_browsers.rs",
+            include_str!("../components/sidebar/workbench_browsers.rs"),
+        ),
+        (
             "sim_browser.rs",
             include_str!("../components/sim_browser.rs"),
         ),

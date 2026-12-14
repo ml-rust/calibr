@@ -9,11 +9,30 @@ use calibr::model::{Dimension, Unit};
 use calibr_study::{StudyGoal, StudyMetric, StudyResult};
 use dioxus_native::prelude::*;
 
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::widgets::{GridColumnSpec, GridRowData, UnitExprInput, VirtualDataGrid};
 use crate::state::StudioState;
 use crate::study::{DesignStudyState, StudyMethodKind, has_configured_fea};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 use calibr_axp::StudioAction;
+
+fn flat_section_head(title: &str) -> Element {
+    rsx! {
+        div {
+            class: "inspector-flat-section-head",
+            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
+            span {
+                style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+            }
+            span { "{title}" }
+        }
+    }
+}
+
+fn flat_row_class() -> Option<String> {
+    Some("inspector-flat-row field-row".to_owned())
+}
 
 const PRIMARY_OBJECTIVES: [(&str, StudyGoal); 3] = [
     ("Min Mass", StudyGoal::Minimize(StudyMetric::MassKg)),
@@ -57,13 +76,15 @@ pub fn DesignStudyPanel() -> Element {
         {objectives_and_actions_card(state, bridge, &study)}
 
         if let Some(ref status) = study.status {
-            div { class: "inspector-card",
+            div { class: "inspector-flat-section",
                 div { class: "field-label mono", "{status}" }
             }
         }
         if let Some(ref err) = study.error {
-            div { class: "error-box",
-                div { class: "error-detail", "{err}" }
+            div { class: "inspector-flat-section",
+                div { class: "error-box",
+                    div { class: "error-detail", "{err}" }
+                }
             }
         }
         if let Some(ref res) = study.result {
@@ -93,10 +114,11 @@ fn method_and_budget_card(
     };
 
     let fea_checked = study.include_fea && fea_ready;
+    let row_cls = flat_row_class();
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Optimization Method" }
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Optimization Method")}
             div { class: "segmented-control",
                 for method in StudyMethodKind::ALL {
                     button {
@@ -120,6 +142,7 @@ fn method_and_budget_card(
                 value: study.sample_count.to_string(),
                 unit: String::new(),
                 disabled: study.running,
+                wrapper_class: row_cls.clone(),
                 on_input: move |raw: String| {
                     let mut app = state.write();
                     if !app.design_study.running
@@ -164,6 +187,7 @@ fn method_and_budget_card(
                     value: study.generations.to_string(),
                     unit: String::new(),
                     disabled: study.running,
+                    wrapper_class: row_cls,
                     on_input: move |raw: String| {
                         let mut app = state.write();
                         if !app.design_study.running
@@ -228,11 +252,20 @@ fn method_and_budget_card(
 }
 
 fn variables_card(mut state: Signal<StudioState>, study: &DesignStudyState) -> Element {
+    let row_cls = flat_row_class();
     rsx! {
-        div { class: "inspector-card",
+        div { class: "inspector-flat-section",
             div {
                 style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 4px;",
-                span { class: "field-label", "Variables ({study.variables.len()})" }
+                div {
+                    class: "inspector-flat-section-head",
+                    style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary);",
+                    span {
+                        style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                        CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+                    }
+                    span { "Variables ({study.variables.len()})" }
+                }
                 button {
                     class: "secondary-btn",
                     disabled: study.running,
@@ -273,6 +306,7 @@ fn variables_card(mut state: Signal<StudioState>, study: &DesignStudyState) -> E
                                     value: lower_val,
                                     unit: unit_str.clone(),
                                     disabled: study.running,
+                                    wrapper_class: row_cls.clone(),
                                     on_input: move |raw: String| {
                                         let mut app = state.write();
                                         if !app.design_study.running
@@ -304,6 +338,7 @@ fn variables_card(mut state: Signal<StudioState>, study: &DesignStudyState) -> E
                                     value: upper_val,
                                     unit: unit_str,
                                     disabled: study.running,
+                                    wrapper_class: row_cls.clone(),
                                     on_input: move |raw: String| {
                                         let mut app = state.write();
                                         if !app.design_study.running
@@ -353,10 +388,11 @@ fn objectives_and_actions_card(
     let max_disp_text = study
         .max_disp_constraint_mm
         .map_or_else(String::new, |v| format!("{v:.3}"));
+    let row_cls = flat_row_class();
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Primary Objective" }
+        div { class: "inspector-flat-section",
+            {flat_section_head("Primary Objective")}
             div { class: "segmented-control",
                 for (label, goal) in PRIMARY_OBJECTIVES {
                     button {
@@ -400,6 +436,7 @@ fn objectives_and_actions_card(
                 value: min_fos_text,
                 unit: "ratio".to_owned(),
                 disabled: study.running,
+                wrapper_class: row_cls.clone(),
                 placeholder: Some("None".to_owned()),
                 on_input: move |raw: String| {
                     let trimmed = raw.trim();
@@ -451,6 +488,7 @@ fn objectives_and_actions_card(
                 value: max_disp_text,
                 unit: "mm".to_owned(),
                 disabled: study.running,
+                wrapper_class: row_cls,
                 placeholder: Some("None".to_owned()),
                 on_input: move |raw: String| {
                     let trimmed = raw.trim();
@@ -607,24 +645,25 @@ fn results_section(
     });
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "readout-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head("Results")}
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Evaluations" }
                 span { class: "field-value mono", "{res.total_evaluations}" }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Pareto Front" }
                 span { class: "field-value mono", "{res.pareto_front.len()}" }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Infeasible Geom" }
                 span { class: "field-value mono", "{res.infeasible_geometry_count}" }
             }
         }
 
         if !res.pareto_front.is_empty() {
-            div { class: "inspector-card",
-                div { class: "field-label", "Pareto Candidates (click row to apply)" }
+            div { class: "inspector-flat-section",
+                {flat_section_head("Pareto Candidates (click row to apply)")}
                 VirtualDataGrid {
                     id: "design_study.pareto_grid".to_owned(),
                     columns,

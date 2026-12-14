@@ -5,10 +5,29 @@ use calibr::view::{DisplayMaterial, HdriEnvironment};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::render_studio::RenderQualityPreset;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+fn flat_section_head(title: &str) -> Element {
+    rsx! {
+        div {
+            class: "inspector-flat-section-head",
+            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
+            span {
+                style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+            }
+            span { "{title}" }
+        }
+    }
+}
+
+fn flat_row_class() -> Option<String> {
+    Some("inspector-flat-row field-row".to_owned())
+}
 
 #[derive(Clone, Copy)]
 enum BsdfField {
@@ -109,13 +128,15 @@ pub fn RenderStudioPanel() -> Element {
         {path_trace_card(state, bridge, &view)}
 
         if let Some(ref status) = view.status {
-            div { class: "inspector-card",
+            div { class: "inspector-flat-section",
                 div { class: "field-label mono", "{status}" }
             }
         }
         if let Some(ref err) = view.error {
-            div { class: "error-box",
-                div { class: "error-detail", "{err}" }
+            div { class: "inspector-flat-section",
+                div { class: "error-box",
+                    div { class: "error-detail", "{err}" }
+                }
             }
         }
     }
@@ -140,9 +161,9 @@ fn environment_card(
         .to_owned();
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Environment (HDRI)" }
-            div { class: "field-row",
+        div { class: "inspector-flat-section", style: "border-top: none;",
+            {flat_section_head("Environment (HDRI)")}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Preset" }
                 PopoverSelect {
                     id: "render.hdri".to_owned(),
@@ -310,10 +331,12 @@ fn camera_lens_card(
         .map_or("Pinhole", |(label, _)| *label)
         .to_owned();
 
+    let row_cls = flat_row_class();
+
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Camera & Lens (35mm)" }
-            div { class: "field-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head("Camera & Lens (35mm)")}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Lens Preset" }
                 PopoverSelect {
                     id: "render.focal_preset".to_owned(),
@@ -340,6 +363,7 @@ fn camera_lens_card(
                 value: format!("{:.1}", view.focal_mm),
                 unit: "mm".to_owned(),
                 disabled: view.running,
+                wrapper_class: row_cls.clone(),
                 on_input: move |raw: String| {
                     let v = state.read().eval_inline_length_mm(&raw);
                     if let Ok(mm) = v
@@ -363,7 +387,7 @@ fn camera_lens_card(
                     }
                 },
             }
-            div { class: "field-row",
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Aperture" }
                 PopoverSelect {
                     id: "render.aperture".to_owned(),
@@ -386,6 +410,7 @@ fn camera_lens_card(
                 value: focus_text,
                 unit: "mm".to_owned(),
                 disabled: view.running,
+                wrapper_class: row_cls,
                 placeholder: Some("Auto".to_owned()),
                 on_input: move |raw: String| {
                     let trimmed = raw.trim();
@@ -505,9 +530,9 @@ fn material_card(
     );
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Appearance & Material" }
-            div { class: "field-row",
+        div { class: "inspector-flat-section",
+            {flat_section_head("Appearance & Material")}
+            div { class: "inspector-flat-row field-row",
                 span { class: "field-label", "Material" }
                 PopoverSelect {
                     id: "render.material".to_owned(),
@@ -531,7 +556,7 @@ fn material_card(
                     },
                 }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Base Albedo" }
                 div { style: "display: flex; align-items: center; gap: 6px;",
                     span { style: "{swatch_style}" }
@@ -562,8 +587,8 @@ fn path_trace_card(
     let spp_done = view.samples_completed;
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Progressive Path Trace" }
+        div { class: "inspector-flat-section",
+            {flat_section_head("Progressive Path Trace")}
             div { class: "segmented-control",
                 for preset in RenderQualityPreset::ALL {
                     button {
@@ -587,11 +612,11 @@ fn path_trace_card(
                     }
                 }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Resolution" }
                 span { class: "field-value mono", "{w}×{h}" }
             }
-            div { class: "readout-row",
+            div { class: "inspector-flat-row readout-row",
                 span { class: "field-label", "Samples" }
                 span { class: "field-value mono", "{spp_done} / {spp_target} spp" }
             }

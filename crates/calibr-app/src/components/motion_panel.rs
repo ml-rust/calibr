@@ -5,10 +5,29 @@ use calibr::model::{BodyId, Dimension, Unit};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::motion::{MotionJointKind, MotionWorkbenchState};
 use crate::state::{StudioState, WorkspaceMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+fn flat_section_head(title: &str) -> Element {
+    rsx! {
+        div {
+            class: "inspector-flat-section-head",
+            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
+            span {
+                style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+            }
+            span { "{title}" }
+        }
+    }
+}
+
+fn flat_row_class() -> Option<String> {
+    Some("inspector-flat-row field-row".to_owned())
+}
 
 const AXIS_PRESETS: [(&str, [f64; 3]); 3] = [
     ("+X", [1.0, 0.0, 0.0]),
@@ -81,13 +100,15 @@ pub fn MotionPanel() -> Element {
         {playback_timeline_card(state, bridge, &motion)}
 
         if let Some(ref status) = motion.status {
-            div { class: "inspector-card",
+            div { class: "inspector-flat-section",
                 div { class: "field-label mono", "{status}" }
             }
         }
         if let Some(ref err) = motion.error {
-            div { class: "error-box",
-                div { class: "error-detail", "{err}" }
+            div { class: "inspector-flat-section",
+                div { class: "error-box",
+                    div { class: "error-detail", "{err}" }
+                }
             }
         }
     }
@@ -113,11 +134,21 @@ fn joints_and_drivers_card(
         .map(|(id, name)| SelectOption::new(id.to_string(), format!("{name} (#{id})")))
         .collect();
 
+    let row_cls = flat_row_class();
+
     rsx! {
-        div { class: "inspector-card",
+        div { class: "inspector-flat-section", style: "border-top: none;",
             div {
                 style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 4px;",
-                span { class: "field-label", "Joints & Drivers ({motion.joints.len()})" }
+                div {
+                    class: "inspector-flat-section-head",
+                    style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary);",
+                    span {
+                        style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                        CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+                    }
+                    span { "Joints & Drivers ({motion.joints.len()})" }
+                }
                 button {
                     class: "secondary-btn",
                     onclick: move |_| state.write().sync_motion_from_assembly(true),
@@ -193,9 +224,9 @@ fn joints_and_drivers_card(
         }
 
         if let Some(joint) = selected_joint {
-            div { class: "inspector-card",
-                div { class: "field-label", "{joint.name} ({joint.kind.label()})" }
-                div { class: "field-row",
+            div { class: "inspector-flat-section",
+                {flat_section_head(&format!("{} ({})", joint.name, joint.kind.label()))}
+                div { class: "inspector-flat-row field-row",
                     span { class: "field-label", "Parent" }
                     PopoverSelect {
                         id: "motion.joint_parent".to_owned(),
@@ -228,7 +259,7 @@ fn joints_and_drivers_card(
                     }
                 }
                 if !child_options.is_empty() {
-                    div { class: "field-row",
+                    div { class: "inspector-flat-row field-row",
                         span { class: "field-label", "Child" }
                         PopoverSelect {
                             id: "motion.joint_child".to_owned(),
@@ -283,6 +314,7 @@ fn joints_and_drivers_card(
                             label: "Torque".to_owned(),
                             value: format!("{:.2}", joint.motor_torque_nm),
                             unit: "N·m".to_owned(),
+                            wrapper_class: row_cls.clone(),
                             on_commit: move |raw: String| {
                                 let mut app = state.write();
                                 match app.eval_inline_expr(
@@ -306,6 +338,7 @@ fn joints_and_drivers_card(
                             label: "Force".to_owned(),
                             value: format!("{:.2}", joint.force_n),
                             unit: "N".to_owned(),
+                            wrapper_class: row_cls.clone(),
                             on_commit: move |raw: String| {
                                 let mut app = state.write();
                                 match app.eval_inline_expr(
@@ -329,6 +362,7 @@ fn joints_and_drivers_card(
                             label: "Stiffness".to_owned(),
                             value: format!("{:.1}", joint.stiffness_n_per_m),
                             unit: "N/m".to_owned(),
+                            wrapper_class: row_cls.clone(),
                             on_commit: move |raw: String| {
                                 let mut app = state.write();
                                 match app.eval_inline_expr(
@@ -353,6 +387,7 @@ fn joints_and_drivers_card(
                     label: "Damping".to_owned(),
                     value: format!("{:.3}", joint.damping),
                     unit: String::new(),
+                    wrapper_class: row_cls,
                     on_commit: move |raw: String| {
                         let mut app = state.write();
                         match app.eval_inline_expr(
@@ -380,14 +415,16 @@ fn solver_setup_card(
     bridge: CopyValue<SharedViewportBridge>,
     motion: &MotionWorkbenchState,
 ) -> Element {
+    let row_cls = flat_row_class();
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Solver Setup" }
+        div { class: "inspector-flat-section",
+            {flat_section_head("Solver Setup")}
             UnitExprInput {
                 id: Some("motion.duration".to_owned()),
                 label: "Duration".to_owned(),
                 value: format!("{:.2}", motion.duration_s),
                 unit: "s".to_owned(),
+                wrapper_class: row_cls.clone(),
                 on_commit: move |raw: String| {
                     let mut app = state.write();
                     match app.eval_inline_expr(
@@ -406,6 +443,7 @@ fn solver_setup_card(
                 label: "Time Step".to_owned(),
                 value: format!("{:.3}", motion.time_step_s),
                 unit: "s".to_owned(),
+                wrapper_class: row_cls.clone(),
                 on_commit: move |raw: String| {
                     let mut app = state.write();
                     match app.eval_inline_expr(
@@ -424,6 +462,7 @@ fn solver_setup_card(
                 label: "Gravity Z".to_owned(),
                 value: format!("{:.3}", motion.gravity_m_s2),
                 unit: "m/s²".to_owned(),
+                wrapper_class: row_cls,
                 on_commit: move |raw: String| {
                     let mut app = state.write();
                     match app.eval_inline_expr(
@@ -466,8 +505,8 @@ fn playback_timeline_card(
 ) -> Element {
     let Some(ref res) = motion.result else {
         return rsx! {
-            div { class: "inspector-card",
-                div { class: "field-label", "Playback Timeline" }
+            div { class: "inspector-flat-section",
+                {flat_section_head("Playback Timeline")}
                 div { class: "field-label", "Run Simulate MBD to record trajectory." }
             }
         };
@@ -478,8 +517,8 @@ fn playback_timeline_card(
     let frame = res.steps.get(cur_step);
 
     rsx! {
-        div { class: "inspector-card",
-            div { class: "field-label", "Playback Timeline" }
+        div { class: "inspector-flat-section",
+            {flat_section_head("Playback Timeline")}
             NumericSlider {
                 id: "motion.timeline".to_owned(),
                 label: "Step".to_owned(),
@@ -530,27 +569,27 @@ fn playback_timeline_card(
                 }
             }
             if let Some(step_frame) = frame {
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Time" }
                     span { class: "field-value mono", "{step_frame.time_s:.3} s" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Kinetic E" }
                     span { class: "field-value mono", "{step_frame.kinetic_energy_j:.4} J" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Potential E" }
                     span { class: "field-value mono", "{step_frame.potential_energy_j:.4} J" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Max Drift" }
                     span { class: "field-value mono", "{res.max_energy_drift_j:.3e} J" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Constraint Err" }
                     span { class: "field-value mono", "{res.max_constraint_violation:.3e}" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Reactions" }
                     span { class: "field-value mono", "{step_frame.joint_reactions.len()}" }
                 }

@@ -165,6 +165,16 @@ cargo run --release -p calibr-app
 | `cam` / `accel` | Generate 2.5D or 3+2 indexed CNC G-code and run mechanical design calculators |
 | `axp` / `mcp` | Serve the embedded AXP / MCP agent interface |
 
+### Demo Mode (`calibr-demo` / `calibr-trajectory`)
+
+Record deterministic walkthrough videos, step PNGs, captions, and Markdown guides from a `.trajectory.json` script without live screen capture:
+
+```sh
+cargo run --release -p calibr-app --features video-export --bin calibr-demo -- record scenarios/tutorials/mounting_bracket_1440p60.trajectory.json --out out/demo --video mp4
+```
+
+`calibr-demo record` is a CLI alias for `calibr-trajectory compile` (`--video mp4|mkv|none`).
+
 ### Workspace Crates
 
 | Crate | Role |

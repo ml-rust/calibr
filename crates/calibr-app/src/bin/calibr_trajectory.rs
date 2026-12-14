@@ -1,4 +1,4 @@
-//! Deterministic `calibr-trajectory` CLI compiling `trajectory.json` into
+//! Demo Mode (`calibr-demo` / `calibr-trajectory`) CLI compiling `trajectory.json` into
 //! CI regression reports, chaptered VFR walkthrough videos, Markdown guides, and `tutorial.json`.
 
 use std::path::PathBuf;
@@ -24,9 +24,9 @@ impl From<VideoArg> for TrajectoryVideoMode {
     }
 }
 
-/// Deterministic zero-LLM walkthrough compiler for Calibr Studio trajectories.
+/// Demo Mode (`calibr-demo` / `calibr-trajectory`) deterministic walkthrough recorder and compiler for Calibr Studio.
 #[derive(Debug, Parser)]
-#[command(name = "calibr-trajectory", version, about)]
+#[command(name = "calibr-demo", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -34,7 +34,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Compile a canonical `trajectory.json` file into CI reports, video, Markdown guide, and `tutorial.json`.
+    /// Record or compile a canonical `trajectory.json` into CI reports, video, Markdown guide, and `tutorial.json`.
+    #[command(visible_alias = "record")]
     Compile {
         /// Path to the input `trajectory.json` file.
         trajectory: PathBuf,

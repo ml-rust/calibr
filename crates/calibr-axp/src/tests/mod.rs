@@ -2,4 +2,5 @@
 
 mod core;
 mod harness_and_live;
+mod studio_actions_and_sse;
 mod support;

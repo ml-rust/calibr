@@ -1288,7 +1288,7 @@ fn fea_f3_through_f6_studies_solve_with_real_solvers_and_populate_post_state()
     state.sim_set_fixed_support(Some("X-min"), None)?;
     state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
 
-    // 1. F3: Thermal conduction + Robin convection cooling at T_ambient = 20 C
+    // 1. Thermal conduction + Robin convection cooling at T_ambient = 20 C
     state.dispatch_action(&StudioAction::SimSetStudyKind {
         kind: "thermal".to_owned(),
     })?;
@@ -1335,7 +1335,7 @@ fn fea_f3_through_f6_studies_solve_with_real_solvers_and_populate_post_state()
         Some("TEMPERATURE")
     );
 
-    // 2. F4: SIMP Topology optimization
+    // 2. SIMP Topology optimization
     state.dispatch_action(&StudioAction::SimSetStudyKind {
         kind: "simp".to_owned(),
     })?;
@@ -1357,7 +1357,7 @@ fn fea_f3_through_f6_studies_solve_with_real_solvers_and_populate_post_state()
         "SIMP must emit density-thresholded 3D overlay mesh"
     );
 
-    // 3. F5a: Contact across opposing C-slot faces (verifies outward master normals & plot reset)
+    // 3. Contact across opposing C-slot faces (verifies outward master normals & plot reset)
     let c_slot_cst = concat!(
         "calibr 1\n",
         "units mm\n",
@@ -1425,7 +1425,7 @@ fn fea_f3_through_f6_studies_solve_with_real_solvers_and_populate_post_state()
     assert_eq!(contact_state.sim_setup.contact_converged, Some(true));
     assert!(!contact_state.sim_setup.contact_pair_results.is_empty());
 
-    // 4. F5b: Bolt Preload (both ends restrained so pretension pulls lower & upper halves toward cut)
+    // 4. Bolt Preload (both ends restrained so pretension pulls lower & upper halves toward cut)
     state.dispatch_action(&StudioAction::SimSetStudyKind {
         kind: "bolt_preload".to_owned(),
     })?;
@@ -1469,7 +1469,7 @@ fn fea_f3_through_f6_studies_solve_with_real_solvers_and_populate_post_state()
     state.sim_setup.sync_items_to_legacy();
     state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
 
-    // 5. F6: Elastoplastic J2
+    // 5. Elastoplastic J2
     state.dispatch_action(&StudioAction::SimSetStudyKind {
         kind: "elastoplastic".to_owned(),
     })?;

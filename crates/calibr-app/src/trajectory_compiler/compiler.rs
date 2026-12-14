@@ -1,0 +1,858 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use calibr::features::PartEvaluation;
+use calibr_axp::{StudioAction, Trajectory, TrajectoryCamera};
+use serde::{Deserialize, Serialize};
+
+use super::artifacts::{
+    evaluate_step_assertion, render_captions_srt, render_markdown_guide, render_voiceover_script,
+};
+#[cfg(not(feature = "video-export"))]
+use super::choreography::project_sketch_uv_to_physical;
+#[cfg(feature = "video-export")]
+use super::choreography::{
+    camera_changed, ease_in_out_cubic_f64, effective_glide_ticks, emit_click_frames,
+    emit_glide_frames, interpolate_camera_spherical, run_dropdown_select_choreography,
+    run_material_library_choreography, run_sim_face_pick_choreography,
+    run_sketch_rect_drag_choreography, run_sketch_start_choreography,
+    split_glide_travel_and_settle_ticks, viewport_center_physical,
+};
+use super::choreography::{
+    dropdown_choreography_targets, resolve_beat4_settled_pointer, resolve_step_pointer_pos,
+    sim_face_pick_targets,
+};
+use super::schedule::{DEFAULT_HEIGHT, DEFAULT_UI_SCALE, DEFAULT_WIDTH, build_step_schedules};
+#[cfg(feature = "video-export")]
+use super::schedule::{DEFAULT_MOTION_FPS, StepSchedule, split_beat_frame_ticks};
+use crate::components::CadIcon;
+use crate::render_studio::encode_rgba8_to_png;
+#[cfg(feature = "video-export")]
+use crate::state::WorkspaceMode;
+use crate::state::{StudioState, compute_layout};
+use crate::studio_renderer::{PersistentStudioRenderer, SyntheticPointer};
+
+/// Target video container output mode for [`compile_trajectory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryVideoMode {
+    /// Encode chaptered AV1 MP4 (`walkthrough.mp4`).
+    #[default]
+    Mp4,
+    /// Encode chaptered AV1 Matroska (`walkthrough.mkv`).
+    Mkv,
+    /// Skip video encoding while keeping PNG keyframes, `guide.md`, `script.md`, `captions.srt`, `tutorial.json`, and `report.json`.
+    None,
+}
+
+/// Configuration options passed to [`compile_trajectory`] and [`compile_trajectory_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileTrajectoryOptions {
+    /// Destination directory where `report.json`, `guide.md`, `script.md`, `captions.srt`, `tutorial.json`, `frames/`, and optional video are written.
+    pub out_dir: PathBuf,
+    /// Video container encoding mode.
+    pub video: TrajectoryVideoMode,
+    /// Optional directory containing reference `step-XX.png` frames for SSIM assertions.
+    pub reference_frames_dir: Option<PathBuf>,
+}
+
+/// Deterministic CI evaluation summary for a single [`Trajectory`] step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepReport {
+    /// Zero-based step index.
+    pub index: usize,
+    /// Chapter label containing this step.
+    pub chapter: String,
+    /// Step display title.
+    pub title: String,
+    /// Dispatched `StudioAction` snake-case identifier.
+    pub action: String,
+    /// `true` when action execution and all assertions passed.
+    pub passed: bool,
+    /// Individual assertion outcomes keyed deterministically by check name.
+    pub checks: BTreeMap<String, bool>,
+    /// Human-readable error descriptions for any failed checks or dispatch errors.
+    pub failure_reasons: Vec<String>,
+    /// Output directory-relative PNG keyframe path (for example `"frames/step-01.png"`).
+    pub frame_path: String,
+    /// Recorded step duration in milliseconds.
+    pub duration_ms: u64,
+    /// Evaluated solid body count after the step executed.
+    pub body_count: usize,
+    /// Total evaluated solid volume in cubic millimeters after the step executed.
+    pub volume_mm3: f64,
+    /// `true` when at least one evaluated body exists and every body passes manifold/Euler checks.
+    pub watertight: bool,
+    /// Active Studio workspace label after the step executed.
+    pub workspace: String,
+    /// Measured grayscale SSIM score when a reference frame comparison was performed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssim: Option<f64>,
+}
+
+/// Complete deterministic CI replay report emitted to `report.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryReport {
+    /// Compiled trajectory schema version.
+    pub schema_version: u32,
+    /// Trajectory identifier.
+    pub id: String,
+    /// Trajectory display title.
+    pub title: String,
+    /// `true` when every step passed action dispatch and assertions.
+    pub passed: bool,
+    /// Total number of replayed steps.
+    pub total_steps: usize,
+    /// Count of failed steps.
+    pub failed_steps: usize,
+    /// Ordered per-step execution and assertion results.
+    pub steps: Vec<StepReport>,
+    /// Output directory-relative video filename when `video` was enabled (`"walkthrough.mp4"` or `"walkthrough.mkv"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_path: Option<String>,
+    /// Output directory-relative guide filename (`"guide.md"`).
+    pub guide_path: String,
+    /// Output directory-relative interactive tutorial JSON filename (`"tutorial.json"`).
+    pub tutorial_path: String,
+    /// Output directory-relative SubRip caption filename (`"captions.srt"`).
+    pub captions_path: String,
+    /// Output directory-relative voiceover and direction script filename (`"script.md"`).
+    pub script_path: String,
+}
+
+/// Reads a JSON file from `path`, validates it as a [`Trajectory`], and compiles all artifacts.
+///
+/// # Errors
+///
+/// Returns an actionable error string if file I/O, trajectory validation, rendering, or output writing fails.
+pub fn compile_trajectory_file(
+    path: &Path,
+    opts: &CompileTrajectoryOptions,
+) -> Result<TrajectoryReport, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read trajectory `{}`: {err}", path.display()))?;
+    let trajectory = Trajectory::from_json_str(&raw)?;
+    compile_trajectory(&trajectory, opts)
+}
+
+/// Replays `trajectory` deterministically without any LLM calls and writes CI, video, doc, script, caption, and tutorial outputs.
+///
+/// # Errors
+///
+/// Returns an error string if validation fails, `--video` requires `video-export`, rendering fails, or I/O fails.
+pub fn compile_trajectory(
+    trajectory: &Trajectory,
+    opts: &CompileTrajectoryOptions,
+) -> Result<TrajectoryReport, String> {
+    trajectory.validate()?;
+    ensure_video_support(opts.video)?;
+
+    let frames_dir = opts.out_dir.join("frames");
+    fs::create_dir_all(&frames_dir).map_err(|err| {
+        format!(
+            "failed to create trajectory output directory `{}`: {err}",
+            frames_dir.display()
+        )
+    })?;
+
+    let [phys_res_w, phys_res_h] = trajectory
+        .resolution
+        .unwrap_or([DEFAULT_WIDTH, DEFAULT_HEIGHT]);
+    let scale = trajectory.ui_scale.unwrap_or(DEFAULT_UI_SCALE);
+    let (logical_w, logical_h) = logical_size_from_physical(phys_res_w, phys_res_h, scale)?;
+    let schedules = build_step_schedules(trajectory);
+
+    let mut state = StudioState::blank();
+    if let Some(theme) = trajectory.theme.as_deref() {
+        let mode = match theme {
+            "light" => calibr::view::ThemeMode::Light,
+            "dark" => calibr::view::ThemeMode::Dark,
+            other => {
+                return Err(format!(
+                    "unsupported trajectory theme `{other}`; expected \"light\" or \"dark\""
+                ));
+            }
+        };
+        state.apply_resolved_theme(mode);
+    }
+    let init_metrics = compute_layout(&state, logical_w, logical_h);
+    state.set_viewport_size(init_metrics.viewport_rect[2], init_metrics.viewport_rect[3]);
+    if let Some(initial_cst) = &trajectory.initial_cst {
+        state
+            .dispatch_action(&StudioAction::DocApplyCst {
+                cst_source: initial_cst.clone(),
+            })
+            .map_err(|err| format!("failed to apply trajectory initial_cst: {err}"))?;
+    }
+
+    let mut renderer = PersistentStudioRenderer::new(&state, logical_w, logical_h, scale)?;
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+
+    #[cfg(feature = "video-export")]
+    let mut video_state = create_video_recorder(
+        trajectory,
+        &schedules,
+        &opts.out_dir,
+        opts.video,
+        phys_w,
+        phys_h,
+    )?;
+
+    let mut step_reports = Vec::with_capacity(trajectory.steps.len());
+    #[cfg(feature = "video-export")]
+    let mut prev_pointer: Option<[f32; 2]> = None;
+
+    for (idx, step) in trajectory.steps.iter().enumerate() {
+        let sched = schedules[idx];
+        let mut checks = BTreeMap::new();
+        let mut failure_reasons = Vec::new();
+        state.toast = None;
+
+        let step_metrics = compute_layout(&state, logical_w, logical_h);
+        state.set_viewport_size(step_metrics.viewport_rect[2], step_metrics.viewport_rect[3]);
+
+        let pre_target_pos = step.target_semantic_id.as_deref().and_then(|target_id| {
+            resolve_step_pointer_pos(&renderer, &state, phys_w, phys_h, scale, target_id)
+        });
+
+        let is_animated_sketch_rect = matches!(step.action, StudioAction::SketchDrawRect { .. })
+            && (step.motion == Some(true)
+                || step
+                    .transition
+                    .is_some_and(|tr| tr.glide_ms > 0 || tr.click_ms > 0));
+        let has_step_motion = step.motion == Some(true)
+            || step
+                .transition
+                .is_some_and(|tr| tr.glide_ms > 0 || tr.click_ms > 0);
+
+        #[cfg(feature = "video-export")]
+        let mut spent_ticks = 0u64;
+        let mut drag_end_pointer: Option<[f32; 2]> = None;
+
+        if let StudioAction::SketchDrawRect { min, max } = &step.action
+            && is_animated_sketch_rect
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let drag_outcome = run_sketch_rect_drag_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    step.target_semantic_id.as_deref(),
+                    *min,
+                    *max,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("drag frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(drag_outcome.spent_ticks);
+                drag_end_pointer = drag_outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                state.enter_sketch_tool(CadIcon::Rectangle);
+                let _ = (&min, &max);
+            }
+            #[cfg(not(feature = "video-export"))]
+            {
+                state.enter_sketch_tool(CadIcon::Rectangle);
+                let drag_metrics = compute_layout(&state, logical_w, logical_h);
+                state.set_viewport_size(
+                    drag_metrics.viewport_rect[2],
+                    drag_metrics.viewport_rect[3],
+                );
+                drag_end_pointer =
+                    project_sketch_uv_to_physical(&state, &drag_metrics, scale, *max);
+                let _ = min;
+            }
+        } else if has_step_motion && let StudioAction::SimApplyMaterial { slug } = &step.action {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_material_library_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    slug,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("material frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = slug;
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = slug;
+        } else if has_step_motion
+            && let Some((trigger_id, option_id)) = dropdown_choreography_targets(&step.action)
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_dropdown_select_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    trigger_id,
+                    &option_id,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("dropdown frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = (trigger_id, option_id);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (trigger_id, option_id);
+        } else if has_step_motion
+            && let StudioAction::SketchStart {
+                plane: Some(plane),
+                offset_mm,
+                ..
+            } = &step.action
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_sketch_start_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    plane,
+                    *offset_mm,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks).map_err(|_| {
+                            format!("sketch-start frame ticks {fticks} overflows i64")
+                        })?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = (plane, offset_mm);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (plane, offset_mm);
+        } else if has_step_motion
+            && let Some((collector_id, target_kind, face_set)) = sim_face_pick_targets(&step.action)
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_sim_face_pick_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    collector_id,
+                    target_kind,
+                    face_set,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("face-pick frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = (collector_id, target_kind, face_set);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (collector_id, target_kind, face_set);
+        } else {
+            // Beat 1: Fast-to-slow eased pointer glide with distance-based duration and 220 ms VFR hover pause.
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state
+                && let Some(tr) = step.transition
+                && tr.glide_ms > 0
+                && let Some(end_pos) = pre_target_pos
+            {
+                let start_pos =
+                    prev_pointer.unwrap_or_else(|| viewport_center_physical(&step_metrics, scale));
+                let dx = end_pos[0] - start_pos[0];
+                let dy = end_pos[1] - start_pos[1];
+                let dist_logical = (dx * dx + dy * dy).sqrt() / scale.max(0.5);
+                let glide_ticks = effective_glide_ticks(sched, tr.glide_ms, dist_logical);
+                let (travel_ticks, settle_ticks) =
+                    split_glide_travel_and_settle_ticks(glide_ticks, sched.frame_ticks);
+                let glide_spent = emit_glide_frames(
+                    &mut renderer,
+                    &state,
+                    start_pos,
+                    end_pos,
+                    travel_ticks,
+                    settle_ticks,
+                    sched.frame_ticks,
+                    |rgba, fticks, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("glide frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(glide_spent);
+                if glide_spent > 0 {
+                    prev_pointer = Some(end_pos);
+                }
+            }
+
+            // Beat 2: Click-ripple at target center.
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state
+                && let Some(click_pos) = pre_target_pos
+            {
+                let click_spent = emit_click_frames(
+                    &mut renderer,
+                    &state,
+                    click_pos,
+                    sched.click_ticks,
+                    sched.frame_ticks,
+                    |rgba, fticks, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("click frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(click_spent);
+                if click_spent > 0 {
+                    prev_pointer = Some(click_pos);
+                }
+            }
+        }
+
+        // Beat 3: Action dispatch + focus tracking + optional post-action camera + spherical orbit.
+        if matches!(
+            step.action,
+            StudioAction::FeatureBuilderSetParam { .. } | StudioAction::ParamSet { .. }
+        ) {
+            state.focused_semantic_id = step.target_semantic_id.clone();
+        } else {
+            state.focused_semantic_id = None;
+        }
+        let pre_camera = state.scene.camera;
+        if let Err(err) = state.dispatch_action(&step.action) {
+            checks.insert("action".to_owned(), false);
+            failure_reasons.push(format!(
+                "action `{}` failed: {err}",
+                step.action.action_name()
+            ));
+        } else {
+            checks.insert("action".to_owned(), true);
+        }
+
+        if let Some(cam) = &step.camera
+            && let Err(err) = apply_trajectory_camera(&mut state, cam)
+        {
+            checks.insert("camera".to_owned(), false);
+            failure_reasons.push(err);
+        }
+        let post_camera = state.scene.camera;
+
+        #[cfg(feature = "video-export")]
+        if let Some((ref mut recorder, _)) = video_state {
+            let cam_frames = split_beat_frame_ticks(sched.camera_ticks, sched.frame_ticks);
+            if !cam_frames.is_empty()
+                && state.workspace != WorkspaceMode::Drawing
+                && camera_changed(&pre_camera, &post_camera)
+            {
+                let beat3_ptr = drag_end_pointer
+                    .or(pre_target_pos)
+                    .map(|pos| SyntheticPointer {
+                        x: pos[0],
+                        y: pos[1],
+                        click_progress: None,
+                    });
+                let n = cam_frames.len();
+                for (fi, &fticks) in cam_frames.iter().enumerate() {
+                    let t = (fi + 1) as f64 / n as f64;
+                    let e = ease_in_out_cubic_f64(t);
+                    state.scene.camera = interpolate_camera_spherical(&pre_camera, &post_camera, e);
+                    state.scene_revision = state.scene_revision.saturating_add(1);
+                    let rgba = renderer.render_frame(&state, true, beat3_ptr)?;
+                    let fticks_i64 = i64::try_from(fticks)
+                        .map_err(|_| format!("camera frame ticks {fticks} overflows i64"))?;
+                    recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                    spent_ticks = spent_ticks.saturating_add(fticks);
+                }
+                state.scene.camera = post_camera;
+                state.scene_revision = state.scene_revision.saturating_add(1);
+            }
+        }
+        #[cfg(not(feature = "video-export"))]
+        let _ = (&pre_camera, &post_camera, &step_metrics);
+
+        let body_count = state.bodies.len();
+        let volume_mm3 = state
+            .last_eval
+            .as_deref()
+            .map_or(0.0, total_eval_volume_mm3);
+        let watertight = state
+            .last_eval
+            .as_deref()
+            .is_some_and(all_bodies_watertight);
+        let workspace = state.workspace.label().to_owned();
+
+        // Beat 4: Settled crisp still frame + VFR hold for remaining step ticks.
+        // Do NOT fall back to `pre_target_pos` if the target widget closed during Beat 3.
+        let post_target_pos = resolve_beat4_settled_pointer(
+            &mut renderer,
+            &state,
+            phys_w,
+            phys_h,
+            scale,
+            step.target_semantic_id.as_deref(),
+            drag_end_pointer,
+        )?;
+        let settled_ptr = post_target_pos.map(|p| SyntheticPointer {
+            x: p[0],
+            y: p[1],
+            click_progress: None,
+        });
+        let rgba = renderer.render_frame(&state, false, settled_ptr)?;
+        #[cfg(feature = "video-export")]
+        if let Some(pos) = post_target_pos.or(pre_target_pos) {
+            prev_pointer = Some(pos);
+        }
+        #[cfg(not(feature = "video-export"))]
+        let _ = pre_target_pos;
+
+        let rel_frame = format!("frames/step-{:02}.png", idx + 1);
+        let frame_abs = opts.out_dir.join(&rel_frame);
+        let png_bytes = encode_rgba8_to_png(phys_w, phys_h, rgba)?;
+        fs::write(&frame_abs, &png_bytes)
+            .map_err(|err| format!("failed to write frame `{}`: {err}", frame_abs.display()))?;
+
+        #[cfg(feature = "video-export")]
+        if let Some((ref mut recorder, _)) = video_state {
+            let mut rem_hold = sched.total_ticks.saturating_sub(spent_ticks);
+            const MAX_HOLD_CHUNK_TICKS: u64 = 30_000;
+            while rem_hold > 0 {
+                let chunk = rem_hold.min(MAX_HOLD_CHUNK_TICKS);
+                let hold_i64 = i64::try_from(chunk)
+                    .map_err(|_| format!("hold frame ticks {chunk} overflows i64"))?;
+                recorder.write_rgba_frame_ticks(rgba, hold_i64, false)?;
+                rem_hold -= chunk;
+            }
+        }
+
+        let mut measured_ssim = None;
+        if let Some(assertion) = &step.assert {
+            measured_ssim = evaluate_step_assertion(
+                assertion,
+                idx,
+                body_count,
+                volume_mm3,
+                watertight,
+                &workspace,
+                rgba,
+                phys_w,
+                phys_h,
+                opts.reference_frames_dir.as_deref(),
+                &mut checks,
+                &mut failure_reasons,
+            );
+        }
+
+        let step_passed = failure_reasons.is_empty();
+        step_reports.push(StepReport {
+            index: idx,
+            chapter: step.chapter.clone(),
+            title: step.title.clone(),
+            action: step.action.action_name().to_owned(),
+            passed: step_passed,
+            checks,
+            failure_reasons,
+            frame_path: rel_frame,
+            duration_ms: sched.duration_ms(),
+            body_count,
+            volume_mm3,
+            watertight,
+            workspace,
+            ssim: measured_ssim,
+        });
+    }
+
+    #[cfg(feature = "video-export")]
+    let video_path = if let Some((recorder, rel_video)) = video_state {
+        let stats = recorder.finish()?;
+        if stats.bytes_written == 0 {
+            return Err("video recorder wrote 0 bytes".to_owned());
+        }
+        Some(rel_video)
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "video-export"))]
+    let video_path: Option<String> = None;
+
+    let guide_rel = "guide.md".to_owned();
+    let guide_md = render_markdown_guide(trajectory, &step_reports);
+    let guide_abs = opts.out_dir.join(&guide_rel);
+    fs::write(&guide_abs, guide_md)
+        .map_err(|err| format!("failed to write `{}`: {err}", guide_abs.display()))?;
+
+    let tutorial_rel = "tutorial.json".to_owned();
+    let tutorial_json = serde_json::to_string_pretty(&trajectory.to_tutorial_spec())
+        .map_err(|err| format!("failed to serialize tutorial.json: {err}"))?;
+    let tutorial_abs = opts.out_dir.join(&tutorial_rel);
+    fs::write(&tutorial_abs, tutorial_json)
+        .map_err(|err| format!("failed to write `{}`: {err}", tutorial_abs.display()))?;
+
+    let captions_rel = "captions.srt".to_owned();
+    let captions_srt = render_captions_srt(trajectory, &schedules);
+    let captions_abs = opts.out_dir.join(&captions_rel);
+    fs::write(&captions_abs, captions_srt)
+        .map_err(|err| format!("failed to write `{}`: {err}", captions_abs.display()))?;
+
+    let script_rel = "script.md".to_owned();
+    let script_md = render_voiceover_script(
+        trajectory,
+        &step_reports,
+        &schedules,
+        [phys_w, phys_h],
+        video_path.as_deref(),
+        &captions_rel,
+    );
+    let script_abs = opts.out_dir.join(&script_rel);
+    fs::write(&script_abs, script_md)
+        .map_err(|err| format!("failed to write `{}`: {err}", script_abs.display()))?;
+
+    let failed_steps = step_reports.iter().filter(|s| !s.passed).count();
+    let report = TrajectoryReport {
+        schema_version: trajectory.schema_version,
+        id: trajectory.id.clone(),
+        title: trajectory.title.clone(),
+        passed: failed_steps == 0,
+        total_steps: step_reports.len(),
+        failed_steps,
+        steps: step_reports,
+        video_path,
+        guide_path: guide_rel,
+        tutorial_path: tutorial_rel,
+        captions_path: captions_rel,
+        script_path: script_rel,
+    };
+
+    let report_json = serde_json::to_string_pretty(&report)
+        .map_err(|err| format!("failed to serialize report.json: {err}"))?;
+    let report_abs = opts.out_dir.join("report.json");
+    fs::write(&report_abs, report_json)
+        .map_err(|err| format!("failed to write `{}`: {err}", report_abs.display()))?;
+
+    Ok(report)
+}
+
+fn ensure_video_support(mode: TrajectoryVideoMode) -> Result<(), String> {
+    #[cfg(feature = "video-export")]
+    {
+        let _ = mode;
+        Ok(())
+    }
+    #[cfg(not(feature = "video-export"))]
+    {
+        if mode != TrajectoryVideoMode::None {
+            return Err(
+                "video export requires building with `--features video-export`, or pass `--video none`"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "video-export")]
+fn create_video_recorder(
+    trajectory: &Trajectory,
+    schedules: &[StepSchedule],
+    out_dir: &Path,
+    mode: TrajectoryVideoMode,
+    width: u32,
+    height: u32,
+) -> Result<Option<(crate::session_recorder::SessionRecorder<fs::File>, String)>, String> {
+    use vidr::media::{ChapterSource, OutputKind};
+
+    use crate::session_recorder::{SESSION_TIMEBASE_DEN, SessionRecorder, SessionRecorderConfig};
+
+    let container = match mode {
+        TrajectoryVideoMode::Mp4 => OutputKind::Mp4,
+        TrajectoryVideoMode::Mkv => OutputKind::Mkv,
+        TrajectoryVideoMode::None => return Ok(None),
+    };
+
+    let rel_name = format!("walkthrough.{}", container.extension());
+    let video_path = out_dir.join(&rel_name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&video_path)
+        .map_err(|err| format!("failed to create `{}`: {err}", video_path.display()))?;
+
+    let chapters = build_video_chapters(
+        trajectory,
+        schedules,
+        SESSION_TIMEBASE_DEN,
+        ChapterSource::Chpl,
+    );
+
+    let mut cfg = SessionRecorderConfig::new(width, height, container);
+    cfg.motion_fps = trajectory
+        .motion_fps
+        .unwrap_or(DEFAULT_MOTION_FPS)
+        .clamp(1, 120);
+    cfg.chapters = chapters;
+    let recorder = SessionRecorder::new(file, cfg)?;
+    Ok(Some((recorder, rel_name)))
+}
+
+#[cfg(feature = "video-export")]
+pub(super) fn build_video_chapters(
+    trajectory: &Trajectory,
+    schedules: &[StepSchedule],
+    timescale: u32,
+    source: vidr::media::ChapterSource,
+) -> Vec<vidr::media::Chapter> {
+    let mut ranges: Vec<(String, u64, u64)> = Vec::new();
+    for (step, sched) in trajectory.steps.iter().zip(schedules.iter()) {
+        if let Some((prev_title, _, prev_end)) = ranges.last_mut()
+            && prev_title == &step.chapter
+        {
+            *prev_end = sched.end_ticks();
+        } else {
+            ranges.push((step.chapter.clone(), sched.start_ticks, sched.end_ticks()));
+        }
+    }
+    ranges
+        .into_iter()
+        .map(|(title, start, end)| vidr::media::Chapter {
+            start,
+            duration: Some(end.saturating_sub(start)),
+            timescale,
+            title,
+            source,
+        })
+        .collect()
+}
+
+pub(super) fn apply_trajectory_camera(
+    state: &mut StudioState,
+    cam: &TrajectoryCamera,
+) -> Result<(), String> {
+    let prev = state.scene.camera;
+    let mut up = cam.up;
+    let up_len = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+    if !up_len.is_finite() || up_len <= 1e-9 {
+        return Err("trajectory camera up vector must be non-zero".to_owned());
+    }
+    up[0] /= up_len;
+    up[1] /= up_len;
+    up[2] /= up_len;
+
+    state.scene.camera.eye = cam.eye;
+    state.scene.camera.target = cam.target;
+    state.scene.camera.up = up;
+    if let Some(fov_deg) = cam.fov_y {
+        state.scene.camera.fov_y = fov_deg.to_radians();
+    }
+    if let Err(err) = state.scene.camera.validate() {
+        state.scene.camera = prev;
+        return Err(format!("invalid trajectory camera: {err}"));
+    }
+    state.scene_revision = state.scene_revision.saturating_add(1);
+    Ok(())
+}
+
+fn total_eval_volume_mm3(eval: &PartEvaluation) -> f64 {
+    eval.combined_mass.as_ref().map_or(0.0, |m| m.volume)
+}
+
+fn all_bodies_watertight(eval: &PartEvaluation) -> bool {
+    !eval.bodies.is_empty()
+        && eval.bodies.values().all(|b| {
+            b.solid
+                .model
+                .check_manifold_and_euler(b.solid.solid)
+                .is_ok()
+        })
+}
+
+pub(super) fn logical_size_from_physical(
+    phys_w: u32,
+    phys_h: u32,
+    scale: f32,
+) -> Result<(u32, u32), String> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!(
+            "trajectory ui_scale must be positive and finite, got {scale}"
+        ));
+    }
+    if !phys_w.is_multiple_of(2) || !phys_h.is_multiple_of(2) {
+        return Err(format!(
+            "trajectory physical resolution [{phys_w}, {phys_h}] must have even width and height"
+        ));
+    }
+    let logical_w = (phys_w as f32 / scale).round() as u32;
+    let logical_h = (phys_h as f32 / scale).round() as u32;
+    if logical_w == 0 || logical_h == 0 {
+        return Err(format!(
+            "trajectory resolution [{phys_w}, {phys_h}] at ui_scale {scale} produces zero logical size"
+        ));
+    }
+    let roundtrip_w = (logical_w as f32 * scale).round() as u32;
+    let roundtrip_h = (logical_h as f32 * scale).round() as u32;
+    if roundtrip_w != phys_w || roundtrip_h != phys_h {
+        return Err(format!(
+            "trajectory resolution [{phys_w}, {phys_h}] is not an exact multiple of ui_scale {scale} (logical [{logical_w}, {logical_h}] round-trips to [{roundtrip_w}, {roundtrip_h}])"
+        ));
+    }
+    Ok((logical_w, logical_h))
+}

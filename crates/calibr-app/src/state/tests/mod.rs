@@ -5,5 +5,6 @@ mod actions;
 mod assistant;
 mod io;
 mod part;
+mod part_workbenches;
 mod sim;
 mod support;

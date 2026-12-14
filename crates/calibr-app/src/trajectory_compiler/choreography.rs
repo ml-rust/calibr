@@ -1,0 +1,1298 @@
+#[cfg(any(test, feature = "video-export"))]
+use calibr::view::OrbitCamera;
+use calibr_axp::StudioAction;
+
+#[cfg(any(test, feature = "video-export"))]
+use super::schedule::{
+    GLIDE_HOVER_SETTLE_MS, GLIDE_HOVER_SETTLE_TICKS, MIN_TICK_UNIT, StepSchedule,
+    split_beat_frame_ticks,
+};
+use crate::automation::{compute_ui_tree, ui_semantic_slug};
+#[cfg(any(test, feature = "video-export"))]
+use crate::components::CadIcon;
+use crate::state::{LayoutMetrics, StudioState};
+#[cfg(any(test, feature = "video-export"))]
+use crate::state::{SimCollectorTarget, SimSetupState, compute_layout, face_anchor_and_normal};
+#[cfg(any(test, feature = "video-export"))]
+use crate::studio_renderer::SyntheticPointer;
+use crate::studio_renderer::{PersistentStudioRenderer, resolve_pointer_from_ui_tree};
+
+/// Projects 3D world coordinates `[x, y, z]` into physical window pixels `[x, y]`.
+#[must_use]
+pub fn project_world_to_physical(
+    state: &StudioState,
+    metrics: &LayoutMetrics,
+    scale: f32,
+    world: [f64; 3],
+) -> Option<[f32; 2]> {
+    let [vx, vy, vw, vh] = metrics.viewport_rect;
+    let proj = state
+        .scene
+        .camera
+        .project_point(world, vw.max(1), vh.max(1))?;
+    if !proj[0].is_finite() || !proj[1].is_finite() {
+        return None;
+    }
+    Some([
+        (vx as f32) * scale + proj[0] * scale,
+        (vy as f32) * scale + proj[1] * scale,
+    ])
+}
+
+/// Projects sketch-plane `[u, v]` coordinates into physical window pixels `[x, y]`.
+#[must_use]
+pub fn project_sketch_uv_to_physical(
+    state: &StudioState,
+    metrics: &LayoutMetrics,
+    scale: f32,
+    uv: [f64; 2],
+) -> Option<[f32; 2]> {
+    let (sketch, _) = state.active_sketch.as_ref()?;
+    let world = sketch.plane.lift_point(uv);
+    project_world_to_physical(state, metrics, scale, world)
+}
+
+pub(super) fn resolve_beat4_settled_pointer(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    phys_w: u32,
+    phys_h: u32,
+    scale: f32,
+    target_semantic_id: Option<&str>,
+    drag_end_pointer: Option<[f32; 2]>,
+) -> Result<Option<[f32; 2]>, String> {
+    if let Some(pos) = drag_end_pointer {
+        return Ok(Some(pos));
+    }
+    let Some(target_id) = target_semantic_id else {
+        return Ok(None);
+    };
+    let _ = renderer.render_frame(state, false, None)?;
+    Ok(resolve_step_pointer_pos(
+        renderer, state, phys_w, phys_h, scale, target_id,
+    ))
+}
+
+pub(super) fn dropdown_choreography_targets(
+    action: &StudioAction,
+) -> Option<(&'static str, String)> {
+    match action {
+        StudioAction::WorkspaceSet { workspace } => {
+            let slug = crate::state::parse_workspace_mode(workspace)
+                .map(|m| ui_semantic_slug(m.label()))
+                .unwrap_or_else(|_| ui_semantic_slug(workspace));
+            Some(("topbar.workspace-switcher", format!("workspace.{slug}")))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn sim_face_pick_targets(
+    action: &StudioAction,
+) -> Option<(&'static str, SimCollectorTarget, &str)> {
+    match action {
+        StudioAction::SimSetFixedSupport {
+            face_set: Some(fs), ..
+        } => Some(("sim.fixed_set", SimCollectorTarget::Fixed, fs.as_str())),
+        StudioAction::SimSetLoad {
+            face_set: Some(fs), ..
+        } => Some(("sim.load_set", SimCollectorTarget::Load, fs.as_str())),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(test, feature = "video-export")))]
+pub(super) fn sim_face_pick_targets(action: &StudioAction) -> Option<(&'static str, u8, &str)> {
+    match action {
+        StudioAction::SimSetFixedSupport {
+            face_set: Some(fs), ..
+        } => Some(("sim.fixed_set", 0, fs.as_str())),
+        StudioAction::SimSetLoad {
+            face_set: Some(fs), ..
+        } => Some(("sim.load_set", 1, fs.as_str())),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn glide_and_click_pos<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    metrics: &LayoutMetrics,
+    scale: f32,
+    sched: StepSchedule,
+    cur_ptr: &mut Option<[f32; 2]>,
+    remaining: &mut u64,
+    spent_ticks: &mut u64,
+    end_pos: [f32; 2],
+    glide_ms: u64,
+    click_ms: u64,
+    mut on_frame: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let start = cur_ptr.unwrap_or_else(|| viewport_center_physical(metrics, scale));
+    let dist_logical = (end_pos[0] - start[0]).hypot(end_pos[1] - start[1]) / scale.max(0.5);
+    let raw_glide = effective_glide_ticks(sched, glide_ms, dist_logical).min(*remaining);
+    let (travel, settle) = split_glide_travel_and_settle_ticks(raw_glide, sched.frame_ticks);
+    let s = emit_glide_frames(
+        renderer,
+        state,
+        start,
+        end_pos,
+        travel,
+        settle,
+        sched.frame_ticks,
+        |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+    )?;
+    *spent_ticks = spent_ticks.saturating_add(s);
+    *remaining = remaining.saturating_sub(s);
+    *cur_ptr = Some(end_pos);
+
+    if click_ms > 0 {
+        let click_ticks = click_ms.saturating_mul(MIN_TICK_UNIT).min(*remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            end_pos,
+            click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        *spent_ticks = spent_ticks.saturating_add(c);
+        *remaining = remaining.saturating_sub(c);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn emit_hold_frames<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    ptr_pos: Option<[f32; 2]>,
+    hold_ms: u64,
+    frame_ticks: u64,
+    remaining: &mut u64,
+    spent_ticks: &mut u64,
+    mut on_frame: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let hold_budget = hold_ms.saturating_mul(MIN_TICK_UNIT).min(*remaining);
+    let frames = split_beat_frame_ticks(hold_budget, frame_ticks);
+    let ptr = ptr_pos.map_or(
+        SyntheticPointer {
+            x: -100.0,
+            y: -100.0,
+            click_progress: None,
+        },
+        |p| SyntheticPointer {
+            x: p[0],
+            y: p[1],
+            click_progress: None,
+        },
+    );
+    let send_ptr = ptr_pos.map(|_| ptr);
+    for fticks in frames {
+        let rgba = renderer.render_frame(state, false, send_ptr)?;
+        on_frame(rgba, fticks, state, ptr)?;
+        *spent_ticks = spent_ticks.saturating_add(fticks);
+        *remaining = remaining.saturating_sub(fticks);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_dropdown_select_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    trigger_id: &str,
+    option_id: &str,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if let Some(trigger_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, trigger_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            trigger_pos,
+            380,
+            240,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.open_popover_id = Some(trigger_id.to_owned());
+    let _ = renderer.render_frame(state, false, None)?;
+    let option_reserve_ticks = 900 * MIN_TICK_UNIT;
+    let open_hold_ms = ((remaining.saturating_sub(option_reserve_ticks)) / MIN_TICK_UNIT).min(950);
+    if open_hold_ms > 0 {
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            open_hold_ms,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    if let Some(opt_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, option_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            opt_pos,
+            400,
+            300,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.open_popover_id = None;
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn material_search_query(slug: &str, display_name: &str) -> String {
+    display_name
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .find(|tok| tok.len() >= 3 && tok.chars().any(|c| c.is_ascii_digit()))
+        .map_or_else(|| slug.to_owned(), str::to_owned)
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_material_library_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    slug: &str,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if let Some(trigger_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "sim.material")
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            trigger_pos,
+            420,
+            280,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.open_popover_id = None;
+    state.material_library_modal.open = true;
+    state.material_library_modal.category = "all".to_owned();
+    state.material_library_modal.search.clear();
+    state.material_library_modal.preview_slug = state.sim_setup.material_id.clone();
+    let _ = renderer.render_frame(state, false, None)?;
+    emit_hold_frames(
+        renderer,
+        state,
+        cur_ptr,
+        400,
+        sched.frame_ticks,
+        &mut remaining,
+        &mut spent_ticks,
+        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+    )?;
+
+    let mat_id = format!("sim.mat.{slug}");
+    let apply_rect = renderer.element_rect_physical("sim.material.apply");
+    let mut mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
+        .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
+    let entry = SimSetupState::material_catalog()
+        .into_iter()
+        .find(|e| e.slug == slug);
+    let apply_reserve_ticks = 750 * MIN_TICK_UNIT;
+    let select_reserve_ticks = 950 * MIN_TICK_UNIT;
+
+    if let Some(ref cat_entry) = entry
+        && cat_entry.category_group != "all"
+        && (mat_pos.is_none()
+            || remaining > apply_reserve_ticks + select_reserve_ticks + 750 * MIN_TICK_UNIT)
+    {
+        let cat_id = format!("sim.material.cat.{}", cat_entry.category_group);
+        if let Some(cat_pos) =
+            resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &cat_id)
+        {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                cat_pos,
+                280,
+                160,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.material_library_modal.category = cat_entry.category_group.to_owned();
+        let _ = renderer.render_frame(state, false, None)?;
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            240,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
+            .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
+    }
+
+    if mat_pos.is_none()
+        || remaining > apply_reserve_ticks + select_reserve_ticks + 850 * MIN_TICK_UNIT
+    {
+        let query = entry
+            .as_ref()
+            .map_or_else(|| slug.to_owned(), |e| material_search_query(slug, &e.name));
+        if let Some(search_pos) = resolve_step_pointer_pos(
+            renderer,
+            state,
+            phys_w,
+            phys_h,
+            scale,
+            "sim.material.search",
+        ) {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                search_pos,
+                280,
+                160,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.text_input_focused = true;
+        for ch in query.chars() {
+            state.material_library_modal.search.push(ch);
+            let _ = renderer.render_frame(state, false, None)?;
+            emit_hold_frames(
+                renderer,
+                state,
+                cur_ptr,
+                65,
+                sched.frame_ticks,
+                &mut remaining,
+                &mut spent_ticks,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            250,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
+            .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
+    }
+
+    if mat_pos.is_none() {
+        state.material_library_modal.search = slug.to_owned();
+        let _ = renderer.render_frame(state, false, None)?;
+        mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id);
+    }
+
+    if let Some(pos) = mat_pos {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            pos,
+            300,
+            180,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.text_input_focused = false;
+    state.material_library_modal.preview_slug = slug.to_owned();
+    let _ = renderer.render_frame(state, false, None)?;
+    emit_hold_frames(
+        renderer,
+        state,
+        cur_ptr,
+        500,
+        sched.frame_ticks,
+        &mut remaining,
+        &mut spent_ticks,
+        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+    )?;
+
+    if let Some(apply_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "sim.material.apply")
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            apply_pos,
+            320,
+            220,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.material_library_modal.open = false;
+    state.text_input_focused = false;
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_sketch_start_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    plane: &str,
+    offset_mm: Option<f64>,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let mut metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if !state.pending_sketch_plane_pick {
+        if let Some(create_pos) =
+            resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "tool.create-sketch")
+        {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                create_pos,
+                350,
+                180,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.enter_sketch_session();
+        metrics = compute_layout(state, logical_w, logical_h);
+        state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+        let _ = renderer.render_frame(state, false, None)?;
+        let triad_hold_ms = if offset_mm.is_some_and(|o| o.abs() > 1e-6) {
+            450
+        } else {
+            750
+        };
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            triad_hold_ms,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    if let Some(offset) = offset_mm
+        && offset.abs() > 1e-6
+    {
+        if let Some(off_pos) = resolve_step_pointer_pos(
+            renderer,
+            state,
+            phys_w,
+            phys_h,
+            scale,
+            "sketch.pick_plane.offset",
+        ) {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                off_pos,
+                300,
+                180,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.focused_semantic_id = Some("sketch.pick_plane.offset".to_owned());
+        state.sketch_plane_offset_mm = offset;
+        state.bump_sketch_revision();
+        let _ = renderer.render_frame(state, false, None)?;
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            400,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        state.focused_semantic_id = None;
+    }
+
+    let plane_id = format!("sketch.pick_plane.{}", plane.trim().to_ascii_lowercase());
+    if let Some(plane_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &plane_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            plane_pos,
+            400,
+            0,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        emit_hold_frames(
+            renderer,
+            state,
+            Some(plane_pos),
+            240,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        let click_ticks = 600_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            plane_pos,
+            click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(c);
+    }
+
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_sim_face_pick_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    collector_id: &str,
+    target_kind: SimCollectorTarget,
+    face_set: &str,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if let Some(collector_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, collector_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            collector_pos,
+            380,
+            260,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.active_sim_collector = Some(target_kind);
+    let _ = renderer.render_frame(state, false, None)?;
+    emit_hold_frames(
+        renderer,
+        state,
+        cur_ptr,
+        550,
+        sched.frame_ticks,
+        &mut remaining,
+        &mut spent_ticks,
+        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+    )?;
+
+    if let Some((world_pt, _)) = face_anchor_and_normal(&state.scene, face_set)
+        && let Some(face_pos) = renderer
+            .element_rect_physical("viewport.surface")
+            .and_then(|[vx, vy, vw, vh]| {
+                let lw = (vw / scale.max(0.5)).round().max(1.0) as u32;
+                let lh = (vh / scale.max(0.5)).round().max(1.0) as u32;
+                let proj = state.scene.camera.project_point(world_pt, lw, lh)?;
+                (proj[0].is_finite() && proj[1].is_finite())
+                    .then_some([vx + proj[0] * scale, vy + proj[1] * scale])
+            })
+            .or_else(|| project_world_to_physical(state, &metrics, scale, world_pt))
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            face_pos,
+            420,
+            0,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        let [vp_x, vp_y] = renderer
+            .element_rect_physical("viewport.surface")
+            .map_or_else(
+                || {
+                    [
+                        metrics.viewport_rect[0] as f32,
+                        metrics.viewport_rect[1] as f32,
+                    ]
+                },
+                |[vx, vy, _, _]| [vx / scale.max(0.5), vy / scale.max(0.5)],
+            );
+        let vx = (face_pos[0] / scale.max(0.5)) - vp_x;
+        let vy = (face_pos[1] / scale.max(0.5)) - vp_y;
+        state.hover_at(f64::from(vx), f64::from(vy));
+        emit_hold_frames(
+            renderer,
+            state,
+            Some(face_pos),
+            550,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        let click_ticks = 750_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            face_pos,
+            click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(c);
+    }
+
+    state.scene.hover = calibr::view::HoverState::default();
+    state.bump_scene_revision();
+    state.active_sim_collector = None;
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) struct DragChoreographyOutcome {
+    pub(super) spent_ticks: u64,
+    pub(super) end_pointer: Option<[f32; 2]>,
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_glide_frames<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    start_pos: [f32; 2],
+    end_pos: [f32; 2],
+    travel_ticks: u64,
+    settle_ticks: u64,
+    frame_ticks: u64,
+    mut on_frame: F,
+) -> Result<u64, String>
+where
+    F: FnMut(&[u8], u64, SyntheticPointer) -> Result<(), String>,
+{
+    let mut spent = 0u64;
+    let dx = end_pos[0] - start_pos[0];
+    let dy = end_pos[1] - start_pos[1];
+    let travel_frames = split_beat_frame_ticks(travel_ticks, frame_ticks);
+    let n = travel_frames.len();
+    for (fi, &fticks) in travel_frames.iter().enumerate() {
+        let t = (fi + 1) as f32 / n as f32;
+        let e = ease_out_quint(t);
+        let ptr = SyntheticPointer {
+            x: start_pos[0] + dx * e,
+            y: start_pos[1] + dy * e,
+            click_progress: None,
+        };
+        let rgba = renderer.render_frame(state, true, Some(ptr))?;
+        on_frame(rgba, fticks, ptr)?;
+        spent = spent.saturating_add(fticks);
+    }
+    if settle_ticks >= MIN_TICK_UNIT {
+        let settle_ptr = SyntheticPointer {
+            x: end_pos[0],
+            y: end_pos[1],
+            click_progress: None,
+        };
+        let rgba = renderer.render_frame(state, true, Some(settle_ptr))?;
+        on_frame(rgba, settle_ticks, settle_ptr)?;
+        spent = spent.saturating_add(settle_ticks);
+    }
+    Ok(spent)
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn emit_click_frames<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    click_pos: [f32; 2],
+    click_ticks: u64,
+    frame_ticks: u64,
+    mut on_frame: F,
+) -> Result<u64, String>
+where
+    F: FnMut(&[u8], u64, SyntheticPointer) -> Result<(), String>,
+{
+    let mut spent = 0u64;
+    let click_frames = split_beat_frame_ticks(click_ticks, frame_ticks);
+    let n = click_frames.len();
+    for (fi, &fticks) in click_frames.iter().enumerate() {
+        let t = if n <= 1 {
+            0.5
+        } else {
+            fi as f32 / (n - 1) as f32
+        };
+        let ptr = SyntheticPointer {
+            x: click_pos[0],
+            y: click_pos[1],
+            click_progress: Some(t),
+        };
+        let rgba = renderer.render_frame(state, true, Some(ptr))?;
+        on_frame(rgba, fticks, ptr)?;
+        spent = spent.saturating_add(fticks);
+    }
+    Ok(spent)
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_sketch_rect_drag_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    target_semantic_id: Option<&str>,
+    min: [f64; 2],
+    max: [f64; 2],
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let mut metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    // 1. Glide to `tool.rect`, click ripple, and activate the Rectangle sketch tool.
+    let rect_btn_id = target_semantic_id.unwrap_or("tool.rect");
+    if let Some(btn_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, rect_btn_id)
+    {
+        let start = cur_ptr.unwrap_or_else(|| viewport_center_physical(&metrics, scale));
+        let dist_logical = (btn_pos[0] - start[0]).hypot(btn_pos[1] - start[1]) / scale.max(0.5);
+        let raw_glide = effective_glide_ticks(sched, 400, dist_logical).min(remaining);
+        let (travel, settle) = split_glide_travel_and_settle_ticks(raw_glide, sched.frame_ticks);
+        let s = emit_glide_frames(
+            renderer,
+            state,
+            start,
+            btn_pos,
+            travel,
+            settle,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(s);
+        remaining = remaining.saturating_sub(s);
+        cur_ptr = Some(btn_pos);
+
+        let tool_click_ticks = (260 * MIN_TICK_UNIT).min(remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            btn_pos,
+            tool_click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(c);
+        remaining = remaining.saturating_sub(c);
+    }
+
+    state.enter_sketch_tool(CadIcon::Rectangle);
+    metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let _ = renderer.render_frame(state, false, None)?;
+
+    // 2. Glide to p0, pause + click ripple, and set `sketch_draw_anchor`.
+    let p0 = project_sketch_uv_to_physical(state, &metrics, scale, min);
+    let p1 = project_sketch_uv_to_physical(state, &metrics, scale, max);
+    if let Some(p0_pos) = p0 {
+        let start = cur_ptr.unwrap_or_else(|| viewport_center_physical(&metrics, scale));
+        let dist_logical = (p0_pos[0] - start[0]).hypot(p0_pos[1] - start[1]) / scale.max(0.5);
+        let move_budget = (360 * MIN_TICK_UNIT)
+            .max(recommended_glide_ms(dist_logical).saturating_mul(MIN_TICK_UNIT))
+            .min(remaining);
+        let settle_budget = (100 * MIN_TICK_UNIT).min(remaining.saturating_sub(move_budget));
+        let s = emit_glide_frames(
+            renderer,
+            state,
+            start,
+            p0_pos,
+            move_budget,
+            settle_budget,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(s);
+        remaining = remaining.saturating_sub(s);
+        cur_ptr = Some(p0_pos);
+
+        let start_click_ticks = (150 * MIN_TICK_UNIT).min(remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            p0_pos,
+            start_click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(c);
+        remaining = remaining.saturating_sub(c);
+    }
+
+    state.sketch_draw_anchor = Some(min);
+    state.sketch_hover_point = Some(min);
+    state.bump_sketch_revision();
+
+    // 3. Interpolate rubber-band drag across `0.0..=1.0` (~450 ms, `ease_out_quint`).
+    let drag_budget = (450 * MIN_TICK_UNIT).min(remaining);
+    let drag_frames = split_beat_frame_ticks(drag_budget, sched.frame_ticks);
+    let start_drag = p0
+        .or(cur_ptr)
+        .unwrap_or_else(|| viewport_center_physical(&metrics, scale));
+    let end_drag = p1.unwrap_or(start_drag);
+    let n_drag = drag_frames.len();
+    for (fi, &fticks) in drag_frames.iter().enumerate() {
+        let t = (fi + 1) as f64 / n_drag as f64;
+        let e = ease_out_quint_f64(t);
+        state.sketch_hover_point = Some([
+            min[0] + (max[0] - min[0]) * e,
+            min[1] + (max[1] - min[1]) * e,
+        ]);
+        state.bump_sketch_revision();
+        let e_f32 = e as f32;
+        let ptr = SyntheticPointer {
+            x: start_drag[0] + (end_drag[0] - start_drag[0]) * e_f32,
+            y: start_drag[1] + (end_drag[1] - start_drag[1]) * e_f32,
+            click_progress: None,
+        };
+        let rgba = renderer.render_frame(state, true, Some(ptr))?;
+        on_frame(rgba, fticks, state, ptr)?;
+        spent_ticks = spent_ticks.saturating_add(fticks);
+        remaining = remaining.saturating_sub(fticks);
+    }
+    cur_ptr = Some(end_drag);
+
+    // 4. Click ripple at p1 and clear preview anchor/hover before `SketchDrawRect` commit.
+    if let Some(p1_pos) = p1 {
+        let end_click_ticks = (180 * MIN_TICK_UNIT).min(remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            p1_pos,
+            end_click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(c);
+        cur_ptr = Some(p1_pos);
+    }
+
+    state.sketch_draw_anchor = None;
+    state.sketch_hover_point = None;
+    state.bump_sketch_revision();
+
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+pub(super) fn resolve_step_pointer_pos(
+    renderer: &PersistentStudioRenderer,
+    state: &StudioState,
+    phys_w: u32,
+    phys_h: u32,
+    scale: f32,
+    semantic_id: &str,
+) -> Option<[f32; 2]> {
+    if let Some([x, y, w, h]) = renderer.element_rect_physical(semantic_id) {
+        return Some([x + w * 0.5, y + h * 0.5]);
+    }
+    let tree = compute_ui_tree(state, (0, 0), (phys_w.max(1), phys_h.max(1)), scale);
+    resolve_pointer_from_ui_tree(&tree, semantic_id, None).map(|p| [p.x, p.y])
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn viewport_center_physical(metrics: &LayoutMetrics, scale: f32) -> [f32; 2] {
+    let [vx, vy, vw, vh] = metrics.viewport_rect;
+    [
+        ((vx as f32) + (vw as f32) * 0.5) * scale,
+        ((vy as f32) + (vh as f32) * 0.5) * scale,
+    ]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn recommended_glide_ms(dist_logical: f32) -> u64 {
+    if !dist_logical.is_finite() || dist_logical < 2.0 {
+        return 0;
+    }
+    (220.0 + 10.0 * dist_logical.sqrt())
+        .clamp(250.0, 550.0)
+        .round() as u64
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn effective_glide_ticks(
+    sched: StepSchedule,
+    configured_glide_ms: u64,
+    dist_logical: f32,
+) -> u64 {
+    if configured_glide_ms == 0 {
+        return 0;
+    }
+    let travel_ms = recommended_glide_ms(dist_logical);
+    let target_ms = if travel_ms > 0 {
+        configured_glide_ms.max(travel_ms.saturating_add(GLIDE_HOVER_SETTLE_MS))
+    } else {
+        configured_glide_ms
+    };
+    let target_ticks = target_ms.saturating_mul(MIN_TICK_UNIT);
+    let min_hold_ticks = sched.frame_ticks.min(sched.total_ticks);
+    let max_glide_ticks = sched
+        .glide_ticks
+        .saturating_add(sched.hold_ticks.saturating_sub(min_hold_ticks));
+    target_ticks.min(max_glide_ticks)
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn split_glide_travel_and_settle_ticks(
+    total_glide_ticks: u64,
+    frame_ticks: u64,
+) -> (u64, u64) {
+    if total_glide_ticks < MIN_TICK_UNIT {
+        return (0, 0);
+    }
+    if total_glide_ticks > GLIDE_HOVER_SETTLE_TICKS.saturating_add(frame_ticks) {
+        (
+            total_glide_ticks - GLIDE_HOVER_SETTLE_TICKS,
+            GLIDE_HOVER_SETTLE_TICKS,
+        )
+    } else {
+        (total_glide_ticks, 0)
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn ease_out_quint(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(5)
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn ease_out_quint_f64(t: f64) -> f64 {
+    let u = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(5)
+}
+
+#[cfg(feature = "video-export")]
+pub(super) fn ease_in_out_cubic_f64(t: f64) -> f64 {
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+    }
+}
+
+#[cfg(feature = "video-export")]
+pub(super) fn camera_changed(a: &OrbitCamera, b: &OrbitCamera) -> bool {
+    let eye_sq = (a.eye[0] - b.eye[0]).powi(2)
+        + (a.eye[1] - b.eye[1]).powi(2)
+        + (a.eye[2] - b.eye[2]).powi(2);
+    let target_sq = (a.target[0] - b.target[0]).powi(2)
+        + (a.target[1] - b.target[1]).powi(2)
+        + (a.target[2] - b.target[2]).powi(2);
+    eye_sq > 1e-8 || target_sq > 1e-8 || (a.fov_y - b.fov_y).abs() > 1e-4
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn norm3(v: [f64; 3]) -> f64 {
+    dot3(v, v).sqrt()
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = norm3(v);
+    if len.is_finite() && len > 1e-12 {
+        scale3(v, 1.0 / len)
+    } else {
+        fallback
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn slerp_unit3(u: [f64; 3], v: [f64; 3], t: f64, preferred_up: [f64; 3]) -> [f64; 3] {
+    let dot = dot3(u, v).clamp(-1.0, 1.0);
+    if dot > 0.999_999 {
+        return normalize_or(add3(scale3(u, 1.0 - t), scale3(v, t)), u);
+    }
+    if dot < -0.999_999 {
+        let mut ortho = cross3(u, preferred_up);
+        if norm3(ortho) <= 1e-6 {
+            let alt = if u[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            ortho = cross3(u, alt);
+        }
+        let ortho_unit = normalize_or(ortho, [0.0, 1.0, 0.0]);
+        let angle = std::f64::consts::PI * t;
+        return normalize_or(
+            add3(scale3(u, angle.cos()), scale3(ortho_unit, angle.sin())),
+            u,
+        );
+    }
+    let theta = dot.acos();
+    let sin_theta = theta.sin();
+    let w0 = ((1.0 - t) * theta).sin() / sin_theta;
+    let w1 = (t * theta).sin() / sin_theta;
+    normalize_or(add3(scale3(u, w0), scale3(v, w1)), u)
+}
+
+/// Smoothly interpolates `target` linearly, `(dir, dist)` via spherical slerp, and `fov_y` linearly.
+#[cfg(any(test, feature = "video-export"))]
+pub(super) fn interpolate_camera_spherical(
+    a: &OrbitCamera,
+    b: &OrbitCamera,
+    t: f64,
+) -> OrbitCamera {
+    let u = t.clamp(0.0, 1.0);
+    let target = [
+        a.target[0] + (b.target[0] - a.target[0]) * u,
+        a.target[1] + (b.target[1] - a.target[1]) * u,
+        a.target[2] + (b.target[2] - a.target[2]) * u,
+    ];
+    let va = sub3(a.eye, a.target);
+    let vb = sub3(b.eye, b.target);
+    let dist_a = norm3(va).max(1e-9);
+    let dist_b = norm3(vb).max(1e-9);
+    let dir_a = normalize_or(va, [1.0, 0.0, 0.0]);
+    let dir_b = normalize_or(vb, [1.0, 0.0, 0.0]);
+    let up_a = normalize_or(a.up, [0.0, 0.0, 1.0]);
+    let up_b = normalize_or(b.up, [0.0, 0.0, 1.0]);
+
+    let dir = slerp_unit3(dir_a, dir_b, u, up_a);
+    let dist = dist_a + (dist_b - dist_a) * u;
+    let eye = add3(target, scale3(dir, dist));
+    let up = slerp_unit3(up_a, up_b, u, [0.0, 0.0, 1.0]);
+    let fov_y = a.fov_y + (b.fov_y - a.fov_y) * u;
+    let ortho_half_height = a.ortho_half_height + (b.ortho_half_height - a.ortho_half_height) * u;
+    let near = a.near + (b.near - a.near) * u;
+    let far = a.far + (b.far - a.far) * u;
+
+    let mut out = if u < 0.5 { *a } else { *b };
+    out.eye = eye;
+    out.target = target;
+    out.up = up;
+    out.fov_y = fov_y;
+    out.ortho_half_height = ortho_half_height;
+    out.near = near;
+    out.far = far;
+    out
+}

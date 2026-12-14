@@ -1,0 +1,1396 @@
+//! Ground grid, body edges, 2D/3D overlays, viewcube, triad, and colorbar drawing.
+
+use std::collections::BTreeSet;
+
+use cadr::brep::EdgeId;
+
+use crate::bitmap_font::{legacy_scale_to_font_px, measure_orlo_mono, rasterize_orlo_mono_pixels};
+use crate::camera::{ProjectionMode, add3, dot3, mul_mat4_vec4, norm3, scale3, sub3};
+use crate::overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
+use crate::pbr::ground_plane_shadow_attenuation;
+use crate::scene::{
+    CadScene, FeaPlotMode, FeaPostConfig, ScalarColorbar, SceneBody, ShadingMode, colormap_fos,
+    fea_colormap_srgb,
+};
+use crate::section::SectionPlane;
+use crate::theme::{ThemeMode, ThemePalette, srgb_to_linear};
+
+use super::framebuffer::{
+    AaLineArgs, DepthTestMode, EdgeDrawOpts, FrameBuffer, clamp_inclusive_pixel_bounds,
+};
+use super::mesh::smoothstep_f32;
+
+pub(super) fn rasterize_ground_grid(
+    scene: &CadScene,
+    palette: &ThemePalette,
+    vp: &[[f64; 4]; 4],
+    aspect: f64,
+    key_dir: [f64; 3],
+    fb: &mut FrameBuffer,
+) {
+    let dist = norm3(sub3(scene.camera.target, scene.camera.eye)).max(1.0);
+    let step_exp = (dist * 0.12).log10().floor();
+    let minor_step = 10.0_f64.powf(step_exp).max(1.0);
+    let major_step = minor_step * 5.0;
+    let fade_radius = dist * 4.5;
+    let cast_shadow = scene.enable_ground_shadow || scene.shading == ShadingMode::RealisticPbr;
+    let scene_bounds = if cast_shadow {
+        scene.bounding_box()
+    } else {
+        None
+    };
+
+    let minor_lin = srgb_to_linear([
+        palette.grid_minor[0],
+        palette.grid_minor[1],
+        palette.grid_minor[2],
+    ]);
+    let major_lin = srgb_to_linear([
+        palette.grid_major[0],
+        palette.grid_major[1],
+        palette.grid_major[2],
+    ]);
+
+    for py in 0..fb.sh {
+        let ndc_y = 1.0 - 2.0 * (((py as f64) + 0.5) / (fb.sh as f64));
+        for px in 0..fb.sw {
+            let ndc_x = 2.0 * (((px as f64) + 0.5) / (fb.sw as f64)) - 1.0;
+            let (ray_o, ray_d) = scene.camera.screen_ray(ndc_x, ndc_y, aspect);
+            if ray_d[2].abs() <= 1e-6 {
+                continue;
+            }
+            let t = -ray_o[2] / ray_d[2];
+            if t <= 0.0 || t > fade_radius * 3.0 {
+                continue;
+            }
+            let hit = add3(ray_o, scale3(ray_d, t));
+            let r_dist = (hit[0] - scene.camera.target[0]).hypot(hit[1] - scene.camera.target[1]);
+            if r_dist > fade_radius {
+                continue;
+            }
+            let clip = mul_mat4_vec4(vp, [hit[0], hit[1], 0.0, 1.0]);
+            if clip[3] <= 1e-6 {
+                continue;
+            }
+            let z_grid = (clip[2] / clip[3]) as f32;
+            let idx = py * fb.sw + px;
+            if !(0.0..=1.0).contains(&z_grid) || z_grid > fb.depth[idx] {
+                continue;
+            }
+
+            if cast_shadow {
+                let att = ground_plane_shadow_attenuation(hit, 0.0, key_dir, scene_bounds);
+                if att < 0.999 {
+                    fb.blend_pixel(px, py, [0.0, 0.0, 0.0], (1.0 - att) * 0.55);
+                }
+            }
+            if !scene.show_grid {
+                continue;
+            }
+
+            let norm_d = ((r_dist / fade_radius).clamp(0.0, 1.0)) as f32;
+            let exp_fade =
+                (-2.8_f32 * norm_d * norm_d).exp() * (1.0 - smoothstep_f32(0.72, 1.0, norm_d));
+            let ray_len = norm3(ray_d).max(1e-12);
+            let horizon_fade = smoothstep_f32(0.02, 0.22, (ray_d[2].abs() / ray_len) as f32);
+            let dist_fade = exp_fade * horizon_fade;
+            let line_tol = (t * 0.0022).max(minor_step * 0.012);
+
+            let dx_major = (hit[0] / major_step).fract().abs();
+            let dy_major = (hit[1] / major_step).fract().abs();
+            let d_major = dx_major
+                .min(1.0 - dx_major)
+                .min(dy_major.min(1.0 - dy_major))
+                * major_step;
+
+            if d_major <= line_tol * 1.4 {
+                let cov = (1.0 - d_major / (line_tol * 1.4)).clamp(0.0, 1.0) as f32;
+                fb.blend_pixel(px, py, major_lin, palette.grid_major[3] * cov * dist_fade);
+                continue;
+            }
+
+            let dx_minor = (hit[0] / minor_step).fract().abs();
+            let dy_minor = (hit[1] / minor_step).fract().abs();
+            let d_minor = dx_minor
+                .min(1.0 - dx_minor)
+                .min(dy_minor.min(1.0 - dy_minor))
+                * minor_step;
+            if d_minor <= line_tol {
+                let cov = (1.0 - d_minor / line_tol).clamp(0.0, 1.0) as f32;
+                fb.blend_pixel(px, py, minor_lin, palette.grid_minor[3] * cov * dist_fade);
+            }
+        }
+    }
+}
+
+pub(super) fn draw_corner_triad(scene: &CadScene, fb: &mut FrameBuffer) {
+    let ss = fb.ss;
+    let logical_w = (fb.sw as f32) / ss;
+    let logical_h = (fb.sh as f32) / ss;
+    if logical_w < 96.0 || logical_h < 96.0 {
+        return;
+    }
+
+    let origin = [46.0_f32, logical_h - 46.0];
+    let axis_len_px = 28.0_f32;
+    let (s, u, f) = scene.camera.basis();
+    let (col_x, col_y, col_z, center_col) = match scene.theme {
+        ThemeMode::Dark => (
+            [0.95_f32, 0.28, 0.28, 1.0],
+            [0.24_f32, 0.85, 0.42, 1.0],
+            [0.28_f32, 0.60, 0.98, 1.0],
+            [0.85_f32, 0.88, 0.92, 0.95],
+        ),
+        ThemeMode::Light => (
+            [0.80_f32, 0.14, 0.14, 1.0],
+            [0.08_f32, 0.52, 0.22, 1.0],
+            [0.11_f32, 0.36, 0.82, 1.0],
+            [0.20_f32, 0.25, 0.33, 0.95],
+        ),
+    };
+
+    let raw_axes = [
+        ([1.0_f64, 0.0, 0.0], col_x, "X", false),
+        ([0.0_f64, 1.0, 0.0], col_y, "Y", false),
+        ([0.0_f64, 0.0, 1.0], col_z, "Z", true),
+    ];
+
+    type TriadAxis<'a> = (f64, f32, f32, f32, [f32; 4], &'a str);
+    let mut axes: Vec<TriadAxis<'_>> = Vec::with_capacity(3);
+    for (axis, col, lbl, is_z) in raw_axes {
+        let sx = dot3(axis, s) as f32;
+        let sy = dot3(axis, u) as f32;
+        let dx = sx * axis_len_px;
+        let dy = -sy * axis_len_px;
+        let proj_len = dx.hypot(dy);
+        if is_z && scene.camera.projection == ProjectionMode::Orthographic && proj_len < 4.0 {
+            continue;
+        }
+        let depth = dot3(axis, scale3(f, -1.0));
+        axes.push((depth, dx, dy, proj_len, col, lbl));
+    }
+    axes.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    draw_overlay_circle(origin, 2.2, center_col, 1.0, true, fb);
+    for (_, dx, dy, proj_len, col, lbl) in axes {
+        let tip = [origin[0] + dx, origin[1] + dy];
+        fb.draw_aa_line(AaLineArgs {
+            a: [origin[0] * ss, origin[1] * ss],
+            b: [tip[0] * ss, tip[1] * ss],
+            za: None,
+            zb: None,
+            color: col,
+            width: 2.0,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+        let (lx, ly) = if proj_len > 0.5 {
+            let ux = dx / proj_len;
+            let uy = dy / proj_len;
+            (tip[0] + ux * 6.5 - 2.5, tip[1] + uy * 6.5 - 3.5)
+        } else {
+            (origin[0] + 5.0, origin[1] - 11.0)
+        };
+        draw_bitmap_text(lbl, [lx, ly], col, 1.0, fb);
+    }
+}
+
+pub(super) fn draw_body_occluded_edges(
+    scene: &CadScene,
+    palette: &ThemePalette,
+    body: &SceneBody,
+    planes: &[SectionPlane],
+    vp: &[[f64; 4]; 4],
+    fb: &mut FrameBuffer,
+) {
+    let mut edge_selected: BTreeSet<EdgeId> = BTreeSet::new();
+    for &(bid, eid) in &scene.selection.selected_edges {
+        if bid == body.id {
+            edge_selected.insert(eid);
+        }
+    }
+
+    let base_col = match scene.theme {
+        ThemeMode::Dark => palette.rim,
+        ThemeMode::Light => palette.crease,
+    };
+    let hidden_col = [base_col[0], base_col[1], base_col[2], 0.45];
+
+    for edge in body.display_edges() {
+        let is_hov = scene.hover.body_id == Some(body.id) && scene.hover.edge_id == Some(edge.edge);
+        let is_sel = edge_selected.contains(&edge.edge);
+        if !edge.is_sharp || is_hov || is_sel {
+            continue;
+        }
+        let mut dash_offset_px = 0.0_f32;
+        for pair in edge.vertex_indices.windows(2) {
+            let (Some(&a), Some(&b)) = (
+                body.mesh.welded_positions.get(pair[0]),
+                body.mesh.welded_positions.get(pair[1]),
+            ) else {
+                continue;
+            };
+            if let Some(len_px) = draw_3d_clipped_edge(
+                &a,
+                &b,
+                planes,
+                vp,
+                EdgeDrawOpts {
+                    color: hidden_col,
+                    width: 1.0,
+                    dashed: true,
+                    dash_offset_px,
+                    depth_bias: 2.2e-4,
+                    depth_mode: DepthTestMode::OccludedOnly,
+                },
+                fb,
+            ) {
+                dash_offset_px += len_px;
+            }
+        }
+    }
+}
+
+pub(super) fn draw_body_edges(
+    scene: &CadScene,
+    palette: &ThemePalette,
+    body: &SceneBody,
+    planes: &[SectionPlane],
+    vp: &[[f64; 4]; 4],
+    depth_mode: DepthTestMode,
+    fb: &mut FrameBuffer,
+) {
+    let mut edge_selected: BTreeSet<EdgeId> = BTreeSet::new();
+    for &(bid, eid) in &scene.selection.selected_edges {
+        if bid == body.id {
+            edge_selected.insert(eid);
+        }
+    }
+
+    for edge in body.display_edges() {
+        let is_hov = scene.hover.body_id == Some(body.id) && scene.hover.edge_id == Some(edge.edge);
+        let is_sel = edge_selected.contains(&edge.edge);
+
+        if !edge.is_sharp && scene.shading == ShadingMode::HiddenLine && !is_hov && !is_sel {
+            continue;
+        }
+
+        for pair in edge.vertex_indices.windows(2) {
+            let (Some(&a), Some(&b)) = (
+                body.mesh.welded_positions.get(pair[0]),
+                body.mesh.welded_positions.get(pair[1]),
+            ) else {
+                continue;
+            };
+            if is_sel {
+                let _ = draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    EdgeDrawOpts {
+                        color: palette.select,
+                        width: 2.6,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 3e-4,
+                        depth_mode,
+                    },
+                    fb,
+                );
+            } else if is_hov {
+                let _ = draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    EdgeDrawOpts {
+                        color: palette.hover,
+                        width: 2.4,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 3e-4,
+                        depth_mode,
+                    },
+                    fb,
+                );
+            } else if edge.is_sharp {
+                if scene.theme == ThemeMode::Dark && scene.shading == ShadingMode::ShadedWithEdges {
+                    let rim = [palette.rim[0], palette.rim[1], palette.rim[2], 0.45];
+                    let _ = draw_3d_clipped_edge(
+                        &a,
+                        &b,
+                        planes,
+                        vp,
+                        EdgeDrawOpts {
+                            color: rim,
+                            width: 2.1,
+                            dashed: false,
+                            dash_offset_px: 0.0,
+                            depth_bias: 1.6e-4,
+                            depth_mode,
+                        },
+                        fb,
+                    );
+                }
+                let crease_col = if scene.theme == ThemeMode::Dark
+                    && matches!(
+                        scene.shading,
+                        ShadingMode::HiddenLine | ShadingMode::Wireframe
+                    ) {
+                    palette.rim
+                } else {
+                    palette.crease
+                };
+                let _ = draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    EdgeDrawOpts {
+                        color: crease_col,
+                        width: 1.35,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 2.2e-4,
+                        depth_mode,
+                    },
+                    fb,
+                );
+            } else {
+                let tan_alpha = if scene.shading == ShadingMode::Wireframe {
+                    0.85
+                } else {
+                    0.28
+                };
+                let tan_col = [
+                    palette.tangent[0],
+                    palette.tangent[1],
+                    palette.tangent[2],
+                    tan_alpha,
+                ];
+                let _ = draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    EdgeDrawOpts {
+                        color: tan_col,
+                        width: 0.9,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 1.5e-4,
+                        depth_mode,
+                    },
+                    fb,
+                );
+            }
+        }
+    }
+
+    // Bright magenta free-boundary edges on open surfaces.
+    for &(a, b) in &body.open_boundary_edges {
+        let _ = draw_3d_clipped_edge(
+            &a,
+            &b,
+            planes,
+            vp,
+            EdgeDrawOpts {
+                color: palette.free_boundary,
+                width: 2.2,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 3.2e-4,
+                depth_mode,
+            },
+            fb,
+        );
+    }
+}
+
+pub(super) fn draw_3d_clipped_edge(
+    a_in: &[f64; 3],
+    b_in: &[f64; 3],
+    planes: &[SectionPlane],
+    vp: &[[f64; 4]; 4],
+    opts: EdgeDrawOpts,
+    fb: &mut FrameBuffer,
+) -> Option<f32> {
+    let mut a = *a_in;
+    let mut b = *b_in;
+    for plane in planes {
+        if !plane.enabled {
+            continue;
+        }
+        let da = plane.signed_distance(a);
+        let db = plane.signed_distance(b);
+        if (da > 1e-9 && db >= -1e-12) || (db > 1e-9 && da >= -1e-12) {
+            return None;
+        }
+        if da > 1e-9 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            a = add3(a, scale3(sub3(b, a), t));
+        } else if db > 1e-9 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            b = add3(a, scale3(sub3(b, a), t));
+        }
+    }
+
+    let mut ca = mul_mat4_vec4(vp, [a[0], a[1], a[2], 1.0]);
+    let mut cb = mul_mat4_vec4(vp, [b[0], b[1], b[2], 1.0]);
+    for pass in 0..2 {
+        let (da, db) = if pass == 0 {
+            (ca[3] - 1e-5, cb[3] - 1e-5)
+        } else {
+            (ca[2], cb[2])
+        };
+        if da < 0.0 && db < 0.0 {
+            return None;
+        }
+        if da < 0.0 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            ca = lerp4(ca, cb, t);
+        } else if db < 0.0 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            cb = lerp4(ca, cb, t);
+        }
+    }
+    if ca[3] < 1e-5 || cb[3] < 1e-5 {
+        return None;
+    }
+
+    let sw_f = fb.sw as f64;
+    let sh_f = fb.sh as f64;
+    let sx0 = ((ca[0] / ca[3] + 1.0) * 0.5 * sw_f) as f32;
+    let sy0 = ((1.0 - ca[1] / ca[3]) * 0.5 * sh_f) as f32;
+    let sx1 = ((cb[0] / cb[3] + 1.0) * 0.5 * sw_f) as f32;
+    let sy1 = ((1.0 - cb[1] / cb[3]) * 0.5 * sh_f) as f32;
+    let seg_len_px = (sx1 - sx0).hypot(sy1 - sy0) / fb.ss;
+    let use_depth = !matches!(opts.depth_mode, DepthTestMode::None);
+
+    fb.draw_aa_line(AaLineArgs {
+        a: [sx0, sy0],
+        b: [sx1, sy1],
+        za: use_depth.then_some((ca[2] / ca[3]) as f32),
+        zb: use_depth.then_some((cb[2] / cb[3]) as f32),
+        color: opts.color,
+        width: opts.width,
+        dashed: opts.dashed,
+        dash_offset_px: opts.dash_offset_px,
+        depth_bias: opts.depth_bias,
+        depth_mode: opts.depth_mode,
+    });
+    Some(seg_len_px)
+}
+
+#[inline]
+fn lerp4(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    [
+        a[0] + t * (b[0] - a[0]),
+        a[1] + t * (b[1] - a[1]),
+        a[2] + t * (b[2] - a[2]),
+        a[3] + t * (b[3] - a[3]),
+    ]
+}
+
+pub(super) fn draw_overlay_scene(overlay: &OverlayScene, theme: ThemeMode, fb: &mut FrameBuffer) {
+    let ss = fb.ss;
+    for prim in &overlay.primitives {
+        match prim {
+            OverlayPrimitive::PolygonFill {
+                outer,
+                holes,
+                color,
+            } => {
+                draw_overlay_polygon(outer, holes, *color, fb);
+            }
+            OverlayPrimitive::Line {
+                start,
+                end,
+                color,
+                width,
+                dashed,
+            } => {
+                fb.draw_aa_line(AaLineArgs {
+                    a: [start[0] * ss, start[1] * ss],
+                    b: [end[0] * ss, end[1] * ss],
+                    za: None,
+                    zb: None,
+                    color: *color,
+                    width: *width,
+                    dashed: *dashed,
+                    dash_offset_px: 0.0,
+                    depth_bias: 0.0,
+                    depth_mode: DepthTestMode::None,
+                });
+            }
+            OverlayPrimitive::Polyline {
+                points,
+                closed,
+                color,
+                width,
+                dashed,
+            } => {
+                let mut dash_offset_px = 0.0_f32;
+                for pair in points.windows(2) {
+                    fb.draw_aa_line(AaLineArgs {
+                        a: [pair[0][0] * ss, pair[0][1] * ss],
+                        b: [pair[1][0] * ss, pair[1][1] * ss],
+                        za: None,
+                        zb: None,
+                        color: *color,
+                        width: *width,
+                        dashed: *dashed,
+                        dash_offset_px,
+                        depth_bias: 0.0,
+                        depth_mode: DepthTestMode::None,
+                    });
+                    dash_offset_px += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                }
+                if *closed
+                    && points.len() >= 2
+                    && let (Some(&first), Some(&last)) = (points.first(), points.last())
+                {
+                    fb.draw_aa_line(AaLineArgs {
+                        a: [last[0] * ss, last[1] * ss],
+                        b: [first[0] * ss, first[1] * ss],
+                        za: None,
+                        zb: None,
+                        color: *color,
+                        width: *width,
+                        dashed: *dashed,
+                        dash_offset_px,
+                        depth_bias: 0.0,
+                        depth_mode: DepthTestMode::None,
+                    });
+                }
+            }
+            OverlayPrimitive::Circle {
+                center,
+                radius,
+                color,
+                width,
+                filled,
+            } => {
+                draw_overlay_circle(*center, *radius, *color, *width, *filled, fb);
+            }
+            OverlayPrimitive::DimensionCallout {
+                anchor_a,
+                anchor_b,
+                text_pos,
+                label,
+                color,
+            } => {
+                fb.draw_aa_line(AaLineArgs {
+                    a: [anchor_a[0] * ss, anchor_a[1] * ss],
+                    b: [anchor_b[0] * ss, anchor_b[1] * ss],
+                    za: None,
+                    zb: None,
+                    color: *color,
+                    width: 1.25,
+                    dashed: true,
+                    dash_offset_px: 0.0,
+                    depth_bias: 0.0,
+                    depth_mode: DepthTestMode::None,
+                });
+                let hud_scale = if (fb.sh as f32 / fb.ss.max(1.0)) >= 1200.0 {
+                    2.0
+                } else {
+                    1.0
+                };
+                draw_callout_pill_text(label, *text_pos, *color, 13.0 * hud_scale, theme, fb);
+            }
+            OverlayPrimitive::TriadGizmo {
+                origin,
+                x_tip,
+                y_tip,
+                z_tip,
+            } => {
+                let axes = [
+                    (*x_tip, [0.95_f32, 0.25, 0.25, 1.0], "X"),
+                    (*y_tip, [0.22_f32, 0.85, 0.40, 1.0], "Y"),
+                    (*z_tip, [0.25_f32, 0.58, 0.98, 1.0], "Z"),
+                ];
+                for (tip, col, lbl) in axes {
+                    fb.draw_aa_line(AaLineArgs {
+                        a: [origin[0] * ss, origin[1] * ss],
+                        b: [tip[0] * ss, tip[1] * ss],
+                        za: None,
+                        zb: None,
+                        color: col,
+                        width: 2.0,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 0.0,
+                        depth_mode: DepthTestMode::None,
+                    });
+                    draw_bitmap_text(lbl, [tip[0] + 4.0, tip[1] - 4.0], col, 1.0, fb);
+                }
+            }
+            OverlayPrimitive::Badge {
+                pos,
+                kind,
+                color,
+                compact,
+            } => {
+                draw_badge(*pos, *kind, *color, *compact, fb);
+            }
+        }
+    }
+}
+
+pub(super) fn draw_overlay_polygon(
+    outer: &[[f32; 2]],
+    holes: &[Vec<[f32; 2]>],
+    color: [f32; 4],
+    fb: &mut FrameBuffer,
+) {
+    if outer.len() < 3 || color[3] <= 0.0 {
+        return;
+    }
+    let ss = fb.ss;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &[x, y] in outer.iter().chain(holes.iter().flatten()) {
+        min_x = min_x.min(x * ss);
+        max_x = max_x.max(x * ss);
+        min_y = min_y.min(y * ss);
+        max_y = max_y.max(y * ss);
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return;
+    }
+
+    let Some((x0, x1)) = clamp_inclusive_pixel_bounds(min_x, max_x, fb.sw) else {
+        return;
+    };
+    let Some((y0, y1)) = clamp_inclusive_pixel_bounds(min_y, max_y, fb.sh) else {
+        return;
+    };
+
+    let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
+    let alpha = color[3].clamp(0.0, 1.0);
+
+    for py in y0..=y1 {
+        let fy = ((py as f32) + 0.5) / ss;
+        for px in x0..=x1 {
+            let fx = ((px as f32) + 0.5) / ss;
+            if point_in_polygon_even_odd_f32([fx, fy], outer, holes) {
+                fb.blend_pixel(px, py, col_lin, alpha);
+            }
+        }
+    }
+}
+
+fn point_in_polygon_even_odd_f32(
+    pt: [f32; 2],
+    outer: &[[f32; 2]],
+    holes: &[Vec<[f32; 2]>],
+) -> bool {
+    let mut crossings = count_ray_crossings_2d_f32(pt, outer);
+    for hole in holes {
+        if hole.len() >= 3 {
+            crossings += count_ray_crossings_2d_f32(pt, hole);
+        }
+    }
+    (crossings & 1) == 1
+}
+
+#[inline]
+fn point_in_poly_2d_f32(pt: [f32; 2], ring: &[[f32; 2]]) -> bool {
+    (count_ray_crossings_2d_f32(pt, ring) & 1) == 1
+}
+
+fn count_ray_crossings_2d_f32(pt: [f32; 2], ring: &[[f32; 2]]) -> usize {
+    let n = ring.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut crossings = 0usize;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if (a[1] > pt[1]) != (b[1] > pt[1]) {
+            let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_int {
+                crossings += 1;
+            }
+        }
+    }
+    crossings
+}
+
+pub(super) fn draw_overlay_circle(
+    center: [f32; 2],
+    radius: f32,
+    color: [f32; 4],
+    width: f32,
+    filled: bool,
+    fb: &mut FrameBuffer,
+) {
+    let ss = fb.ss;
+    let cx = center[0] * ss;
+    let cy = center[1] * ss;
+    let r = radius * ss;
+    let half_w = (0.5 * width * ss).max(0.5);
+    let pad = r + half_w + 1.5;
+
+    let Some((x0, x1)) = clamp_inclusive_pixel_bounds(cx - pad, cx + pad, fb.sw) else {
+        return;
+    };
+    let Some((y0, y1)) = clamp_inclusive_pixel_bounds(cy - pad, cy + pad, fb.sh) else {
+        return;
+    };
+
+    let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
+    let base_a = color[3].clamp(0.0, 1.0);
+    for py in y0..=y1 {
+        let fy = (py as f32) + 0.5;
+        for px in x0..=x1 {
+            let fx = (px as f32) + 0.5;
+            let d = (fx - cx).hypot(fy - cy);
+            let cov = if filled {
+                (r + 0.65 - d).clamp(0.0, 1.0)
+            } else {
+                (half_w + 0.65 - (d - r).abs()).clamp(0.0, 1.0)
+            };
+            if cov > 0.0 {
+                fb.blend_pixel(px, py, col_lin, base_a * cov);
+            }
+        }
+    }
+}
+
+fn draw_badge(
+    pos: [f32; 2],
+    _kind: BadgeKind,
+    color: [f32; 4],
+    compact: bool,
+    fb: &mut FrameBuffer,
+) {
+    let hud_scale = if (fb.sh as f32 / fb.ss.max(1.0)) >= 1200.0 {
+        2.0
+    } else {
+        1.0
+    };
+    let r = (if compact { 3.0 } else { 4.2 }) * hud_scale;
+    draw_overlay_circle(pos, r, [0.08, 0.10, 0.14, 0.85], 1.0 * hud_scale, true, fb);
+    draw_overlay_circle(pos, r, color, 1.4 * hud_scale, false, fb);
+}
+
+pub(super) fn draw_viewcube(scene: &CadScene, fb: &mut FrameBuffer) {
+    let ss = fb.ss;
+    let size = 76.0_f32;
+    let margin = 12.0_f32;
+    let logical_w = (fb.sw as f32) / ss;
+    if logical_w < size + margin * 2.0 {
+        return;
+    }
+
+    let cx = (logical_w - margin - size * 0.5) * ss;
+    let cy = (margin + size * 0.5) * ss;
+    let cube_half = 0.28 * size * ss;
+
+    let (s, u, f) = scene.camera.basis();
+    let corners_3d = [
+        [-1.0_f64, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+    let proj_corner = |c: [f64; 3]| -> [f32; 3] {
+        let sx = dot3(c, s) as f32;
+        let sy = dot3(c, u) as f32;
+        let sz = dot3(c, f) as f32;
+        [cx + sx * cube_half, cy - sy * cube_half, sz]
+    };
+    let pts: [[f32; 3]; 8] = corners_3d.map(proj_corner);
+
+    let faces: [([usize; 4], [f64; 3], &str); 6] = [
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], "F"),
+        ([2, 3, 7, 6], [0.0, 1.0, 0.0], "B"),
+        ([3, 0, 4, 7], [-1.0, 0.0, 0.0], "L"),
+        ([1, 2, 6, 5], [1.0, 0.0, 0.0], "R"),
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0], "T"),
+        ([3, 2, 1, 0], [0.0, 0.0, -1.0], "D"),
+    ];
+
+    let mut visible_faces: Vec<(f64, [usize; 4], &str)> = faces
+        .into_iter()
+        .filter_map(|(idxs, normal, lbl)| {
+            let facing = dot3(normal, scale3(f, -1.0));
+            (facing > 0.02).then_some((facing, idxs, lbl))
+        })
+        .collect();
+    visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let (base_fill, border_col, text_col) = crate::theme::viewcube_colors(scene.theme);
+    let vc_x0 = logical_w - margin - size;
+    let vc_x1 = logical_w - margin;
+    let vc_y0 = margin;
+    let vc_y1 = margin + size;
+
+    for (facing, idxs, lbl) in visible_faces {
+        let quad = [
+            [pts[idxs[0]][0], pts[idxs[0]][1]],
+            [pts[idxs[1]][0], pts[idxs[1]][1]],
+            [pts[idxs[2]][0], pts[idxs[2]][1]],
+            [pts[idxs[3]][0], pts[idxs[3]][1]],
+        ];
+        let shade = 0.72 + 0.28 * (facing as f32);
+        let fill_lin = srgb_to_linear([
+            base_fill[0] * shade,
+            base_fill[1] * shade,
+            base_fill[2] * shade,
+        ]);
+        fill_screen_quad(&quad, fill_lin, 0.92, fb);
+        for k in 0..4 {
+            fb.draw_aa_line(AaLineArgs {
+                a: quad[k],
+                b: quad[(k + 1) % 4],
+                za: None,
+                zb: None,
+                color: border_col,
+                width: 1.0,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 0.0,
+                depth_mode: DepthTestMode::None,
+            });
+        }
+        if facing > 0.25 {
+            let quad_log = quad.map(|p| [p[0] / ss, p[1] / ss]);
+            let q_cx = 0.25 * (quad_log[0][0] + quad_log[1][0] + quad_log[2][0] + quad_log[3][0]);
+            let q_cy = 0.25 * (quad_log[0][1] + quad_log[1][1] + quad_log[2][1] + quad_log[3][1]);
+            let f_min_x = quad_log.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let f_max_x = quad_log
+                .iter()
+                .map(|p| p[0])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let f_min_y = quad_log.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let f_max_y = quad_log
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+
+            let font_px = 14.0_f32;
+            let (glyph_w, line_h) = crate::bitmap_font::measure_orlo_mono(lbl, font_px);
+            let glyph_h = (font_px * 0.72).max(7.0);
+            let face_margin = 1.5_f32;
+            let min_gx = f_min_x + face_margin;
+            let max_gx = f_max_x - glyph_w - face_margin;
+            let min_gy = f_min_y + face_margin;
+            let max_gy = f_max_y - glyph_h - face_margin;
+            if min_gx <= max_gx && min_gy <= max_gy {
+                let gx = (q_cx - 0.5 * glyph_w)
+                    .clamp(min_gx, max_gx)
+                    .clamp(vc_x0 + 1.0, vc_x1 - glyph_w - 1.0);
+                let gy = (q_cy - 0.5 * glyph_h)
+                    .clamp(min_gy, max_gy)
+                    .clamp(vc_y0 + 1.0, vc_y1 - glyph_h - 1.0);
+                let padded_corners = [
+                    [gx - 1.0, gy - 1.0],
+                    [gx + glyph_w + 1.0, gy - 1.0],
+                    [gx + glyph_w + 1.0, gy + glyph_h + 1.0],
+                    [gx - 1.0, gy + glyph_h + 1.0],
+                ];
+                if padded_corners
+                    .iter()
+                    .all(|&pt| point_in_poly_2d_f32(pt, &quad_log))
+                {
+                    let draw_y = gy - (line_h - glyph_h) * 0.35;
+                    draw_orlo_text_px(lbl, [gx.round(), draw_y.round()], text_col, font_px, fb);
+                }
+            }
+        }
+    }
+}
+
+fn fill_screen_quad(quad: &[[f32; 2]; 4], col_lin: [f32; 3], alpha: f32, fb: &mut FrameBuffer) {
+    let min_xf = quad.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let max_xf = quad.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    let min_yf = quad.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let max_yf = quad.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let Some((min_x, max_x)) = clamp_inclusive_pixel_bounds(min_xf, max_xf, fb.sw) else {
+        return;
+    };
+    let Some((min_y, max_y)) = clamp_inclusive_pixel_bounds(min_yf, max_yf, fb.sh) else {
+        return;
+    };
+
+    for py in min_y..=max_y {
+        let fy = (py as f32) + 0.5;
+        for px in min_x..=max_x {
+            let fx = (px as f32) + 0.5;
+            if point_in_poly_2d_f32([fx, fy], quad) {
+                fb.blend_pixel(px, py, col_lin, alpha);
+            }
+        }
+    }
+}
+
+pub(super) fn bitmap_text_width(text: &str, scale: f32) -> f32 {
+    measure_orlo_mono(text, legacy_scale_to_font_px(scale)).0
+}
+
+/// Draws a theme-aware rounded backdrop pill with a `1px` border behind floating 3D
+/// callout labels so text meets WCAG AA contrast in both Dark and Light modes.
+fn draw_callout_pill_text(
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    font_size_px: f32,
+    theme: ThemeMode,
+    fb: &mut FrameBuffer,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let (txt_w, txt_h) = measure_orlo_mono(text, font_size_px);
+    let pad_x = (0.55 * font_size_px).max(6.0);
+    let pad_y = (0.32 * font_size_px).max(4.0);
+    let radius = (0.35 * font_size_px).max(4.0);
+    let x0 = pos_px[0] - pad_x;
+    let y0 = pos_px[1] - pad_y;
+    let x1 = pos_px[0] + txt_w + pad_x;
+    let y1 = pos_px[1] + txt_h + pad_y;
+
+    let (pill_bg, pill_border, text_col) = crate::theme::callout_pill_colors(theme, color);
+    draw_rounded_pill_px(fb, x0, y0, x1, y1, radius, pill_bg, pill_border);
+    draw_orlo_text_px(text, pos_px, text_col, font_size_px, fb);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_pill_px(
+    fb: &mut FrameBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    fill_rgba: [f32; 4],
+    border_rgba: [f32; 4],
+) {
+    let ss = fb.ss;
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let hx = (0.5 * (x1 - x0)).max(1.0);
+    let hy = (0.5 * (y1 - y0)).max(1.0);
+    let r = radius.clamp(0.0, hx.min(hy));
+
+    let ix0 = (((x0 - 1.0) * ss).floor() as isize).max(0) as usize;
+    let ix1 = (((x1 + 1.0) * ss).ceil() as isize)
+        .min(fb.sw as isize)
+        .max(0) as usize;
+    let iy0 = (((y0 - 1.0) * ss).floor() as isize).max(0) as usize;
+    let iy1 = (((y1 + 1.0) * ss).ceil() as isize)
+        .min(fb.sh as isize)
+        .max(0) as usize;
+
+    let fill_lin = srgb_to_linear([fill_rgba[0], fill_rgba[1], fill_rgba[2]]);
+    let fill_a = fill_rgba[3].clamp(0.0, 1.0);
+    let border_lin = srgb_to_linear([border_rgba[0], border_rgba[1], border_rgba[2]]);
+    let border_a = border_rgba[3].clamp(0.0, 1.0);
+
+    for py in iy0..iy1 {
+        let ly = ((py as f32) + 0.5) / ss;
+        for px in ix0..ix1 {
+            let lx = ((px as f32) + 0.5) / ss;
+            let qx = (lx - cx).abs() - (hx - r);
+            let qy = (ly - cy).abs() - (hy - r);
+            let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            if sd > 0.5 {
+                continue;
+            }
+            let outer_cov = (0.5 - sd).clamp(0.0, 1.0);
+            fb.blend_pixel(px, py, fill_lin, fill_a * outer_cov);
+            if sd > -1.25 {
+                let inner_cov = ((sd + 1.25) / 0.5).clamp(0.0, 1.0);
+                let border_cov = outer_cov * inner_cov;
+                if border_cov > 0.0 {
+                    fb.blend_pixel(px, py, border_lin, border_a * border_cov);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn draw_bitmap_text(
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    scale: f32,
+    fb: &mut FrameBuffer,
+) {
+    draw_orlo_text_px(text, pos_px, color, legacy_scale_to_font_px(scale), fb);
+}
+
+fn draw_orlo_text_px(
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    font_size_px: f32,
+    fb: &mut FrameBuffer,
+) {
+    let ss = fb.ss;
+    let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
+    let alpha = color[3].clamp(0.0, 1.0);
+    let sw = fb.sw as i32;
+    let sh = fb.sh as i32;
+    rasterize_orlo_mono_pixels(
+        text,
+        [pos_px[0] * ss, pos_px[1] * ss],
+        font_size_px * ss,
+        |px, py, cov| {
+            if px >= 0 && px < sw && py >= 0 && py < sh {
+                fb.blend_pixel(px as usize, py as usize, col_lin, alpha * cov);
+            }
+        },
+    );
+}
+
+pub(super) fn fill_rect_px(
+    fb: &mut FrameBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: [f32; 4],
+) {
+    let ss = fb.ss;
+    let ix0 = ((x0 * ss).floor() as isize).max(0) as usize;
+    let ix1 = ((x1 * ss).ceil() as isize).min(fb.sw as isize).max(0) as usize;
+    let iy0 = ((y0 * ss).floor() as isize).max(0) as usize;
+    let iy1 = ((y1 * ss).ceil() as isize).min(fb.sh as isize).max(0) as usize;
+    let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
+    let alpha = color[3].clamp(0.0, 1.0);
+    for py in iy0..iy1 {
+        for px in ix0..ix1 {
+            fb.blend_pixel(px, py, col_lin, alpha);
+        }
+    }
+}
+
+pub(super) fn stroke_rect_px(
+    fb: &mut FrameBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: [f32; 4],
+    width: f32,
+) {
+    let ss = fb.ss;
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        fb.draw_aa_line(AaLineArgs {
+            a: [a[0] * ss, a[1] * ss],
+            b: [b[0] * ss, b[1] * ss],
+            za: None,
+            zb: None,
+            color,
+            width,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+    }
+}
+
+pub(super) fn draw_scalar_colorbar(
+    legend: &ScalarColorbar,
+    fea_post: &FeaPostConfig,
+    theme: ThemeMode,
+    has_viewcube: bool,
+    fb: &mut FrameBuffer,
+) {
+    let ss = fb.ss;
+    let logical_w = (fb.sw as f32) / ss;
+    let logical_h = (fb.sh as f32) / ss;
+    let hud_scale = if logical_h >= 1200.0 { 2.0 } else { 1.0 };
+    let Some([x0, y0, x1, y1]) = crate::scene::scalar_colorbar_rect(
+        legend.safety_factor.is_some(),
+        has_viewcube,
+        logical_w,
+        logical_h,
+        hud_scale,
+    ) else {
+        return;
+    };
+
+    let (bg_col, border_col, fg_col, muted_col) = match theme {
+        ThemeMode::Dark => (
+            [0.09_f32, 0.11, 0.14, 0.90],
+            [0.24_f32, 0.28, 0.34, 0.95],
+            [0.92_f32, 0.94, 0.97, 1.0],
+            [0.64_f32, 0.69, 0.76, 1.0],
+        ),
+        ThemeMode::Light => (
+            [0.98_f32, 0.98, 0.99, 0.94],
+            [0.72_f32, 0.76, 0.82, 0.95],
+            [0.10_f32, 0.13, 0.18, 1.0],
+            [0.36_f32, 0.42, 0.50, 1.0],
+        ),
+    };
+
+    fill_rect_px(fb, x0, y0, x1, y1, bg_col);
+    stroke_rect_px(fb, x0, y0, x1, y1, border_col, 1.0 * hud_scale);
+
+    let header = format!("{} ({})", legend.title, legend.unit);
+    draw_orlo_text_px(
+        &header,
+        [x0 + 10.0 * hud_scale, y0 + 9.0 * hud_scale],
+        fg_col,
+        12.0 * hud_scale,
+        fb,
+    );
+
+    let bar_x0 = x0 + 12.0 * hud_scale;
+    let bar_x1 = bar_x0 + 22.0 * hud_scale;
+    let bar_y0 = y0 + 32.0 * hud_scale;
+    let bar_y1 = y1
+        - (if legend.safety_factor.is_some() {
+            42.0
+        } else {
+            16.0
+        }) * hud_scale;
+    let bar_h = (bar_y1 - bar_y0).max(40.0 * hud_scale);
+
+    // Smooth vertical gradient bar.
+    let iy0 = ((bar_y0 * ss).floor() as isize).max(0) as usize;
+    let iy1 = ((bar_y1 * ss).ceil() as isize).min(fb.sh as isize).max(0) as usize;
+    let ix0 = ((bar_x0 * ss).floor() as isize).max(0) as usize;
+    let ix1 = ((bar_x1 * ss).ceil() as isize).min(fb.sw as isize).max(0) as usize;
+    let span_y = (iy1.saturating_sub(iy0)).max(1) as f32;
+    for py in iy0..iy1 {
+        let t = 1.0 - ((py - iy0) as f32) / span_y;
+        let srgb = if fea_post.plot_mode == FeaPlotMode::FactorOfSafety {
+            let val = legend.min_val + t * (legend.max_val - legend.min_val);
+            colormap_fos(f64::from(val), fea_post.fos_threshold)
+        } else {
+            fea_colormap_srgb(t)
+        };
+        let col_lin = srgb_to_linear(srgb);
+        for px in ix0..ix1 {
+            fb.blend_pixel(px, py, col_lin, 1.0);
+        }
+    }
+    stroke_rect_px(
+        fb,
+        bar_x0,
+        bar_y0,
+        bar_x1,
+        bar_y1,
+        border_col,
+        1.0 * hud_scale,
+    );
+
+    // 5 tick marks + numeric values + MAX/MIN badges.
+    for i in 0..=4 {
+        let frac = (i as f32) / 4.0;
+        let ty = bar_y0 + frac * bar_h;
+        let val = legend.max_val - frac * (legend.max_val - legend.min_val);
+        fb.draw_aa_line(AaLineArgs {
+            a: [bar_x1 * ss, ty * ss],
+            b: [(bar_x1 + 4.0 * hud_scale) * ss, ty * ss],
+            za: None,
+            zb: None,
+            color: muted_col,
+            width: 1.0 * hud_scale,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+        let tick_lbl = if i == 0 {
+            format!("{val:.1} MAX")
+        } else if i == 4 {
+            format!("{val:.1} MIN")
+        } else {
+            format!("{val:.1}")
+        };
+        let (max_col, min_col) = crate::theme::colorbar_extremum_colors(theme);
+        let tick_col = if i == 0 {
+            max_col
+        } else if i == 4 {
+            min_col
+        } else {
+            fg_col
+        };
+        draw_orlo_text_px(
+            &tick_lbl,
+            [bar_x1 + 9.0 * hud_scale, ty - 6.0 * hud_scale],
+            tick_col,
+            11.5 * hud_scale,
+            fb,
+        );
+    }
+
+    if let Some(sf) = legend.safety_factor {
+        let badge_y0 = bar_y1 + 10.0 * hud_scale;
+        let badge_y1 = badge_y0 + 24.0 * hud_scale;
+        fill_rect_px(
+            fb,
+            x0 + 8.0 * hud_scale,
+            badge_y0,
+            x1 - 8.0 * hud_scale,
+            badge_y1,
+            [0.10, 0.42, 0.26, 0.85],
+        );
+        stroke_rect_px(
+            fb,
+            x0 + 8.0 * hud_scale,
+            badge_y0,
+            x1 - 8.0 * hud_scale,
+            badge_y1,
+            [0.24, 0.82, 0.52, 0.95],
+            1.0 * hud_scale,
+        );
+        let sf_lbl = format!("SF: {sf:.2} PASS");
+        draw_orlo_text_px(
+            &sf_lbl,
+            [x0 + 16.0 * hud_scale, badge_y0 + 5.0 * hud_scale],
+            [0.86, 0.98, 0.90, 1.0],
+            11.5 * hud_scale,
+            fb,
+        );
+    }
+}
+
+fn clip_segment_to_rect(
+    a: [f32; 2],
+    b: [f32; 2],
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Option<(f32, f32)> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    for (p, q) in [
+        (-dx, a[0] - min_x),
+        (dx, max_x - a[0]),
+        (-dy, a[1] - min_y),
+        (dy, max_y - a[1]),
+    ] {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((t0, t1))
+}
+
+pub(super) fn draw_chain_line(
+    fb: &mut FrameBuffer,
+    a: [f32; 2],
+    b: [f32; 2],
+    color: [f32; 4],
+    width: f32,
+) {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+        return;
+    }
+    let ss = fb.ss;
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let total = dx.hypot(dy);
+    if !total.is_finite() || total < 1e-3 {
+        return;
+    }
+    let vp_w = (fb.sw as f32) / ss.max(1.0);
+    let vp_h = (fb.sh as f32) / ss.max(1.0);
+    let Some((t0, t1)) = clip_segment_to_rect(a, b, -32.0, -32.0, vp_w + 32.0, vp_h + 32.0) else {
+        return;
+    };
+    let clipped_a = [a[0] + dx * t0, a[1] + dy * t0];
+    let clipped_b = [a[0] + dx * t1, a[1] + dy * t1];
+    let cdx = clipped_b[0] - clipped_a[0];
+    let cdy = clipped_b[1] - clipped_a[1];
+    let clipped_total = cdx.hypot(cdy);
+    if !clipped_total.is_finite() || clipped_total < 1e-3 {
+        return;
+    }
+    let ux = cdx / clipped_total;
+    let uy = cdy / clipped_total;
+    let pattern: [(f32, bool); 4] = [(12.0, true), (3.5, false), (2.5, true), (3.5, false)];
+    let mut dist = 0.0_f32;
+    let mut idx = 0usize;
+    while dist < clipped_total {
+        let (seg_len, draw_on) = pattern[idx % pattern.len()];
+        let next = (dist + seg_len).min(clipped_total);
+        if next <= dist {
+            break;
+        }
+        if draw_on {
+            fb.draw_aa_line(AaLineArgs {
+                a: [
+                    (clipped_a[0] + ux * dist) * ss,
+                    (clipped_a[1] + uy * dist) * ss,
+                ],
+                b: [
+                    (clipped_a[0] + ux * next) * ss,
+                    (clipped_a[1] + uy * next) * ss,
+                ],
+                za: None,
+                zb: None,
+                color,
+                width,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 0.0,
+                depth_mode: DepthTestMode::None,
+            });
+        }
+        dist = next;
+        idx += 1;
+    }
+}
+
+pub(super) fn draw_arrowhead(fb: &mut FrameBuffer, tip: [f32; 2], dir: [f32; 2], color: [f32; 4]) {
+    let len = dir[0].hypot(dir[1]);
+    if len < 1e-4 {
+        return;
+    }
+    let ux = dir[0] / len;
+    let uy = dir[1] / len;
+    let px = -uy;
+    let py = ux;
+    let arrow_len = 7.5_f32;
+    let half_w = 2.6_f32;
+    let base = [tip[0] - ux * arrow_len, tip[1] - uy * arrow_len];
+    let p1 = [base[0] + px * half_w, base[1] + py * half_w];
+    let p2 = [base[0] - px * half_w, base[1] - py * half_w];
+    draw_overlay_polygon(&[tip, p1, p2], &[], color, fb);
+}

@@ -1,0 +1,1313 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use calibr::view::OrbitCamera;
+use calibr_axp::{StudioAction, Trajectory};
+
+use super::artifacts::{
+    format_duration_mm_ss_ms, format_script_timestamp, format_srt_timestamp, render_captions_srt,
+    render_voiceover_script, rgba_to_luma,
+};
+use super::choreography::{
+    ease_out_quint, effective_glide_ticks, interpolate_camera_spherical, norm3,
+    recommended_glide_ms, resolve_beat4_settled_pointer, resolve_step_pointer_pos,
+    run_dropdown_select_choreography, run_material_library_choreography,
+    run_sim_face_pick_choreography, run_sketch_rect_drag_choreography,
+    run_sketch_start_choreography, split_glide_travel_and_settle_ticks, sub3,
+};
+use super::compiler::{apply_trajectory_camera, logical_size_from_physical};
+use super::schedule::{
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, GLIDE_HOVER_SETTLE_TICKS, MIN_TICK_UNIT, StepSchedule,
+    build_step_schedules, pace_wpm_ms, split_beat_frame_ticks,
+};
+use super::*;
+use crate::components::CadIcon;
+use crate::state::{
+    OnboardingTutorial, SimCollectorTarget, StudioState, WorkspaceMode, compute_layout,
+    face_anchor_and_normal,
+};
+use crate::studio_renderer::PersistentStudioRenderer;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn verify_non_black_png(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = fs::read(path)?;
+    let decoder = png::Decoder::new(Cursor::new(&bytes));
+    let mut reader = decoder.read_info()?;
+    let buf_len = reader.output_buffer_size().ok_or("PNG buffer overflow")?;
+    let mut pixels = vec![0u8; buf_len];
+    let info = reader.next_frame(&mut pixels)?;
+    let has_non_black = pixels[..info.buffer_size()]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0);
+    assert!(has_non_black, "frame `{}` is solid black", path.display());
+    Ok(())
+}
+
+fn parse_srt_timestamp_ms(ts: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let (hms, ms_str) = ts
+        .split_once(',')
+        .ok_or_else(|| format!("missing ',' in SRT timestamp `{ts}`"))?;
+    if ms_str.len() != 3 {
+        return Err(format!("SRT milliseconds must be 3 digits in `{ts}`").into());
+    }
+    let mut parts = hms.split(':');
+    let hh_str = parts
+        .next()
+        .ok_or_else(|| format!("missing hours in SRT timestamp `{ts}`"))?;
+    let mm_str = parts
+        .next()
+        .ok_or_else(|| format!("missing minutes in SRT timestamp `{ts}`"))?;
+    let ss_str = parts
+        .next()
+        .ok_or_else(|| format!("missing seconds in SRT timestamp `{ts}`"))?;
+    if parts.next().is_some() || hh_str.len() < 2 || mm_str.len() != 2 || ss_str.len() != 2 {
+        return Err(format!("invalid HH:MM:SS format in SRT timestamp `{ts}`").into());
+    }
+    let hh: u64 = hh_str.parse()?;
+    let mm: u64 = mm_str.parse()?;
+    let ss: u64 = ss_str.parse()?;
+    let ms: u64 = ms_str.parse()?;
+    if mm >= 60 || ss >= 60 || ms >= 1_000 {
+        return Err(format!("out-of-range time field in SRT timestamp `{ts}`").into());
+    }
+    Ok((hh * 3_600 + mm * 60 + ss) * 1_000 + ms)
+}
+
+#[test]
+fn logical_size_from_physical_validates_even_and_roundtrip() -> Result<(), String> {
+    assert_eq!(logical_size_from_physical(1280, 720, 1.0)?, (1280, 720));
+    assert_eq!(logical_size_from_physical(2560, 1440, 2.0)?, (1280, 720));
+    assert!(logical_size_from_physical(1281, 720, 1.0).is_err());
+    assert!(logical_size_from_physical(1000, 720, 3.0).is_err());
+    assert!(logical_size_from_physical(1280, 720, 0.0).is_err());
+    Ok(())
+}
+
+#[test]
+fn format_srt_timestamp_handles_boundaries_and_hours() {
+    assert_eq!(format_srt_timestamp(0), "00:00:00,000");
+    assert_eq!(format_srt_timestamp(800), "00:00:00,800");
+    assert_eq!(format_srt_timestamp(61_234), "00:01:01,234");
+    assert_eq!(format_srt_timestamp(3_661_005), "01:01:01,005");
+}
+
+#[test]
+fn render_captions_srt_skips_empty_narration_while_advancing_time() {
+    use calibr_axp::{TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+    let traj = Trajectory {
+        schema_version: TRAJECTORY_SCHEMA_VERSION,
+        id: "srt_skip_test".to_owned(),
+        title: "SRT Skip Test".to_owned(),
+        description: "Verify empty narration steps advance timestamps.".to_owned(),
+        resolution: None,
+        ui_scale: None,
+        motion_fps: None,
+        pace_wpm: None,
+        theme: None,
+        initial_cst: None,
+        steps: vec![
+            TrajectoryStep {
+                chapter: "One".to_owned(),
+                title: "First".to_owned(),
+                narration: "  First line. ".to_owned(),
+                action: StudioAction::ViewFit,
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 800,
+                motion: None,
+                transition: None,
+                assert: None,
+            },
+            TrajectoryStep {
+                chapter: "One".to_owned(),
+                title: "Silent".to_owned(),
+                narration: "   ".to_owned(),
+                action: StudioAction::ViewFit,
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 500,
+                motion: None,
+                transition: None,
+                assert: None,
+            },
+            TrajectoryStep {
+                chapter: "One".to_owned(),
+                title: "Third".to_owned(),
+                narration: "Third line.".to_owned(),
+                action: StudioAction::ViewFit,
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_200,
+                motion: None,
+                transition: None,
+                assert: None,
+            },
+        ],
+    };
+
+    let srt = render_captions_srt(&traj, &build_step_schedules(&traj));
+    assert_eq!(
+        srt,
+        "1\n00:00:00,000 --> 00:00:00,800\nFirst line.\n\n2\n00:00:01,300 --> 00:00:02,500\nThird line.\n"
+    );
+}
+
+#[test]
+fn step_schedule_applies_pace_wpm_scales_transitions_and_aligns_outputs() {
+    use calibr_axp::{StepTransition, TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+    assert_eq!(pace_wpm_ms("one two three", None), 0);
+    assert_eq!(pace_wpm_ms("   ", Some(140)), 0);
+    assert_eq!(
+        pace_wpm_ms(
+            "one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
+            Some(140)
+        ),
+        6_800
+    );
+
+    let traj = Trajectory {
+        schema_version: TRAJECTORY_SCHEMA_VERSION,
+        id: "schedule_align".to_owned(),
+        title: "Schedule Align".to_owned(),
+        description: "Verify single schedule drives all outputs.".to_owned(),
+        resolution: Some([2560, 1440]),
+        ui_scale: Some(2.0),
+        motion_fps: Some(60),
+        pace_wpm: Some(140),
+        theme: None,
+        initial_cst: None,
+        steps: vec![
+            TrajectoryStep {
+                chapter: "01 Intro".to_owned(),
+                title: "Long Narration".to_owned(),
+                narration: "one two three four five six seven eight nine ten eleven twelve thirteen fourteen".to_owned(),
+                action: StudioAction::ViewFit,
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 2_000,
+                motion: Some(true),
+                transition: Some(StepTransition {
+                    glide_ms: 300,
+                    click_ms: 140,
+                    camera_ms: 900,
+                }),
+                assert: None,
+            },
+            TrajectoryStep {
+                chapter: "02 Fit".to_owned(),
+                title: "Oversized Transition".to_owned(),
+                narration: "fit".to_owned(),
+                action: StudioAction::ViewFit,
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(true),
+                transition: Some(StepTransition {
+                    glide_ms: 900,
+                    click_ms: 500,
+                    camera_ms: 900,
+                }),
+                assert: None,
+            },
+        ],
+    };
+
+    let schedules = build_step_schedules(&traj);
+    assert_eq!(schedules.len(), 2);
+    assert_eq!(schedules[0].start_ticks, 0);
+    assert_eq!(schedules[0].duration_ms(), 6_800);
+    assert_eq!(schedules[0].frame_ticks, 1_000);
+    assert_eq!(
+        schedules[0].glide_ticks
+            + schedules[0].click_ticks
+            + schedules[0].camera_ticks
+            + schedules[0].hold_ticks,
+        schedules[0].total_ticks
+    );
+    assert!(schedules[0].hold_ticks >= schedules[0].frame_ticks);
+
+    // Step 2: 1_000 ms floor vs 1 word at 140 wpm (ceil(60_000/140)+800 = 1_229 ms).
+    assert_eq!(schedules[1].start_ticks, schedules[0].end_ticks());
+    assert_eq!(schedules[1].duration_ms(), 1_229);
+    assert_eq!(
+        schedules[1].glide_ticks
+            + schedules[1].click_ticks
+            + schedules[1].camera_ticks
+            + schedules[1].hold_ticks,
+        schedules[1].total_ticks
+    );
+    assert!(schedules[1].hold_ticks >= schedules[1].frame_ticks);
+    for beat in [
+        schedules[0].glide_ticks,
+        schedules[0].click_ticks,
+        schedules[0].camera_ticks,
+        schedules[1].glide_ticks,
+        schedules[1].click_ticks,
+        schedules[1].camera_ticks,
+    ] {
+        let frames = split_beat_frame_ticks(beat, schedules[0].frame_ticks);
+        assert_eq!(frames.iter().sum::<u64>(), beat);
+        assert!(frames.iter().all(|&t| t >= MIN_TICK_UNIT));
+    }
+
+    let srt = render_captions_srt(&traj, &schedules);
+    assert!(srt.contains("00:00:00,000 --> 00:00:06,800"));
+    assert!(srt.contains("00:00:06,800 --> 00:00:08,029"));
+
+    let script = render_voiceover_script(
+        &traj,
+        &[],
+        &schedules,
+        [2560, 1440],
+        Some("walkthrough.mp4"),
+        "captions.srt",
+    );
+    assert!(script.contains("`00:08.029` (`8029 ms`)"));
+    assert!(script.contains("00:00:00.000 - 00:00:06.800"));
+    assert!(script.contains("00:00:06.800 - 00:00:08.029"));
+
+    #[cfg(feature = "video-export")]
+    {
+        let chapters = super::compiler::build_video_chapters(
+            &traj,
+            &schedules,
+            crate::session_recorder::SESSION_TIMEBASE_DEN,
+            vidr::media::ChapterSource::Chpl,
+        );
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].start, 0);
+        assert_eq!(chapters[0].duration, Some(408_000));
+        assert_eq!(chapters[0].timescale, 60_000);
+        assert_eq!(chapters[1].start, 408_000);
+        assert_eq!(chapters[1].duration, Some(73_740));
+    }
+}
+
+#[test]
+fn spherical_camera_slerp_preserves_radius_on_180_degree_orbit() -> Result<(), String> {
+    let a = OrbitCamera {
+        eye: [100.0, 0.0, 20.0],
+        target: [0.0, 0.0, 20.0],
+        up: [0.0, 0.0, 1.0],
+        fov_y: 40.0_f64.to_radians(),
+        ..OrbitCamera::default()
+    };
+    let b = OrbitCamera {
+        eye: [-100.0, 0.0, 20.0],
+        target: [0.0, 0.0, 20.0],
+        up: [0.0, 0.0, 1.0],
+        fov_y: 50.0_f64.to_radians(),
+        ..OrbitCamera::default()
+    };
+
+    for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let cam = interpolate_camera_spherical(&a, &b, t);
+        cam.validate().map_err(|err| format!("t={t}: {err}"))?;
+        let dist = norm3(sub3(cam.eye, cam.target));
+        assert!(
+            (dist - 100.0).abs() <= 1e-9,
+            "180-degree orbit at t={t} changed radius to {dist}"
+        );
+        let expected_fov = a.fov_y + (b.fov_y - a.fov_y) * t;
+        assert!((cam.fov_y - expected_fov).abs() <= 1e-12);
+    }
+
+    let mid = interpolate_camera_spherical(&a, &b, 0.5);
+    assert!(
+        mid.eye[1].abs() > 99.0,
+        "midpoint of 180-degree orbit must swing laterally, got {:?}",
+        mid.eye
+    );
+    Ok(())
+}
+
+#[test]
+fn recommended_glide_ms_and_ease_out_quint_behave_smoothly() {
+    assert_eq!(recommended_glide_ms(0.0), 0);
+    assert_eq!(recommended_glide_ms(1.99), 0);
+    assert_eq!(recommended_glide_ms(f32::NAN), 0);
+    assert_eq!(recommended_glide_ms(2.0), 250);
+    assert_eq!(recommended_glide_ms(100.0), 320);
+    assert_eq!(recommended_glide_ms(1000.0), 536);
+    assert_eq!(recommended_glide_ms(2000.0), 550);
+
+    let distances = [
+        0.0_f32, 1.5, 2.0, 10.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 2000.0,
+    ];
+    let mut prev = 0u64;
+    for d in distances {
+        let ms = recommended_glide_ms(d);
+        assert!(
+            ms >= prev,
+            "recommended_glide_ms decreased at d={d}: {ms} < {prev}"
+        );
+        if d >= 2.0 {
+            assert!((250..=550).contains(&ms));
+        }
+        prev = ms;
+    }
+
+    assert_eq!(ease_out_quint(0.0), 0.0);
+    assert_eq!(ease_out_quint(1.0), 1.0);
+    assert!(ease_out_quint(0.25) > 0.65);
+    assert!(ease_out_quint(0.5) > ease_out_quint(0.25));
+    assert!(ease_out_quint(0.75) > ease_out_quint(0.5));
+    assert!(ease_out_quint(1.0) >= ease_out_quint(0.75));
+}
+
+#[test]
+fn effective_glide_ticks_folds_hold_slack_and_reserves_hover_settle() {
+    let sched = StepSchedule {
+        start_ticks: 0,
+        total_ticks: 300_000,
+        frame_ticks: 1_000,
+        glide_ticks: 30_000,
+        click_ticks: 45_000,
+        camera_ticks: 0,
+        hold_ticks: 225_000,
+    };
+    // dist=2000 -> travel=550 ms + 220 ms hover pause = 770 ms (46_200 ticks).
+    let eff = effective_glide_ticks(sched, 500, 2000.0);
+    assert_eq!(eff, 770 * MIN_TICK_UNIT);
+    let (travel, settle) = split_glide_travel_and_settle_ticks(eff, sched.frame_ticks);
+    assert_eq!(travel, 550 * MIN_TICK_UNIT);
+    assert_eq!(settle, GLIDE_HOVER_SETTLE_TICKS);
+    let remaining_hold = sched
+        .total_ticks
+        .saturating_sub(travel + settle + sched.click_ticks + sched.camera_ticks);
+    assert!(remaining_hold >= sched.frame_ticks);
+    assert_eq!(
+        travel + settle + sched.click_ticks + sched.camera_ticks + remaining_hold,
+        sched.total_ticks
+    );
+
+    let tight = StepSchedule {
+        start_ticks: 0,
+        total_ticks: 60_000,
+        frame_ticks: 1_000,
+        glide_ticks: 15_000,
+        click_ticks: 44_000,
+        camera_ticks: 0,
+        hold_ticks: 1_000,
+    };
+    let eff_tight = effective_glide_ticks(tight, 250, 2000.0);
+    assert_eq!(eff_tight, 15_000);
+    assert_eq!(
+        eff_tight + tight.click_ticks + tight.camera_ticks + tight.frame_ticks,
+        tight.total_ticks
+    );
+}
+
+#[test]
+fn mounting_bracket_1440p60_tutorial_validates_and_replays_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let traj_path =
+        repo_root().join("scenarios/tutorials/mounting_bracket_1440p60.trajectory.json");
+    let raw = fs::read_to_string(&traj_path)?;
+    let traj = Trajectory::from_json_str(&raw)?;
+    assert_eq!(traj.resolution, Some([2560, 1440]));
+    assert_eq!(traj.ui_scale, Some(2.0));
+    assert_eq!(traj.motion_fps, Some(60));
+    assert_eq!(traj.pace_wpm, Some(130));
+    assert_eq!(traj.theme.as_deref(), Some("light"));
+    assert_eq!(traj.steps.len(), 28);
+    assert!(
+        traj.steps
+            .iter()
+            .all(|step| !matches!(step.action, StudioAction::DocApplyCst { .. })),
+        "honest UI tutorial must contain zero doc_apply_cst steps"
+    );
+    assert!(
+        traj.steps
+            .iter()
+            .filter(|step| matches!(step.action, StudioAction::SketchDrawRect { .. }))
+            .all(|step| step.motion == Some(true)),
+        "all SketchDrawRect steps must enable motion: true for canvas drag"
+    );
+    let view_fit_idx = traj
+        .steps
+        .iter()
+        .position(|step| matches!(step.action, StudioAction::ViewFit))
+        .ok_or("missing view_fit step")?;
+    let view_fit_step = &traj.steps[view_fit_idx];
+    assert_eq!(view_fit_step.motion, Some(true));
+    assert!(view_fit_step.camera.is_some());
+    assert!(
+        view_fit_step.transition.is_some_and(|tr| tr.camera_ms > 0),
+        "view_fit step must animate camera orbit with camera_ms > 0"
+    );
+
+    let drawing_enter_idx = traj
+        .steps
+        .iter()
+        .position(|step| {
+            matches!(
+                &step.action,
+                StudioAction::WorkspaceSet { workspace }
+                    if workspace.eq_ignore_ascii_case("drawing")
+            )
+        })
+        .ok_or("missing drawing workspace entry step")?;
+    assert!(
+        !traj
+            .steps
+            .iter()
+            .any(|step| matches!(step.action, StudioAction::DrawingGenerate { .. })),
+        "mounting_bracket_1440p60 must not contain redundant DrawingGenerate after auto-projecting Drawing entry"
+    );
+    assert_eq!(
+        traj.steps[drawing_enter_idx].target_semantic_id.as_deref(),
+        Some("workspace.drawing")
+    );
+    assert!(
+        traj.steps
+            .iter()
+            .filter(|step| matches!(
+                step.action,
+                StudioAction::SketchStart { .. }
+                    | StudioAction::WorkspaceSet { .. }
+                    | StudioAction::SimApplyMaterial { .. }
+                    | StudioAction::SimSetFixedSupport { .. }
+                    | StudioAction::SimSetLoad { .. }
+            ))
+            .all(|step| step.motion == Some(true)),
+        "SketchStart, WorkspaceSet, SimApplyMaterial, SimSetFixedSupport, and SimSetLoad must enable motion: true"
+    );
+
+    let schedules = build_step_schedules(&traj);
+    for (step, sched) in traj.steps.iter().zip(schedules.iter()) {
+        assert_eq!(
+            sched.glide_ticks + sched.click_ticks + sched.camera_ticks + sched.hold_ticks,
+            sched.total_ticks
+        );
+        assert!(sched.hold_ticks >= sched.frame_ticks.min(sched.total_ticks));
+        let target_id = step
+            .target_semantic_id
+            .as_deref()
+            .ok_or_else(|| format!("tutorial step `{}` missing target_semantic_id", step.title))?;
+        assert!(
+            !target_id.trim().is_empty(),
+            "tutorial step `{}` has blank target_semantic_id",
+            step.title
+        );
+        let tr = step
+            .transition
+            .ok_or("targeted tutorial step missing transition")?;
+        assert_eq!(tr.glide_ms, 450);
+        assert_eq!(tr.click_ms, 650);
+        let max_glide = effective_glide_ticks(*sched, tr.glide_ms, 2000.0);
+        assert_eq!(max_glide, 770 * MIN_TICK_UNIT);
+        let (travel, settle) = split_glide_travel_and_settle_ticks(max_glide, sched.frame_ticks);
+        assert_eq!(travel, 550 * MIN_TICK_UNIT);
+        assert_eq!(settle, GLIDE_HOVER_SETTLE_TICKS);
+        let spent = travel + settle + sched.click_ticks + sched.camera_ticks;
+        let remaining_hold = sched.total_ticks.saturating_sub(spent);
+        assert!(remaining_hold >= sched.frame_ticks);
+        assert_eq!(spent + remaining_hold, sched.total_ticks);
+    }
+    let total_ms = schedules.last().map_or(0, |s| s.end_ms());
+    assert!(
+        (185_000..=230_000).contains(&total_ms),
+        "expected natural human-paced 1440p60 UI tutorial duration in [185s, 230s], got {total_ms} ms"
+    );
+
+    let out_dir = std::env::temp_dir().join(format!(
+        "calibr_tutorial_1440p60_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&out_dir);
+    let opts = CompileTrajectoryOptions {
+        out_dir: out_dir.clone(),
+        video: TrajectoryVideoMode::None,
+        reference_frames_dir: None,
+    };
+    let report = compile_trajectory_file(&traj_path, &opts)?;
+    assert!(
+        report.passed,
+        "1440p60 tutorial failed assertions: {:?}",
+        report.steps
+    );
+    assert_eq!(report.failed_steps, 0);
+    assert_eq!(report.total_steps, 28);
+    for step in &report.steps {
+        verify_non_black_png(&out_dir.join(&step.frame_path))?;
+    }
+    let step_pre_drawing_png =
+        fs::read(out_dir.join(&report.steps[drawing_enter_idx - 1].frame_path))?;
+    let step_drawing_enter_png =
+        fs::read(out_dir.join(&report.steps[drawing_enter_idx].frame_path))?;
+    assert_ne!(
+        step_pre_drawing_png, step_drawing_enter_png,
+        "drawing entry frame must differ from previous FEA frame"
+    );
+    let step_pre_fit_png = fs::read(out_dir.join(&report.steps[view_fit_idx - 1].frame_path))?;
+    let step_view_fit_png = fs::read(out_dir.join(&report.steps[view_fit_idx].frame_path))?;
+    assert_ne!(
+        step_pre_fit_png, step_view_fit_png,
+        "view_fit frame must be visually distinct from previous step frame"
+    );
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}
+
+#[test]
+fn compile_trajectory_light_theme_renders_brighter_than_dark_theme()
+-> Result<(), Box<dyn std::error::Error>> {
+    use calibr_axp::{TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+    let mean_luma = |png_path: &Path| -> Result<f64, Box<dyn std::error::Error>> {
+        let bytes = fs::read(png_path)?;
+        let mut reader = png::Decoder::new(Cursor::new(&bytes)).read_info()?;
+        let buf_len = reader.output_buffer_size().ok_or("PNG buffer overflow")?;
+        let mut pixels = vec![0u8; buf_len];
+        let info = reader.next_frame(&mut pixels)?;
+        let luma = rgba_to_luma(&pixels[..info.buffer_size()]);
+        let sum: f64 = luma.iter().sum();
+        Ok(sum / (luma.len().max(1) as f64))
+    };
+
+    let make_traj = |theme: &str| Trajectory {
+        schema_version: TRAJECTORY_SCHEMA_VERSION,
+        id: format!("theme_check_{theme}"),
+        title: "Theme Check".to_owned(),
+        description: "Compare rendered luminance across light and dark themes.".to_owned(),
+        resolution: Some([640, 360]),
+        ui_scale: Some(1.0),
+        motion_fps: Some(60),
+        pace_wpm: None,
+        theme: Some(theme.to_owned()),
+        initial_cst: None,
+        steps: vec![TrajectoryStep {
+            chapter: "01 Setup".to_owned(),
+            title: "Part Workspace".to_owned(),
+            narration: "Open Part workspace.".to_owned(),
+            action: StudioAction::WorkspaceSet {
+                workspace: "part".to_owned(),
+            },
+            target_semantic_id: None,
+            camera: None,
+            duration_ms: 800,
+            motion: Some(false),
+            transition: None,
+            assert: None,
+        }],
+    };
+
+    let out_light = std::env::temp_dir().join(format!("calibr_theme_light_{}", std::process::id()));
+    let out_dark = std::env::temp_dir().join(format!("calibr_theme_dark_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_light);
+    let _ = fs::remove_dir_all(&out_dark);
+
+    let light_report = compile_trajectory(
+        &make_traj("light"),
+        &CompileTrajectoryOptions {
+            out_dir: out_light.clone(),
+            video: TrajectoryVideoMode::None,
+            reference_frames_dir: None,
+        },
+    )?;
+    let dark_report = compile_trajectory(
+        &make_traj("dark"),
+        &CompileTrajectoryOptions {
+            out_dir: out_dark.clone(),
+            video: TrajectoryVideoMode::None,
+            reference_frames_dir: None,
+        },
+    )?;
+
+    let light_luma = mean_luma(&out_light.join(&light_report.steps[0].frame_path))?;
+    let dark_luma = mean_luma(&out_dark.join(&dark_report.steps[0].frame_path))?;
+    assert!(
+        light_luma > dark_luma + 60.0 && light_luma > 150.0,
+        "expected light theme luminance ({light_luma:.1}) significantly brighter than dark ({dark_luma:.1})"
+    );
+
+    let _ = fs::remove_dir_all(&out_light);
+    let _ = fs::remove_dir_all(&out_dark);
+    Ok(())
+}
+
+#[test]
+fn public_trajectories_compile_cleanly_for_ci_docs_and_tutorial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let public_dir = repo_root().join("scenarios/public");
+    let mut traj_paths = Vec::new();
+    for entry in fs::read_dir(&public_dir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".trajectory.json"))
+        {
+            traj_paths.push(path);
+        }
+    }
+    traj_paths.sort();
+    assert!(
+        !traj_paths.is_empty(),
+        "expected at least one .trajectory.json"
+    );
+
+    for traj_path in traj_paths {
+        let traj_raw = fs::read_to_string(&traj_path)?;
+        let trajectory = Trajectory::from_json_str(&traj_raw)?;
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "calibr_traj_test_{}_{}",
+            std::process::id(),
+            traj_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("traj")
+        ));
+        let _ = fs::remove_dir_all(&out_dir);
+
+        #[cfg(feature = "video-export")]
+        let video_mode = TrajectoryVideoMode::Mp4;
+        #[cfg(not(feature = "video-export"))]
+        let video_mode = TrajectoryVideoMode::None;
+
+        let opts = CompileTrajectoryOptions {
+            out_dir: out_dir.clone(),
+            video: video_mode,
+            reference_frames_dir: None,
+        };
+        let report = compile_trajectory_file(&traj_path, &opts)
+            .map_err(|err| format!("compile `{}` failed: {err}", traj_path.display()))?;
+        assert!(
+            report.passed,
+            "trajectory `{}` failed assertions: {:?}",
+            report.id, report.steps
+        );
+        assert_eq!(report.failed_steps, 0);
+        assert_eq!(report.captions_path, "captions.srt");
+        assert_eq!(report.script_path, "script.md");
+        assert!(out_dir.join(&report.guide_path).is_file());
+        assert!(out_dir.join(&report.captions_path).is_file());
+        assert!(out_dir.join(&report.script_path).is_file());
+        assert!(out_dir.join("report.json").is_file());
+
+        let guide_text = fs::read_to_string(out_dir.join(&report.guide_path))?;
+        assert!(guide_text.contains("## "));
+        assert!(guide_text.contains("!["));
+
+        let total_duration_ms: u64 = report.steps.iter().map(|s| s.duration_ms).sum();
+
+        let srt_text = fs::read_to_string(out_dir.join(&report.captions_path))?;
+        let cues: Vec<&str> = srt_text
+            .trim_end()
+            .split("\n\n")
+            .filter(|b| !b.is_empty())
+            .collect();
+        let spoken_steps: Vec<(u64, u64, &str)> = {
+            let mut out = Vec::new();
+            let mut cursor = 0u64;
+            for step in &trajectory.steps {
+                let end = cursor.saturating_add(step.duration_ms);
+                let trimmed = step.narration.trim();
+                if !trimmed.is_empty() {
+                    out.push((cursor, end, trimmed));
+                }
+                cursor = end;
+            }
+            out
+        };
+        assert_eq!(cues.len(), spoken_steps.len());
+
+        let mut cue_duration_sum_ms = 0u64;
+        for (cue_idx, cue_block) in cues.iter().enumerate() {
+            let mut lines = cue_block.lines();
+            let num_line = lines.next().ok_or("missing SRT cue number")?;
+            assert_eq!(num_line, (cue_idx + 1).to_string());
+            let timing_line = lines.next().ok_or("missing SRT timing line")?;
+            let (start_str, end_str) = timing_line
+                .split_once(" --> ")
+                .ok_or("missing ' --> ' in SRT timing line")?;
+            let start_ms = parse_srt_timestamp_ms(start_str)?;
+            let end_ms = parse_srt_timestamp_ms(end_str)?;
+            let (exp_start, exp_end, exp_text) = spoken_steps[cue_idx];
+            assert_eq!(start_ms, exp_start);
+            assert_eq!(end_ms, exp_end);
+            assert!(end_ms > start_ms);
+            cue_duration_sum_ms += end_ms.saturating_sub(start_ms);
+            let body: Vec<&str> = lines.collect();
+            assert_eq!(body.join("\n"), exp_text);
+        }
+        assert_eq!(cue_duration_sum_ms, total_duration_ms);
+
+        let script_text = fs::read_to_string(out_dir.join(&report.script_path))?;
+        assert!(script_text.contains(&format!("# {}", trajectory.title)));
+        assert!(script_text.contains(&trajectory.description));
+        assert!(script_text.contains(&format_duration_mm_ss_ms(total_duration_ms)));
+        let [res_w, res_h] = trajectory
+            .resolution
+            .unwrap_or([DEFAULT_WIDTH, DEFAULT_HEIGHT]);
+        assert!(script_text.contains(&format!("{res_w}x{res_h}")));
+        assert!(script_text.contains(&report.captions_path));
+        if let Some(video_rel) = &report.video_path {
+            assert!(script_text.contains(video_rel));
+        }
+        let mut step_cursor_ms = 0u64;
+        for (idx, step) in trajectory.steps.iter().enumerate() {
+            let step_end_ms = step_cursor_ms.saturating_add(step.duration_ms);
+            assert!(script_text.contains(&format!("## {}", step.chapter)));
+            assert!(script_text.contains(&format!("### Step {}: {}", idx + 1, step.title)));
+            assert!(script_text.contains(&format!(
+                "{} - {}",
+                format_script_timestamp(step_cursor_ms),
+                format_script_timestamp(step_end_ms)
+            )));
+            assert!(script_text.contains(&format!("{} ms", step.duration_ms)));
+            for line in step.narration.trim().lines() {
+                assert!(script_text.contains(line.trim_end()));
+            }
+            assert!(script_text.contains(step.action.action_name()));
+            if let Some(target_id) = &step.target_semantic_id {
+                assert!(script_text.contains("Spotlight"));
+                assert!(script_text.contains(target_id));
+            }
+            if let Some(cam) = &step.camera {
+                assert!(script_text.contains("Camera"));
+                assert!(script_text.contains(&format!("{:?}", cam.eye)));
+                assert!(script_text.contains(&format!("{:?}", cam.target)));
+            }
+            assert!(script_text.contains("Motion"));
+            assert!(script_text.contains(&format!("frames/step-{:02}.png", idx + 1)));
+            step_cursor_ms = step_end_ms;
+        }
+
+        let tutorial_raw = fs::read_to_string(out_dir.join(&report.tutorial_path))?;
+        let tutorial = OnboardingTutorial::from_json(&tutorial_raw)?;
+        assert_eq!(tutorial.steps.len(), report.total_steps);
+
+        for step in &report.steps {
+            let frame_path = out_dir.join(&step.frame_path);
+            assert!(frame_path.is_file());
+            verify_non_black_png(&frame_path)?;
+        }
+
+        #[cfg(feature = "video-export")]
+        {
+            let rel_video = report
+                .video_path
+                .as_deref()
+                .ok_or("expected video_path with video-export enabled")?;
+            let video_abs = out_dir.join(rel_video);
+            assert!(video_abs.is_file());
+            let input = vidr::media::Input::open(&video_abs)?;
+            let chapters = match &input {
+                vidr::media::Input::Mp4 { demuxer, .. } => demuxer.chapters(),
+                vidr::media::Input::Mkv { demuxer, .. } => demuxer.chapters(),
+                _ => &[],
+            };
+            assert!(
+                chapters.len() >= 2,
+                "expected multiple video chapters in `{}`",
+                video_abs.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+    Ok(())
+}
+
+#[test]
+fn project_sketch_uv_to_physical_maps_sketch_plane_to_viewport_pixels() -> Result<(), String> {
+    let mut state = StudioState::blank();
+    assert!(
+        project_sketch_uv_to_physical(&state, &compute_layout(&state, 1280, 720), 2.0, [0.0, 0.0])
+            .is_none(),
+        "must return None without an active sketch"
+    );
+
+    state
+        .dispatch_action(&StudioAction::SketchStart {
+            plane: Some("xy".to_owned()),
+            offset_mm: Some(0.0),
+            body_id: None,
+            face_index: None,
+        })
+        .map_err(|err| format!("sketch_start failed: {err}"))?;
+    let metrics = compute_layout(&state, 1280, 720);
+    let [vx, vy, vw, vh] = metrics.viewport_rect;
+    state.set_viewport_size(vw, vh);
+
+    let p0 = project_sketch_uv_to_physical(&state, &metrics, 2.0, [0.0, 0.0])
+        .ok_or("failed to project sketch origin")?;
+    let p1 = project_sketch_uv_to_physical(&state, &metrics, 2.0, [80.0, 40.0])
+        .ok_or("failed to project sketch corner")?;
+
+    let min_x = (vx as f32) * 2.0;
+    let max_x = ((vx + vw) as f32) * 2.0;
+    let min_y = (vy as f32) * 2.0;
+    let max_y = ((vy + vh) as f32) * 2.0;
+    assert!(p0[0] >= min_x && p0[0] <= max_x && p0[1] >= min_y && p0[1] <= max_y);
+    assert!(p1[0] >= min_x && p1[0] <= max_x && p1[1] >= min_y && p1[1] <= max_y);
+    assert!(
+        (p1[0] - p0[0]).hypot(p1[1] - p0[1]) > 20.0,
+        "projected corners must be well separated in physical viewport pixels: {p0:?} vs {p1:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sketch_draw_rect_canvas_drag_emits_rubber_band_frames_and_live_dims() -> Result<(), String> {
+    let mut state = StudioState::blank();
+    state
+        .dispatch_action(&StudioAction::SketchStart {
+            plane: Some("xy".to_owned()),
+            offset_mm: Some(0.0),
+            body_id: None,
+            face_index: None,
+        })
+        .map_err(|err| format!("sketch_start failed: {err}"))?;
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+
+    let sched = StepSchedule {
+        start_ticks: 0,
+        total_ticks: 240_000,
+        frame_ticks: 1_000,
+        glide_ticks: 30_000,
+        click_ticks: 45_000,
+        camera_ticks: 0,
+        hold_ticks: 165_000,
+    };
+
+    let mut drag_hovers = Vec::new();
+    let mut drag_frames = Vec::new();
+    let outcome = run_sketch_rect_drag_choreography(
+        &mut renderer,
+        &mut state,
+        1280,
+        720,
+        1.0,
+        sched,
+        Some("tool.rect"),
+        [0.0, 0.0],
+        [80.0, 40.0],
+        None,
+        |rgba, _fticks, st, _ptr| {
+            if st.sketch_draw_anchor.is_some()
+                && let Some(hover) = st.sketch_hover_point
+            {
+                assert_eq!(st.sketch_draw_anchor, Some([0.0, 0.0]));
+                drag_hovers.push(hover);
+                drag_frames.push(rgba.to_vec());
+            }
+            Ok(())
+        },
+    )?;
+
+    assert!(outcome.spent_ticks > 0 && outcome.spent_ticks < sched.total_ticks);
+    assert!(outcome.end_pointer.is_some());
+    assert_eq!(state.active_tool, Some(CadIcon::Rectangle));
+    assert!(
+        drag_hovers.len() >= 10,
+        "expected >= 10 intermediate rubber-band drag frames, got {}",
+        drag_hovers.len()
+    );
+    assert!(
+        drag_hovers
+            .first()
+            .is_some_and(|p| p[0] > 0.0 && p[1] > 0.0)
+    );
+    assert!(
+        drag_hovers
+            .last()
+            .is_some_and(|p| (p[0] - 80.0).abs() < 1e-6 && (p[1] - 40.0).abs() < 1e-6)
+    );
+    assert_ne!(
+        drag_frames[0],
+        drag_frames[drag_frames.len() - 1],
+        "intermediate rubber-band drag frames must render changing preview/live-dims pixels"
+    );
+    assert!(state.sketch_draw_anchor.is_none());
+    assert!(state.sketch_hover_point.is_none());
+
+    state
+        .dispatch_action(&StudioAction::SketchDrawRect {
+            min: [0.0, 0.0],
+            max: [80.0, 40.0],
+        })
+        .map_err(|err| format!("SketchDrawRect commit failed: {err}"))?;
+    let (sketch, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or("missing active sketch")?;
+    assert_eq!(sketch.segments.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn focused_semantic_id_drives_focus_ring_clears_and_roundtrips_tabs() -> Result<(), String> {
+    let mut state = StudioState::blank();
+    state
+        .dispatch_action(&StudioAction::FeatureBuilderOpen {
+            kind: "extrude".to_owned(),
+        })
+        .map_err(|err| format!("open builder failed: {err}"))?;
+    state.focused_semantic_id = Some("feature.primary".to_owned());
+
+    let mut focused_renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+    assert!(
+        focused_renderer
+            .element_rect_physical("feature.primary")
+            .is_some()
+    );
+
+    let mut unfocus_state = state.clone();
+    unfocus_state.focused_semantic_id = None;
+    let mut unfocused_renderer = PersistentStudioRenderer::new(&unfocus_state, 1280, 720, 1.0)?;
+    assert_ne!(
+        focused_renderer.render_frame(&state, false, None)?,
+        unfocused_renderer.render_frame(&unfocus_state, false, None)?,
+        "focused_semantic_id must visually update UnitExprInput focus ring/caret"
+    );
+
+    // Tab switch roundtrips focused_semantic_id cleanly.
+    let tab1 = state.new_document_tab();
+    assert_eq!(state.focused_semantic_id, None);
+    assert!(state.switch_document_tab(0));
+    assert_eq!(
+        state.focused_semantic_id.as_deref(),
+        Some("feature.primary")
+    );
+    assert!(state.switch_document_tab(tab1));
+    assert_eq!(state.focused_semantic_id, None);
+    assert!(state.switch_document_tab(0));
+
+    // FeatureBuilderClose and workspace switch clear focused_semantic_id.
+    state
+        .dispatch_action(&StudioAction::FeatureBuilderClose)
+        .map_err(|err| format!("close builder failed: {err}"))?;
+    assert_eq!(state.focused_semantic_id, None);
+
+    state.focused_semantic_id = Some("feature.primary".to_owned());
+    state.set_workspace(WorkspaceMode::Sim);
+    assert_eq!(state.focused_semantic_id, None);
+    Ok(())
+}
+
+#[test]
+fn beat4_settled_pointer_returns_none_after_panel_close() -> Result<(), String> {
+    let mut state = StudioState::blank();
+    state
+        .dispatch_action(&StudioAction::SketchStart {
+            plane: Some("xy".to_owned()),
+            offset_mm: Some(0.0),
+            body_id: None,
+            face_index: None,
+        })
+        .map_err(|err| format!("sketch_start failed: {err}"))?;
+    state
+        .dispatch_action(&StudioAction::SketchDrawRect {
+            min: [0.0, 0.0],
+            max: [40.0, 20.0],
+        })
+        .map_err(|err| format!("sketch_draw_rect failed: {err}"))?;
+    state
+        .dispatch_action(&StudioAction::SketchFinish { discard: false })
+        .map_err(|err| format!("sketch_finish failed: {err}"))?;
+    state
+        .dispatch_action(&StudioAction::FeatureBuilderOpen {
+            kind: "extrude".to_owned(),
+        })
+        .map_err(|err| format!("open builder failed: {err}"))?;
+
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let pre_apply_pos =
+        resolve_step_pointer_pos(&renderer, &state, phys_w, phys_h, 1.0, "feature.apply");
+    assert!(
+        pre_apply_pos.is_some(),
+        "feature.apply must resolve while FeatureBuilder is open"
+    );
+
+    state
+        .dispatch_action(&StudioAction::FeatureBuilderApply)
+        .map_err(|err| format!("feature_builder_apply failed: {err}"))?;
+
+    let settled = resolve_beat4_settled_pointer(
+        &mut renderer,
+        &state,
+        phys_w,
+        phys_h,
+        1.0,
+        Some("feature.apply"),
+        None,
+    )?;
+    assert_eq!(
+        settled, None,
+        "Beat 4 must return None (no ghost cursor) once FeatureBuilderApply closes the panel"
+    );
+    Ok(())
+}
+
+#[test]
+fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() -> Result<(), String>
+{
+    let mut state = StudioState::blank();
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+
+    let sched = StepSchedule {
+        start_ticks: 0,
+        total_ticks: 240_000,
+        frame_ticks: 1_000,
+        glide_ticks: 27_000,
+        click_ticks: 39_000,
+        camera_ticks: 0,
+        hold_ticks: 174_000,
+    };
+
+    // 1. SketchStart choreography enters pending_sketch_plane_pick datum triad + focuses offset.
+    let mut saw_datum_triad = false;
+    let mut saw_offset_focus = false;
+    let sketch_out = run_sketch_start_choreography(
+        &mut renderer,
+        &mut state,
+        1280,
+        720,
+        1.0,
+        sched,
+        "xy",
+        Some(10.0),
+        None,
+        |_rgba, _fticks, st, _ptr| {
+            if st.pending_sketch_plane_pick {
+                saw_datum_triad = true;
+            }
+            if st.focused_semantic_id.as_deref() == Some("sketch.pick_plane.offset") {
+                saw_offset_focus = true;
+            }
+            Ok(())
+        },
+    )?;
+    assert!(sketch_out.spent_ticks > 0);
+    assert!(
+        saw_datum_triad,
+        "expected pending_sketch_plane_pick triad hold"
+    );
+    assert!(
+        saw_offset_focus,
+        "expected sketch.pick_plane.offset focus hold"
+    );
+
+    // Build a solid bracket via mounting-bracket sample for Sim + dropdown tests.
+    let mut sim_state = StudioState::blank();
+    sim_state
+        .open_sample("mounting-bracket")
+        .map_err(|e| format!("open sample failed: {e}"))?;
+    let sim_metrics = compute_layout(&sim_state, 1280, 720);
+    sim_state.set_viewport_size(sim_metrics.viewport_rect[2], sim_metrics.viewport_rect[3]);
+    let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+
+    // 2. WorkspaceSet dropdown choreography opens topbar.workspace-switcher and locates workspace.sim.
+    let mut saw_ws_popover = false;
+    let ws_out = run_dropdown_select_choreography(
+        &mut sim_renderer,
+        &mut sim_state,
+        1280,
+        720,
+        1.0,
+        sched,
+        "topbar.workspace-switcher",
+        "workspace.sim",
+        None,
+        |_rgba, _fticks, st, _ptr| {
+            if st.open_popover_id.as_deref() == Some("topbar.workspace-switcher") {
+                saw_ws_popover = true;
+            }
+            Ok(())
+        },
+    )?;
+    assert!(ws_out.spent_ticks > 0);
+    assert!(
+        saw_ws_popover,
+        "expected topbar.workspace-switcher open popover"
+    );
+    assert!(sim_state.open_popover_id.is_none());
+
+    sim_state
+        .dispatch_action(&StudioAction::WorkspaceSet {
+            workspace: "simulation".to_owned(),
+        })
+        .map_err(|e| format!("WorkspaceSet failed: {e}"))?;
+    sim_state
+        .dispatch_action(&StudioAction::SimOpenSetup)
+        .map_err(|e| format!("SimOpenSetup failed: {e}"))?;
+
+    // 3. SimApplyMaterial choreography opens material_library_modal, filters Metals, selects sim.mat.al_6061_t6, and clicks Apply.
+    let mut saw_mat_modal = false;
+    let mut saw_metals_filter = false;
+    let mut saw_al_preview = false;
+    let mat_out = run_material_library_choreography(
+        &mut sim_renderer,
+        &mut sim_state,
+        1280,
+        720,
+        1.0,
+        sched,
+        "al_6061_t6",
+        None,
+        |_rgba, _fticks, st, _ptr| {
+            if st.material_library_modal.open {
+                saw_mat_modal = true;
+                if st.material_library_modal.category == "metals" {
+                    saw_metals_filter = true;
+                }
+                if st.material_library_modal.preview_slug == "al_6061_t6" {
+                    saw_al_preview = true;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    assert!(mat_out.spent_ticks > 0);
+    assert!(saw_mat_modal, "expected material_library_modal open hold");
+    assert!(
+        saw_metals_filter,
+        "expected sim.material.cat.metals category filter hold"
+    );
+    assert!(
+        saw_al_preview,
+        "expected sim.mat.al_6061_t6 selection preview hold"
+    );
+    assert!(!sim_state.material_library_modal.open);
+    sim_state.material_library_modal.open = true;
+    let _ = sim_renderer.render_frame(&sim_state, false, None)?;
+    let apply_rect = sim_renderer
+        .element_rect_physical("sim.material.apply")
+        .ok_or("missing sim.material.apply")?;
+    let end_ptr = mat_out
+        .end_pointer
+        .ok_or("missing end_pointer from SimApplyMaterial choreography")?;
+    assert!(
+        end_ptr[0] >= apply_rect[0]
+            && end_ptr[0] <= apply_rect[0] + apply_rect[2]
+            && end_ptr[1] >= apply_rect[1]
+            && end_ptr[1] <= apply_rect[1] + apply_rect[3],
+        "expected final click {end_ptr:?} inside sim.material.apply {apply_rect:?}"
+    );
+    sim_state.material_library_modal.open = false;
+
+    // 4. SimSetFixedSupport face-pick choreography activates collector and projects X-min face centroid.
+    let mut saw_collector_ring = false;
+    let face_out = run_sim_face_pick_choreography(
+        &mut sim_renderer,
+        &mut sim_state,
+        1280,
+        720,
+        1.0,
+        sched,
+        "sim.fixed_set",
+        SimCollectorTarget::Fixed,
+        "X-min",
+        None,
+        |_rgba, _fticks, st, _ptr| {
+            if st.active_sim_collector == Some(SimCollectorTarget::Fixed) {
+                saw_collector_ring = true;
+            }
+            Ok(())
+        },
+    )?;
+    assert!(face_out.spent_ticks > 0);
+    assert!(saw_collector_ring, "expected active_sim_collector ring");
+    assert!(sim_state.active_sim_collector.is_none());
+    let (x_min_world, _) =
+        face_anchor_and_normal(&sim_state.scene, "X-min").ok_or("missing X-min anchor")?;
+    let sim_vp = compute_layout(&sim_state, 1280, 720);
+    assert!(project_world_to_physical(&sim_state, &sim_vp, 1.0, x_min_world).is_some());
+    Ok(())
+}
+
+#[test]
+fn sim_face_pick_projects_onto_visible_face_in_mounting_bracket_tutorial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let traj_path =
+        repo_root().join("scenarios/tutorials/mounting_bracket_1440p60.trajectory.json");
+    let raw = fs::read_to_string(&traj_path)?;
+    let traj = Trajectory::from_json_str(&raw)?;
+    let mut state = StudioState::blank();
+    let logical_w = 1280u32;
+    let logical_h = 720u32;
+    let scale = 2.0f32;
+    for step in traj.steps.iter().take(24) {
+        state
+            .dispatch_action(&step.action)
+            .map_err(|e| format!("step `{}` failed: {e}", step.title))?;
+        if let Some(cam) = &step.camera {
+            apply_trajectory_camera(&mut state, cam)?;
+        }
+    }
+    let metrics = compute_layout(&state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let renderer = PersistentStudioRenderer::new(&state, logical_w, logical_h, scale)?;
+    let dom_vp = renderer
+        .element_rect_physical("viewport.surface")
+        .ok_or("missing viewport.surface DOM rect")?;
+    let (xmin_pt, _) =
+        face_anchor_and_normal(&state.scene, "X-min").ok_or("missing X-min anchor")?;
+    let (xmax_pt, _) =
+        face_anchor_and_normal(&state.scene, "X-max").ok_or("missing X-max anchor")?;
+    let xmin_px = project_world_to_physical(&state, &metrics, scale, xmin_pt)
+        .ok_or("X-min did not project")?;
+    let xmax_px = project_world_to_physical(&state, &metrics, scale, xmax_pt)
+        .ok_or("X-max did not project")?;
+    for (name, px) in [("X-min", xmin_px), ("X-max", xmax_px)] {
+        assert!(
+            px[0] > dom_vp[0]
+                && px[0] < dom_vp[0] + dom_vp[2]
+                && px[1] > dom_vp[1]
+                && px[1] < dom_vp[1] + dom_vp[3],
+            "{name} projected {px:?} outside viewport.surface {dom_vp:?}"
+        );
+    }
+    let vx = f64::from((xmin_px[0] - dom_vp[0]) / scale);
+    let vy = f64::from((xmin_px[1] - dom_vp[1]) / scale);
+    state.hover_at(vx, vy);
+    assert!(
+        state.scene.hover.face_id.is_some(),
+        "projected X-min pixel {xmin_px:?} must hit actual rendered face via hover_at"
+    );
+
+    // Execute step 25 (Fixed support + camera orbit to front-right 3/4 view), then verify X-max hits an actual visible face.
+    let fixed_step = &traj.steps[24];
+    state
+        .dispatch_action(&fixed_step.action)
+        .map_err(|e| format!("step `{}` failed: {e}", fixed_step.title))?;
+    if let Some(cam) = &fixed_step.camera {
+        apply_trajectory_camera(&mut state, cam)?;
+    }
+    let xmax_px_post = project_world_to_physical(&state, &metrics, scale, xmax_pt)
+        .ok_or("X-max did not project after step 25 orbit")?;
+    assert!(
+        xmax_px_post[0] > dom_vp[0]
+            && xmax_px_post[0] < dom_vp[0] + dom_vp[2]
+            && xmax_px_post[1] > dom_vp[1]
+            && xmax_px_post[1] < dom_vp[1] + dom_vp[3],
+        "X-max projected {xmax_px_post:?} outside viewport.surface {dom_vp:?}"
+    );
+    let x_vx = f64::from((xmax_px_post[0] - dom_vp[0]) / scale);
+    let x_vy = f64::from((xmax_px_post[1] - dom_vp[1]) / scale);
+    state.hover_at(x_vx, x_vy);
+    assert!(
+        state.scene.hover.body_id.is_some() && state.scene.hover.face_id.is_some(),
+        "projected X-max pixel {xmax_px_post:?} must hit actual visible X-max face via hover_at"
+    );
+    Ok(())
+}

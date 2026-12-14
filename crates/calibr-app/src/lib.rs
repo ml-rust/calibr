@@ -46,7 +46,8 @@ pub use print_preflight::PrintPreflightState;
 pub use render_studio::{
     RenderJobInput, RenderJobOutput, RenderQualityPreset, RenderStudioSettings, RenderStudioState,
     VIDEO_EXPORT_ENABLED, display_material_from_matlr, encode_rgba8_to_png,
-    execute_path_trace_render, render_turntable_frame_cameras, resolve_render_material_appearance,
+    execute_path_trace_render, execute_path_trace_render_with_progress,
+    render_turntable_frame_cameras, resolve_render_material_appearance,
 };
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{
@@ -58,13 +59,13 @@ pub use session_recorder::{SessionRecordStats, SessionRecorder, SessionRecorderC
 pub use state::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ConnectionStatus,
     ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
-    CopilotTab, DimHudState, DocumentTabSummary, DraftingCommand, FeatureTreeRow, FilePromptMode,
-    FilePromptState, InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind,
-    OnboardingTutorial, ParamRow, PointerButtonKind, PointerDragState, PopupDragMode,
-    PopupDragState, SidebarDragItem, SimCollectorTarget, SimSetupState, SimStudyKind,
-    SketchSessionState, StartHubSample, StudioState, ToolTraceEntry, ViewportLiveData,
-    ViewportLiveSlice, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
-    palette_items_for_profile, start_hub_samples, start_hub_tutorials,
+    CopilotTab, DesignTableModalState, DimHudState, DocumentTabSummary, DraftingCommand,
+    FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState, InspectorPanel,
+    LayoutMetrics, MakerShapeKind, OnboardingTutorial, ParamRow, PointerButtonKind,
+    PointerDragState, PopupDragMode, PopupDragState, SidebarDragItem, SimCollectorTarget,
+    SimSetupState, SimStudyKind, SketchSessionState, StartHubSample, StudioState, ToolTraceEntry,
+    ViewportLiveData, ViewportLiveSlice, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    compute_layout, palette_items_for_profile, start_hub_samples, start_hub_tutorials,
 };
 pub use studio_renderer::{
     PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,

@@ -843,6 +843,7 @@ impl ViewportLiveSlice {
         }
         if data.camera_dirty {
             state.scene.camera = data.camera;
+            state.invalidate_render_preview_if_active();
             state.bump_scene_revision();
             data.camera_dirty = false;
         }

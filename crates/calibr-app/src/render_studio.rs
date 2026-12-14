@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use calibr::view::{
     CadScene, DisplayMaterial, OrbitCamera, PathTraceConfig, PathTraceEnv, ProgressivePathTracer,
-    SceneBvh, ShadingMode,
+    SceneBvh, ShadingMode, WgpuPathTracer,
 };
 use matlr::{MaterialRegistry, PbrAppearance};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,51 @@ pub const fn display_material_from_matlr(pbr: &PbrAppearance) -> DisplayMaterial
         clearcoat_roughness: pbr.clearcoat_roughness,
         anisotropy: pbr.anisotropy,
     }
+}
+
+fn clamp_display_material_bsdf(mat: &mut DisplayMaterial) {
+    for ch in &mut mat.base_rgb {
+        *ch = if ch.is_finite() {
+            ch.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+    }
+    mat.metallic = if mat.metallic.is_finite() {
+        mat.metallic.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    mat.roughness = if mat.roughness.is_finite() {
+        mat.roughness.clamp(0.04, 1.0)
+    } else {
+        0.5
+    };
+    mat.ior = if mat.ior.is_finite() {
+        mat.ior.clamp(1.01, 3.0)
+    } else {
+        1.5
+    };
+    mat.transmission = if mat.transmission.is_finite() {
+        mat.transmission.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    mat.clearcoat = if mat.clearcoat.is_finite() {
+        mat.clearcoat.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    mat.clearcoat_roughness = if mat.clearcoat_roughness.is_finite() {
+        mat.clearcoat_roughness.clamp(0.02, 1.0)
+    } else {
+        0.1
+    };
+    mat.anisotropy = if mat.anisotropy.is_finite() {
+        mat.anisotropy.clamp(-0.95, 0.95)
+    } else {
+        0.0
+    };
 }
 
 /// Returns the optical [`PbrAppearance`] for built-in Render Studio showcase presets
@@ -410,45 +455,113 @@ fn write_png_file(
         .map_err(|err| format!("failed to write PNG {}: {err}", path.display()))
 }
 
-/// Executes a progressive Monte Carlo BVH path trace synchronously on the current thread.
+/// Executes a progressive Monte Carlo BVH path trace synchronously, invoking `on_pass`
+/// after each completed sample pass when provided.
 ///
-/// Builds [`SceneBvh::build`], traces single-sample passes up to `input.target_samples` while
-/// honoring `input.cancel`, resolves ACES-tonemapped `RGBA8`, and optionally writes a PNG file.
+/// Uses GPU [`WgpuPathTracer`] via `dispatch_tile_pass` + `resolve_rgba8` when a `wgpu` device
+/// with compute support is available, seamlessly falling back to CPU [`ProgressivePathTracer`].
 ///
 /// # Errors
 ///
 /// Returns an error string if the camera or viewport configuration is invalid, or if PNG export fails.
-pub fn execute_path_trace_render(input: RenderJobInput) -> Result<RenderJobOutput, String> {
+pub fn execute_path_trace_render_with_progress(
+    input: RenderJobInput,
+    mut on_pass: Option<&mut dyn FnMut(u32, Vec<u8>)>,
+) -> Result<RenderJobOutput, String> {
     let width = input.config.width;
     let height = input.config.height;
-    let bvh = SceneBvh::build(&input.scene);
-    let mut tracer = ProgressivePathTracer::new(width, height).map_err(|err| err.to_string())?;
-
     let mut pass_cfg = input.config;
     pass_cfg.samples_per_pass = 1;
 
     let mut cancelled = false;
     let target = input.target_samples;
-    for _ in 0..target {
-        if input
-            .cancel
-            .as_deref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-        {
-            cancelled = true;
-            break;
-        }
-        let completed = tracer
-            .trace_pass(&input.scene, &bvh, &pass_cfg, input.cancel.as_deref())
-            .map_err(|err| err.to_string())?;
-        if !completed {
-            cancelled = true;
-            break;
-        }
-    }
 
-    let samples_completed = tracer.samples_accumulated();
-    let rgba8 = tracer.resolve_rgba8(input.config.exposure);
+    #[cfg(not(target_arch = "wasm32"))]
+    let gpu_result = if let Some(handle) = crate::viewport_bridge::shared_render_gpu_device()
+        && let Ok(Some(mut gpu_tracer)) = WgpuPathTracer::try_new(
+            &handle.device,
+            &handle.queue,
+            &handle.device.limits(),
+            &input.scene,
+            width,
+            height,
+        ) {
+        let mut last_frame: Option<Vec<u8>> = None;
+        for _ in 0..target {
+            if input
+                .cancel
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                cancelled = true;
+                break;
+            }
+            let completed = gpu_tracer.dispatch_tile_pass(
+                &handle.device,
+                &handle.queue,
+                &input.scene,
+                &pass_cfg,
+            )?;
+            if let Some(cb) = on_pass.as_deref_mut() {
+                let frame = gpu_tracer.resolve_rgba8(
+                    &handle.device,
+                    &handle.queue,
+                    input.config.exposure,
+                )?;
+                cb(completed, frame.clone());
+                last_frame = Some(frame);
+            }
+        }
+        let rgba = match last_frame {
+            Some(frame) => frame,
+            None => {
+                gpu_tracer.resolve_rgba8(&handle.device, &handle.queue, input.config.exposure)?
+            }
+        };
+        Some((gpu_tracer.samples_accumulated(), rgba))
+    } else {
+        None
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let gpu_result: Option<(u32, Vec<u8>)> = None;
+
+    let (samples_completed, rgba8) = if let Some(res) = gpu_result {
+        res
+    } else {
+        let bvh = SceneBvh::build(&input.scene);
+        let mut tracer =
+            ProgressivePathTracer::new(width, height).map_err(|err| err.to_string())?;
+        let mut last_frame: Option<Vec<u8>> = None;
+        for _ in 0..target {
+            if input
+                .cancel
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                cancelled = true;
+                break;
+            }
+            let completed = tracer
+                .trace_pass(&input.scene, &bvh, &pass_cfg, input.cancel.as_deref())
+                .map_err(|err| err.to_string())?;
+            if !completed {
+                cancelled = true;
+                break;
+            }
+            if let Some(cb) = on_pass.as_deref_mut() {
+                let pass_spp = tracer.samples_accumulated();
+                let frame = tracer.resolve_rgba8(input.config.exposure);
+                cb(pass_spp, frame.clone());
+                last_frame = Some(frame);
+            }
+        }
+        let rgba = match last_frame {
+            Some(frame) => frame,
+            None => tracer.resolve_rgba8(input.config.exposure),
+        };
+        (tracer.samples_accumulated(), rgba)
+    };
 
     let written_path = if !cancelled {
         if let Some(path) = input.output_path {
@@ -477,6 +590,19 @@ pub fn execute_path_trace_render(input: RenderJobInput) -> Result<RenderJobOutpu
         output_path: written_path,
         cancelled,
     })
+}
+
+/// Executes a progressive Monte Carlo BVH path trace synchronously on the current thread.
+///
+/// Uses [`WgpuPathTracer`] when a `wgpu` compute device is available and falls back seamlessly
+/// to CPU [`ProgressivePathTracer`], honoring `input.cancel`, resolving ACES-tonemapped `RGBA8`,
+/// and optionally writing a PNG file.
+///
+/// # Errors
+///
+/// Returns an error string if the camera or viewport configuration is invalid, or if PNG export fails.
+pub fn execute_path_trace_render(input: RenderJobInput) -> Result<RenderJobOutput, String> {
+    execute_path_trace_render_with_progress(input, None)
 }
 
 /// Generates `frames` evenly spaced 360-degree yaw orbit cameras around `base.target`
@@ -904,12 +1030,76 @@ impl StudioState {
 
         self.render_studio.active_material_slug = slug.trim().to_string();
         self.render_studio.error = None;
+        self.render_studio.last_frame_rgba = None;
         self.toast = Some((
             false,
             format!("Applied {display_name} to {updated} body(s)"),
         ));
         self.bump_scene_revision();
         Ok(())
+    }
+
+    /// Returns the active [`DisplayMaterial`] of the first selected body (or first scene body).
+    #[must_use]
+    pub fn active_render_material(&self) -> Option<DisplayMaterial> {
+        if let Some(first_sel) = self.scene.selection.selected_bodies.iter().next()
+            && let Some(body) = self.scene.bodies.get(first_sel)
+        {
+            return Some(body.material);
+        }
+        self.scene
+            .bodies
+            .values()
+            .find(|b| b.visible)
+            .or_else(|| self.scene.bodies.values().next())
+            .map(|b| b.material)
+    }
+
+    /// Mutates all 8 BSDF parameters on selected bodies (or all bodies when none are selected),
+    /// clamps physical ranges, updates body swatches, clears stale path-trace frames, and bumps
+    /// `scene_revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when no scene bodies exist.
+    pub fn update_render_material_bsdf(
+        &mut self,
+        mut update: impl FnMut(&mut DisplayMaterial),
+    ) -> Result<usize, String> {
+        if self.scene.bodies.is_empty() {
+            return Err("no scene bodies available for material editing".to_string());
+        }
+        let target_ids: Vec<_> = if self.scene.selection.selected_bodies.is_empty() {
+            self.scene.bodies.keys().copied().collect()
+        } else {
+            self.scene
+                .selection
+                .selected_bodies
+                .iter()
+                .copied()
+                .filter(|bid| self.scene.bodies.contains_key(bid))
+                .collect()
+        };
+        let mut updated = 0_usize;
+        for bid in target_ids {
+            if let Some(body) = self.scene.bodies.get_mut(&bid) {
+                update(&mut body.material);
+                clamp_display_material_bsdf(&mut body.material);
+                let swatch = [
+                    (body.material.base_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (body.material.base_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (body.material.base_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                ];
+                if let Some(row) = self.bodies.iter_mut().find(|r| r.id == bid.0) {
+                    row.color_hex = swatch;
+                }
+                updated += 1;
+            }
+        }
+        self.render_studio.error = None;
+        self.render_studio.last_frame_rgba = None;
+        self.bump_scene_revision();
+        Ok(updated)
     }
 
     /// Configures the 35mm full-frame focal length, thin-lens aperture `f_stop` (`0.0` = pinhole),
@@ -927,6 +1117,7 @@ impl StudioState {
             } else {
                 0.0
             };
+        self.invalidate_render_preview_if_active();
         self.bump_scene_revision();
     }
 
@@ -1416,6 +1607,99 @@ mod tests {
             let _ = dir;
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn render_studio_bsdf_mutation_and_frame_invalidation_on_camera_and_edits()
+    -> Result<(), AppError> {
+        let mut state = sample_render_state()?;
+        state.open_render_studio();
+        let bid = *state
+            .scene
+            .bodies
+            .keys()
+            .next()
+            .ok_or_else(|| AppError::Render("missing body".to_string()))?;
+        state.scene.selection.selected_bodies.insert(bid);
+
+        let prev_rev = state.scene_revision;
+        let updated = state
+            .update_render_material_bsdf(|m| {
+                m.base_rgb = [0.22, 0.55, 0.88];
+                m.metallic = 0.25;
+                m.roughness = 0.18;
+                m.ior = 1.62;
+                m.transmission = 0.45;
+                m.clearcoat = 0.90;
+                m.clearcoat_roughness = 0.06;
+                m.anisotropy = -0.45;
+            })
+            .map_err(AppError::Render)?;
+        assert_eq!(updated, 1);
+        assert!(state.scene_revision > prev_rev);
+        let mat = state
+            .active_render_material()
+            .ok_or_else(|| AppError::Render("missing active material".to_string()))?;
+        assert_eq!(mat.base_rgb, [0.22, 0.55, 0.88]);
+        assert!((mat.metallic - 0.25).abs() < 1e-6);
+        assert!((mat.roughness - 0.18).abs() < 1e-6);
+        assert!((mat.ior - 1.62).abs() < 1e-6);
+        assert!((mat.transmission - 0.45).abs() < 1e-6);
+        assert!((mat.clearcoat - 0.90).abs() < 1e-6);
+        assert!((mat.clearcoat_roughness - 0.06).abs() < 1e-6);
+        assert!((mat.anisotropy + 0.45).abs() < 1e-6);
+
+        let mut pass_samples = Vec::new();
+        let input = RenderJobInput {
+            scene: state.scene.clone(),
+            config: PathTraceConfig {
+                width: 16,
+                height: 12,
+                max_bounces: 2,
+                samples_per_pass: 1,
+                exposure: 1.0,
+                clamp_radiance: 10.0,
+                enable_ground_plane: true,
+                hdri_rotation_rad: 0.0,
+                environment: PathTraceEnv::SceneHdri,
+            },
+            target_samples: 2,
+            output_path: None,
+            cancel: None,
+        };
+        let mut on_pass = |spp: u32, rgba: Vec<u8>| {
+            assert_eq!(rgba.len(), 16 * 12 * 4);
+            pass_samples.push(spp);
+        };
+        let out = super::execute_path_trace_render_with_progress(input, Some(&mut on_pass))
+            .map_err(AppError::Render)?;
+        assert_eq!(pass_samples, vec![1, 2]);
+        assert_eq!(out.samples_completed, 2);
+        state.apply_render_job_output(out);
+        assert!(state.render_studio.last_frame_rgba.is_some());
+
+        // Camera orbit, pan, zoom, and material edits must clear stale last_frame_rgba in Render mode.
+        state.orbit_by(12.0, -4.0);
+        assert!(state.render_studio.last_frame_rgba.is_none());
+
+        state.render_studio.last_frame_rgba = Some((4, 4, vec![128; 64]));
+        state.pan_by(5.0, 5.0);
+        assert!(state.render_studio.last_frame_rgba.is_none());
+
+        state.render_studio.last_frame_rgba = Some((4, 4, vec![128; 64]));
+        state.zoom_by(-10.0, 0.0, 0.0);
+        assert!(state.render_studio.last_frame_rgba.is_none());
+
+        state.render_studio.last_frame_rgba = Some((4, 4, vec![128; 64]));
+        state
+            .update_render_material_bsdf(|m| m.roughness = 0.4)
+            .map_err(AppError::Render)?;
+        assert!(state.render_studio.last_frame_rgba.is_none());
+
+        state.render_studio.last_frame_rgba = Some((4, 4, vec![128; 64]));
+        state.bump_geometry_revision();
+        assert!(state.render_studio.last_frame_rgba.is_none());
         Ok(())
     }
 }

@@ -34,6 +34,22 @@ const DARK_CLEAR_RGBA_U8: [u8; 4] = [17, 20, 25, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [243, 245, 248, 255];
 
 static SHARED_NUMR_WGPU_CLIENT: OnceLock<Option<Arc<WgpuClient>>> = OnceLock::new();
+static SHARED_RENDER_GPU_DEVICE: OnceLock<Mutex<Option<DeviceHandle>>> = OnceLock::new();
+
+/// Returns the shared `wgpu` [`DeviceHandle`] captured from the live GPU viewport, if available.
+#[must_use]
+pub fn shared_render_gpu_device() -> Option<DeviceHandle> {
+    SHARED_RENDER_GPU_DEVICE
+        .get()
+        .and_then(|lock| lock.lock().ok().and_then(|guard| guard.clone()))
+}
+
+fn store_shared_render_gpu_device(handle: &DeviceHandle) {
+    let lock = SHARED_RENDER_GPU_DEVICE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(handle.clone());
+    }
+}
 
 /// Returns the shared `numr` WebGPU client installed on the viewport's `wgpu::Device`,
 /// if a GPU viewport context has been acquired and satisfies compute shader limits.
@@ -76,6 +92,10 @@ pub struct ViewportSnapshot {
     pub theme: ThemeMode,
     /// `true` when the active workbench is [`WorkspaceMode::Drawing`].
     pub in_drawing_workspace: bool,
+    /// `true` when the active workbench is [`WorkspaceMode::Render`].
+    pub in_render_workspace: bool,
+    /// Active progressive path-traced RGBA8 preview `(width, height, rgba_blob)` in Render workspace.
+    pub render_frame_rgba: Option<(u32, u32, Blob<u8>)>,
     /// Document lifecycle state (controls ViewCube visibility in read-only released mode).
     pub lifecycle: LifecycleState,
     /// Optional live `Sketch2d` projected onto the viewport.
@@ -131,6 +151,23 @@ impl ViewportSnapshot {
     #[must_use]
     pub fn from_state(state: &StudioState) -> Self {
         let in_drawing_workspace = state.workspace == WorkspaceMode::Drawing;
+        let in_render_workspace = state.workspace == WorkspaceMode::Render;
+        let render_frame_rgba = if in_render_workspace {
+            state
+                .render_studio
+                .last_frame_rgba
+                .as_ref()
+                .and_then(|(w, h, bytes)| {
+                    let expected = (*w as usize).checked_mul(*h as usize)?.checked_mul(4)?;
+                    if *w > 0 && *h > 0 && bytes.len() == expected {
+                        Some((*w, *h, Blob::from(bytes.clone())))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let mut scene = state.scene.clone();
         scene.theme = state.theme;
         let (
@@ -190,6 +227,8 @@ impl ViewportSnapshot {
             },
             theme: state.theme,
             in_drawing_workspace,
+            in_render_workspace,
+            render_frame_rgba,
             lifecycle: state.lifecycle,
             active_sketch,
             pending_sketch_plane_pick: if in_drawing_workspace {
@@ -367,6 +406,10 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
             || guard.latest.theme != state.theme
             || guard.latest.lifecycle != state.lifecycle
             || guard.latest.in_drawing_workspace != (state.workspace == WorkspaceMode::Drawing)
+            || guard.latest.in_render_workspace != (state.workspace == WorkspaceMode::Render)
+            || guard.latest.render_frame_rgba.is_some()
+                != (state.workspace == WorkspaceMode::Render
+                    && state.render_studio.last_frame_rgba.is_some())
             || guard.latest.pending_sketch_plane_pick != state.pending_sketch_plane_pick
             || (guard.latest.sketch_plane_offset_mm - state.sketch_plane_offset_mm).abs() > 1e-6)
     {
@@ -414,6 +457,7 @@ pub fn sync_bridge_live(
         let mut scene = (*snap.scene).clone();
         if let Some(cam) = delta.camera {
             scene.camera = cam;
+            snap.render_frame_rgba = None;
         }
         if let Some(hover) = delta.hover {
             scene.hover = hover;
@@ -1347,6 +1391,7 @@ pub struct CalibrViewportWidget {
     last_frame_theme: ThemeMode,
     last_frame_is_drawing: bool,
     last_frame_in_drawing_workspace: bool,
+    last_frame_has_render_image: bool,
     last_cpu_supersample: u8,
     cached_blob: Option<Blob<u8>>,
     cached_overlay: Option<CachedOverlay>,
@@ -1368,6 +1413,7 @@ impl CalibrViewportWidget {
             last_frame_theme: ThemeMode::Dark,
             last_frame_is_drawing: false,
             last_frame_in_drawing_workspace: false,
+            last_frame_has_render_image: false,
             last_cpu_supersample: 2,
             cached_blob: None,
             cached_overlay: None,
@@ -1443,6 +1489,7 @@ impl CalibrViewportWidget {
             let device_handle = ctx_any.downcast::<DeviceHandle>().ok()?;
             install_shared_numr_wgpu_client(&device_handle);
             let handle = *device_handle;
+            store_shared_render_gpu_device(&handle);
             if let Ok(mut guard) = self.bridge.lock() {
                 guard.gpu_device = Some(handle.clone());
             }
@@ -1504,6 +1551,7 @@ impl CalibrViewportWidget {
         self.last_frame_theme = snap.theme;
         self.last_frame_is_drawing = false;
         self.last_frame_in_drawing_workspace = snap.in_drawing_workspace;
+        self.last_frame_has_render_image = false;
         Some((target.resource_id, measured_ms))
     }
 
@@ -1546,9 +1594,59 @@ impl CalibrViewportWidget {
         self.last_frame_theme = snap.theme;
         self.last_frame_is_drawing = snap.scene.drawing_sheet.is_some();
         self.last_frame_in_drawing_workspace = snap.in_drawing_workspace;
+        self.last_frame_has_render_image = false;
         self.last_cpu_supersample = cpu_supersample;
         Some((blob, Some(elapsed_ms)))
     }
+}
+
+pub(crate) fn blit_render_frame_to_scene(
+    out: &mut Scene,
+    theme: ThemeMode,
+    viewport_w: u32,
+    viewport_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+    data: Blob<u8>,
+) {
+    let bounds = Rect::new(0.0, 0.0, f64::from(viewport_w), f64::from(viewport_h));
+    let bg = match theme {
+        ThemeMode::Dark => DARK_CLEAR_RGBA_U8,
+        ThemeMode::Light => LIGHT_CLEAR_RGBA_U8,
+    };
+    out.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        Paint::Solid(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3])),
+        None,
+        &bounds,
+        AntiAliasing::Disabled,
+    );
+    if viewport_w == 0 || viewport_h == 0 || frame_w == 0 || frame_h == 0 {
+        return;
+    }
+    let sx = f64::from(viewport_w) / f64::from(frame_w);
+    let sy = f64::from(viewport_h) / f64::from(frame_h);
+    let fit_scale = sx.min(sy);
+    let dx = 0.5 * (f64::from(viewport_w) - f64::from(frame_w) * fit_scale);
+    let dy = 0.5 * (f64::from(viewport_h) - f64::from(frame_h) * fit_scale);
+    let transform = Affine::translate((dx, dy)) * Affine::scale(fit_scale);
+    let image = ImageData {
+        data,
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width: frame_w,
+        height: frame_h,
+    };
+    let brush = ImageBrush::new(image);
+    out.fill(
+        Fill::NonZero,
+        transform,
+        Paint::Image(brush.as_ref()),
+        None,
+        &Rect::new(0.0, 0.0, f64::from(frame_w), f64::from(frame_h)),
+        AntiAliasing::Disabled,
+    );
 }
 
 impl Widget for CalibrViewportWidget {
@@ -1569,6 +1667,8 @@ impl Widget for CalibrViewportWidget {
                 || guard.latest.theme != self.last_frame_theme
                 || guard.latest.scene.drawing_sheet.is_some() != self.last_frame_is_drawing
                 || guard.latest.in_drawing_workspace != self.last_frame_in_drawing_workspace
+                || (guard.latest.in_render_workspace && guard.latest.render_frame_rgba.is_some())
+                    != self.last_frame_has_render_image
                 || (guard.cpu_supersample.clamp(1, 4) as u8) != self.last_cpu_supersample
         })
     }
@@ -1629,6 +1729,7 @@ impl Widget for CalibrViewportWidget {
             self.last_frame_theme = snap.theme;
             self.last_frame_is_drawing = false;
             self.last_frame_in_drawing_workspace = true;
+            self.last_frame_has_render_image = false;
             out.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
@@ -1637,6 +1738,22 @@ impl Widget for CalibrViewportWidget {
                 &bounds,
                 AntiAliasing::Disabled,
             );
+            return out;
+        }
+
+        if snap.in_render_workspace
+            && let Some((rw, rh, ref blob)) = snap.render_frame_rgba
+        {
+            self.last_frame_revision = snap.scene_revision;
+            self.last_sketch_revision = snap.sketch_revision;
+            self.last_live_revision = snap.live_revision;
+            self.last_frame_size = (width, height);
+            self.last_frame_scale_bits = dpi_scale.to_bits();
+            self.last_frame_theme = snap.theme;
+            self.last_frame_is_drawing = false;
+            self.last_frame_in_drawing_workspace = false;
+            self.last_frame_has_render_image = true;
+            blit_render_frame_to_scene(&mut out, snap.theme, width, height, rw, rh, blob.clone());
             return out;
         }
 
@@ -2027,5 +2144,34 @@ mod tests {
             "expected inconsistent segment to use palette.sketch_inconsistent"
         );
         Ok(())
+    }
+
+    #[test]
+    fn render_workspace_snapshot_captures_and_invalidates_last_frame_rgba() {
+        let mut state = StudioState::blank();
+        state.open_render_studio();
+        state.render_studio.last_frame_rgba = Some((4, 4, vec![210; 64]));
+
+        let snap = ViewportSnapshot::from_state(&state);
+        assert!(snap.in_render_workspace);
+        assert!(snap.render_frame_rgba.is_some());
+
+        let mut scene = Scene::new();
+        if let Some((rw, rh, blob)) = snap.render_frame_rgba {
+            blit_render_frame_to_scene(&mut scene, snap.theme, 320, 240, rw, rh, blob);
+        }
+
+        let bridge = new_shared_bridge(&state);
+        let live = crate::state::ViewportLiveSlice::new(&state);
+        live.orbit_by_live(15.0, -5.0);
+        assert!(sync_bridge_live(&bridge, &live));
+        let cleared = bridge
+            .lock()
+            .ok()
+            .is_some_and(|g| g.latest.render_frame_rgba.is_none());
+        assert!(
+            cleared,
+            "live camera orbit must clear cached render_frame_rgba"
+        );
     }
 }

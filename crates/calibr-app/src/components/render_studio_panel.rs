@@ -1,7 +1,7 @@
 //! Inspector panel component for Render Studio: procedural HDRI environment,
 //! thin-lens camera DOF, `matlr` PBR appearances, progressive BVH path tracing, and PNG export.
 
-use calibr::view::HdriEnvironment;
+use calibr::view::{DisplayMaterial, HdriEnvironment};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
@@ -10,12 +10,28 @@ use crate::render_studio::RenderQualityPreset;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
+#[derive(Clone, Copy)]
+enum BsdfField {
+    BaseRed,
+    BaseGreen,
+    BaseBlue,
+    Metallic,
+    Roughness,
+    Ior,
+    Transmission,
+    Clearcoat,
+    ClearcoatRoughness,
+    Anisotropy,
+}
+
 struct RenderPanelView {
     preset: RenderQualityPreset,
     exposure: f32,
     hdri_rotation_deg: f32,
     enable_ground_plane: bool,
     active_material_slug: String,
+    material: DisplayMaterial,
+    has_bodies: bool,
     running: bool,
     samples_completed: u32,
     target_samples: u32,
@@ -70,6 +86,10 @@ pub fn RenderStudioPanel() -> Element {
             hdri_rotation_deg: rs.hdri_rotation_deg,
             enable_ground_plane: rs.enable_ground_plane,
             active_material_slug: rs.active_material_slug.clone(),
+            material: app
+                .active_render_material()
+                .unwrap_or_else(DisplayMaterial::aluminum),
+            has_bodies: !app.scene.bodies.is_empty(),
             running: rs.running,
             samples_completed: rs.samples_completed,
             target_samples: rs.target_samples,
@@ -141,6 +161,7 @@ fn environment_card(
                             return;
                         }
                         app.scene.hdri_env = *env;
+                        app.render_studio.last_frame_rgba = None;
                         app.bump_scene_revision();
                         sync_bridge(&bridge.read(), &app);
                     },
@@ -160,6 +181,7 @@ fn environment_card(
                         let mut app = state.write();
                         if !app.render_studio.running {
                             app.render_studio.hdri_rotation_deg = (v as f32).clamp(0.0, 360.0);
+                            app.render_studio.last_frame_rgba = None;
                             app.bump_scene_revision();
                             sync_bridge(&bridge.read(), &app);
                         }
@@ -170,6 +192,7 @@ fn environment_card(
                         let mut app = state.write();
                         if !app.render_studio.running {
                             app.render_studio.hdri_rotation_deg = (v as f32).clamp(0.0, 360.0);
+                            app.render_studio.last_frame_rgba = None;
                             app.bump_scene_revision();
                             sync_bridge(&bridge.read(), &app);
                         }
@@ -190,6 +213,7 @@ fn environment_card(
                         let mut app = state.write();
                         if !app.render_studio.running {
                             app.render_studio.exposure = (v as f32).clamp(0.2, 3.0);
+                            app.render_studio.last_frame_rgba = None;
                             app.bump_scene_revision();
                             sync_bridge(&bridge.read(), &app);
                         }
@@ -200,6 +224,7 @@ fn environment_card(
                         let mut app = state.write();
                         if !app.render_studio.running {
                             app.render_studio.exposure = (v as f32).clamp(0.2, 3.0);
+                            app.render_studio.last_frame_rgba = None;
                             app.bump_scene_revision();
                             sync_bridge(&bridge.read(), &app);
                         }
@@ -218,6 +243,7 @@ fn environment_card(
                         app.render_studio.enable_ground_plane =
                             !app.render_studio.enable_ground_plane;
                         app.scene.enable_ground_shadow = app.render_studio.enable_ground_plane;
+                        app.render_studio.last_frame_rgba = None;
                         app.bump_scene_revision();
                         sync_bridge(&bridge.read(), &app);
                     },
@@ -398,6 +424,68 @@ fn camera_lens_card(
     }
 }
 
+fn apply_bsdf_field(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    field: BsdfField,
+    value: f64,
+) {
+    if !value.is_finite() {
+        return;
+    }
+    let v = value as f32;
+    let mut app = state.write();
+    if app.render_studio.running {
+        return;
+    }
+    let res = app.update_render_material_bsdf(|mat| match field {
+        BsdfField::BaseRed => mat.base_rgb[0] = v,
+        BsdfField::BaseGreen => mat.base_rgb[1] = v,
+        BsdfField::BaseBlue => mat.base_rgb[2] = v,
+        BsdfField::Metallic => mat.metallic = v,
+        BsdfField::Roughness => mat.roughness = v,
+        BsdfField::Ior => mat.ior = v,
+        BsdfField::Transmission => mat.transmission = v,
+        BsdfField::Clearcoat => mat.clearcoat = v,
+        BsdfField::ClearcoatRoughness => mat.clearcoat_roughness = v,
+        BsdfField::Anisotropy => mat.anisotropy = v,
+    });
+    if let Err(err) = res {
+        app.toast = Some((true, err));
+    }
+    sync_bridge(&bridge.read(), &app);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bsdf_slider(
+    state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    id: &'static str,
+    label: &'static str,
+    field: BsdfField,
+    value: f32,
+    min: f64,
+    max: f64,
+    step: f64,
+    disabled: bool,
+) -> Element {
+    rsx! {
+        NumericSlider {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            value: f64::from(value),
+            min,
+            max,
+            step,
+            unit: "",
+            precision: Some(2),
+            disabled,
+            on_preview: move |v: f64| apply_bsdf_field(state, bridge, field, v),
+            on_commit: move |v: f64| apply_bsdf_field(state, bridge, field, v),
+        }
+    }
+}
+
 fn material_card(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
@@ -407,6 +495,15 @@ fn material_card(
         .iter()
         .map(|(slug, label)| SelectOption::new(*slug, *label))
         .collect();
+    let mat = view.material;
+    let controls_disabled = view.running || !view.has_bodies;
+    let r_u8 = (mat.base_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g_u8 = (mat.base_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b_u8 = (mat.base_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let swatch_style = format!(
+        "width: 18px; height: 14px; border-radius: 3px; border: 1px solid var(--border-subtle); background-color: rgb({r_u8}, {g_u8}, {b_u8});"
+    );
+
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Appearance & Material" }
@@ -434,6 +531,23 @@ fn material_card(
                     },
                 }
             }
+            div { class: "readout-row",
+                span { class: "field-label", "Base Albedo" }
+                div { style: "display: flex; align-items: center; gap: 6px;",
+                    span { style: "{swatch_style}" }
+                    span { class: "field-value mono", "#{r_u8:02X}{g_u8:02X}{b_u8:02X}" }
+                }
+            }
+            {bsdf_slider(state, bridge, "render.bsdf.r", "Red", BsdfField::BaseRed, mat.base_rgb[0], 0.0, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.g", "Green", BsdfField::BaseGreen, mat.base_rgb[1], 0.0, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.b", "Blue", BsdfField::BaseBlue, mat.base_rgb[2], 0.0, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.metallic", "Metallic", BsdfField::Metallic, mat.metallic, 0.0, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.roughness", "Roughness", BsdfField::Roughness, mat.roughness, 0.04, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.ior", "IOR", BsdfField::Ior, mat.ior, 1.01, 3.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.transmission", "Transmission", BsdfField::Transmission, mat.transmission, 0.0, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.clearcoat", "Clearcoat", BsdfField::Clearcoat, mat.clearcoat, 0.0, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.clearcoat_roughness", "Coat Rough", BsdfField::ClearcoatRoughness, mat.clearcoat_roughness, 0.02, 1.0, 0.02, controls_disabled)}
+            {bsdf_slider(state, bridge, "render.bsdf.anisotropy", "Anisotropy", BsdfField::Anisotropy, mat.anisotropy, -0.95, 0.95, 0.05, controls_disabled)}
         }
     }
 }
@@ -575,12 +689,37 @@ fn dispatch_path_trace(
         }
     };
 
+    let (w, h) = (input.config.width, input.config.height);
+    let target_spp = input.target_samples;
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Vec<u8>)>();
     let (tx, rx) = tokio::sync::oneshot::channel();
     rt.spawn_blocking(move || {
-        let _ = tx.send(crate::render_studio::execute_path_trace_render(input));
+        let mut on_pass = |spp: u32, rgba: Vec<u8>| {
+            let _ = prog_tx.send((spp, rgba));
+        };
+        let _ = tx.send(
+            crate::render_studio::execute_path_trace_render_with_progress(
+                input,
+                Some(&mut on_pass),
+            ),
+        );
     });
 
     dioxus_native::prelude::spawn(async move {
+        while let Some((spp, rgba)) = prog_rx.recv().await {
+            let mut app = state.write();
+            if app.render_studio.active_job_id == stamp.job_id
+                && app.is_compute_stamp_current(stamp)
+                && app.render_studio.running
+            {
+                app.render_studio.samples_completed = spp;
+                app.render_studio.last_frame_rgba = Some((w, h, rgba));
+                app.render_studio.status =
+                    Some(format!("Tracing {w}x{h} ({spp}/{target_spp} spp)..."));
+                app.bump_scene_revision();
+                sync_bridge(&bridge.read(), &app);
+            }
+        }
         let res = rx.await;
         let mut app = state.write();
         match res {

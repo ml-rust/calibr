@@ -372,6 +372,12 @@ pub enum FeaPlotMode {
     FactorOfSafety,
     /// Maximum principal stress contour plot.
     PrincipalMax,
+    /// Steady-state nodal temperature contour plot in degrees Celsius.
+    Temperature,
+    /// SIMP topology optimization relative density contour plot.
+    Density,
+    /// Equivalent plastic strain contour plot.
+    PlasticStrain,
 }
 
 /// SolidWorks-grade FEA post-processing configuration attached to [`CadScene`].

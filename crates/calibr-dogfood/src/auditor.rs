@@ -265,6 +265,7 @@ fn compute_friction(actor_trace: Option<&ActorRunTrace>) -> FrictionMetrics {
                 | SessionAuditEventKind::SessionClosed
                 | SessionAuditEventKind::ApprovalRequested { .. }
                 | SessionAuditEventKind::ApprovalResponded { .. } => {}
+                _ => {}
             }
         }
     }

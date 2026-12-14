@@ -19,7 +19,7 @@ calibr = { path = "../..", default-features = false, features = ["rayon"] }
 calibr-axp = { path = "../calibr-axp" }
 cfdr = "0.1"
 clap = { workspace = true }
-matlr = "0.1"
+matlr = "0.3"
 numr = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }

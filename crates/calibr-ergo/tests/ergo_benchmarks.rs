@@ -277,7 +277,14 @@ fn exact_sphere_clearance_and_bvh_sightline() -> Result<(), ViewError> {
         base_origin_mm: [0.0, 0.0, 0.0],
         facing_yaw_deg: 0.0,
     });
-    let overlays = build_manikin_overlays(&skel, Some(2), true, Some([800.0, 0.0, 1600.0]), true);
+    let overlays = build_manikin_overlays(
+        &skel,
+        ArmSide::Right,
+        Some(2),
+        true,
+        Some([800.0, 0.0, 1600.0]),
+        true,
+    );
     assert!(overlays.len() > 150);
 
     Ok(())
@@ -347,4 +354,86 @@ fn ansur2_percentiles_and_pca_boundary_ordering() {
     assert!(long_torso_short_arm.sitting_height_mm > median.sitting_height_mm);
     assert!(long_torso_short_arm.upper_arm_mm < median.upper_arm_mm);
     assert!(long_torso_short_arm.forearm_mm < median.forearm_mm);
+}
+
+#[test]
+fn build_manikin_overlays_switches_reach_envelope_between_left_and_right_arm() {
+    let skel = ManikinSkeleton::from_spec(ManikinSpec {
+        sex: Sex::Female,
+        profile: ManikinProfile::Percentile50,
+        posture: PostureMode::Standing,
+        base_origin_mm: [0.0, 0.0, 0.0],
+        facing_yaw_deg: 90.0,
+    });
+    let left_lines = build_manikin_overlays(&skel, ArmSide::Left, Some(2), true, None, true);
+    let right_lines = build_manikin_overlays(&skel, ArmSide::Right, Some(2), true, None, true);
+    assert_eq!(left_lines.len(), right_lines.len());
+
+    // Reach envelope sphere segments begin at index 18 (after 18 skeleton link segments).
+    let left_env_x_avg: f64 =
+        left_lines[18..].iter().map(|l| l.start[0]).sum::<f64>() / (left_lines[18..].len() as f64);
+    let right_env_x_avg: f64 = right_lines[18..].iter().map(|l| l.start[0]).sum::<f64>()
+        / (right_lines[18..].len() as f64);
+
+    assert!(
+        (left_env_x_avg - skel.l_shoulder[0]).abs() < 1e-6,
+        "left reach envelope must center on l_shoulder"
+    );
+    assert!(
+        (right_env_x_avg - skel.r_shoulder[0]).abs() < 1e-6,
+        "right reach envelope must center on r_shoulder"
+    );
+    assert!(
+        (left_env_x_avg - right_env_x_avg).abs() > 200.0,
+        "left and right shoulder reach spheres must be separated laterally"
+    );
+}
+
+#[test]
+fn spine_and_neck_flexion_kinematics_updates_torso_head_and_rula_reba() {
+    let spec = ManikinSpec {
+        sex: Sex::Male,
+        profile: ManikinProfile::Percentile50,
+        posture: PostureMode::Standing,
+        base_origin_mm: [0.0, 0.0, 0.0],
+        facing_yaw_deg: 0.0,
+    };
+    let upright = ManikinSkeleton::from_spec(spec);
+    let mut flexed = upright;
+    flexed.set_spine_flexion(45.0, 25.0);
+
+    // Facing +X (yaw = 0 deg): forward trunk flexion moves thorax/head/hands toward +X and lower Z.
+    assert!(flexed.thorax[0] > upright.thorax[0] + 150.0);
+    assert!(flexed.thorax[2] < upright.thorax[2] - 80.0);
+    assert!(flexed.head[0] > flexed.thorax[0]);
+    assert!((flexed.trunk_flex_deg - 45.0).abs() < 1e-9);
+    assert!((flexed.neck_flex_deg - 25.0).abs() < 1e-9);
+
+    let rula_up = evaluate_rula(&RulaInput::from_skeleton(
+        &upright,
+        ArmSide::Right,
+        2.0,
+        false,
+    ));
+    let rula_flx = evaluate_rula(&RulaInput::from_skeleton(
+        &flexed,
+        ArmSide::Right,
+        2.0,
+        false,
+    ));
+    assert!(rula_flx.score_b > rula_up.score_b);
+
+    let reba_up = evaluate_reba(&RebaInput::from_skeleton(
+        &upright,
+        ArmSide::Right,
+        2.0,
+        CouplingQuality::Good,
+    ));
+    let reba_flx = evaluate_reba(&RebaInput::from_skeleton(
+        &flexed,
+        ArmSide::Right,
+        2.0,
+        CouplingQuality::Good,
+    ));
+    assert!(reba_flx.grand_score > reba_up.grand_score);
 }

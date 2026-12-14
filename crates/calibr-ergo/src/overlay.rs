@@ -11,6 +11,7 @@ use crate::kinematics::{ArmSide, ManikinSkeleton, evaluate_reach};
 #[must_use]
 pub fn build_manikin_overlays(
     skeleton: &ManikinSkeleton,
+    active_arm: ArmSide,
     rula_score: Option<u8>,
     show_reach_envelope: bool,
     sightline_target: Option<[f64; 3]>,
@@ -60,7 +61,11 @@ pub fn build_manikin_overlays(
     }
 
     if show_reach_envelope {
-        let env = evaluate_reach(skeleton, ArmSide::Right, skeleton.r_hand);
+        let hand_pos = match active_arm {
+            ArmSide::Left => skeleton.l_hand,
+            ArmSide::Right => skeleton.r_hand,
+        };
+        let env = evaluate_reach(skeleton, active_arm, hand_pos);
         append_sphere_wireframe(
             &mut lines,
             env.shoulder_mm,

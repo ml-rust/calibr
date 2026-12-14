@@ -339,6 +339,55 @@ impl ManikinSkeleton {
             }
         }
     }
+
+    /// Applies forward trunk and neck flexion angles (degrees, clamped to anatomical range)
+    /// and updates spine, head, eye, shoulder, and arm joint positions via forward kinematics.
+    pub fn set_spine_flexion(&mut self, trunk_flex_deg: f64, neck_flex_deg: f64) {
+        let trunk_deg = sanitize(trunk_flex_deg).clamp(-30.0, 90.0);
+        let neck_deg = sanitize(neck_flex_deg).clamp(-45.0, 75.0);
+        self.trunk_flex_deg = trunk_deg;
+        self.neck_flex_deg = neck_deg;
+
+        let (fwd, right, up) = basis_from_yaw(self.spec.facing_yaw_deg);
+        let pelvis_to_seat = 97.0;
+        let shoulder_z = self.anthro.shoulder_height_sitting_mm;
+        let eye_z = self.anthro.eye_height_sitting_mm;
+        let head_z = self.anthro.sitting_height_mm;
+        let lumbar_z = pelvis_to_seat + 0.32 * (shoulder_z - pelvis_to_seat);
+        let neck_z = shoulder_z + 0.35 * (eye_z - shoulder_z);
+
+        let lumbar_h = lumbar_z - pelvis_to_seat;
+        let thorax_h = shoulder_z - pelvis_to_seat;
+        let neck_h = neck_z - pelvis_to_seat;
+        let head_h = head_z - pelvis_to_seat;
+        let eye_h = eye_z - pelvis_to_seat;
+
+        let flex_axis = scale3(right, -1.0);
+        let r_trunk = rot_axis(flex_axis, trunk_deg.to_radians());
+        let trunk_up = mat3_vec(r_trunk, up);
+
+        self.lumbar = add3(self.pelvis, scale3(trunk_up, lumbar_h));
+        self.thorax = add3(self.pelvis, scale3(trunk_up, thorax_h));
+        self.neck = add3(self.pelvis, scale3(trunk_up, neck_h));
+
+        let r_head = rot_axis(flex_axis, (trunk_deg + neck_deg).to_radians());
+        let head_up = mat3_vec(r_head, up);
+        let head_fwd = mat3_vec(r_head, fwd);
+        self.head = add3(self.neck, scale3(head_up, head_h - neck_h));
+        let eye_center = add3(
+            add3(self.neck, scale3(head_up, eye_h - neck_h)),
+            scale3(head_fwd, 60.0),
+        );
+        let half_ipd = 31.5;
+        self.left_eye = add3(eye_center, scale3(right, -half_ipd));
+        self.right_eye = add3(eye_center, scale3(right, half_ipd));
+
+        let shoulder_half_w = 0.5 * self.anthro.acromial_breadth_mm;
+        self.l_shoulder = add3(self.thorax, scale3(right, -shoulder_half_w));
+        self.r_shoulder = add3(self.thorax, scale3(right, shoulder_half_w));
+        self.update_arm_fk(ArmSide::Left);
+        self.update_arm_fk(ArmSide::Right);
+    }
 }
 
 /// Output of the 7-DOF Levenberg-Marquardt arm inverse-kinematics solver.

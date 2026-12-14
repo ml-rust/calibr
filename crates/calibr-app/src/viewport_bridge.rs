@@ -15,7 +15,7 @@ use calibr::sketch::{
 };
 use calibr::view::{
     CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayPrimitive,
-    OverlayScene, RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline,
+    OverlayScene, ProjectionMode, RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline,
     gizmo_handles_to_overlay_lines, render_scene,
 };
 use dioxus_native::Widget;
@@ -122,6 +122,8 @@ pub struct ViewportSnapshot {
     pub sketch_polygon_sides: u32,
     /// End radius used for interactive Slot preview.
     pub sketch_slot_radius_mm: f64,
+    /// Whether a plane-aligned 2D sketch grid and origin axes should be rendered.
+    pub show_sketch_grid: bool,
     /// Optional 3D measurement probes projected onto the viewport.
     pub active_measures: Vec<(MeasureResult, MeasurePrecision)>,
     /// Optional world-space direct-edit triad anchor.
@@ -170,6 +172,11 @@ impl ViewportSnapshot {
         };
         let mut scene = state.scene.clone();
         scene.theme = state.theme;
+        let show_sketch_grid =
+            !in_drawing_workspace && scene.show_grid && state.active_sketch.is_some();
+        if show_sketch_grid {
+            scene.show_grid = false;
+        }
         let (
             active_sketch,
             active_measures,
@@ -274,6 +281,7 @@ impl ViewportSnapshot {
             },
             sketch_polygon_sides: state.sketch_polygon_sides,
             sketch_slot_radius_mm: state.sketch_slot_radius_mm,
+            show_sketch_grid,
             active_measures,
             world_triad_anchor,
             world_callouts,
@@ -529,6 +537,48 @@ pub(crate) fn build_overlay_scene(
         _ => {}
     };
     let mut combined = OverlayScene::new();
+
+    if snap.show_sketch_grid {
+        let aspect = if vp_h > 0 {
+            f64::from(vp_w) / f64::from(vp_h)
+        } else {
+            16.0 / 9.0
+        };
+        for (g_line, base_width) in build_sketch_plane_grid_lines(snap, aspect) {
+            if let (Some(pa), Some(pb)) = (
+                snap.scene.camera.project_point(g_line.start, vp_w, vp_h),
+                snap.scene.camera.project_point(g_line.end, vp_w, vp_h),
+            ) {
+                combined.push(OverlayPrimitive::Line {
+                    start: [pa[0], pa[1]],
+                    end: [pb[0], pb[1]],
+                    color: g_line.color,
+                    width: base_width * scale,
+                    dashed: false,
+                });
+            }
+        }
+        if let Some((ref sketch, _)) = snap.active_sketch
+            && let Some(op) = snap
+                .scene
+                .camera
+                .project_point(sketch.plane.origin, vp_w, vp_h)
+        {
+            let palette = ThemePalette::for_mode(snap.theme);
+            combined.push(OverlayPrimitive::Circle {
+                center: [op[0], op[1]],
+                radius: 4.0 * scale,
+                color: [
+                    palette.accent_teal[0],
+                    palette.accent_teal[1],
+                    palette.accent_teal[2],
+                    0.85,
+                ],
+                width: 1.4 * scale,
+                filled: false,
+            });
+        }
+    }
 
     if let Some((sketch, icon_cfg)) = &snap.active_sketch
         && let Ok(sk_ov) = OverlayScene::from_sketch(
@@ -1097,13 +1147,160 @@ const fn sim_mesh_wire_color(theme: ThemeMode) -> [f32; 4] {
     }
 }
 
+fn sketch_axis_color(axis: [f64; 3]) -> [f32; 4] {
+    let ax = axis[0].abs() as f32;
+    let ay = axis[1].abs() as f32;
+    let az = axis[2].abs() as f32;
+    let norm = (ax + ay + az).max(1e-6);
+    let (wx, wy, wz) = (ax / norm, ay / norm, az / norm);
+    [
+        0.86 * wx + 0.16 * wy + 0.22 * wz,
+        0.24 * wx + 0.68 * wy + 0.48 * wz,
+        0.24 * wx + 0.34 * wy + 0.90 * wz,
+        0.65,
+    ]
+}
+
+fn build_sketch_plane_grid_lines(
+    snap: &ViewportSnapshot,
+    aspect: f64,
+) -> Vec<(GpuOverlayLine3d, f32)> {
+    let Some((ref sketch, _)) = snap.active_sketch else {
+        return Vec::new();
+    };
+    let cam = &snap.scene.camera;
+    let half_h = if cam.projection == ProjectionMode::Orthographic {
+        cam.ortho_half_height.max(5.0)
+    } else {
+        let dx = cam.target[0] - cam.eye[0];
+        let dy = cam.target[1] - cam.eye[1];
+        let dz = cam.target[2] - cam.eye[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+        dist * (0.5 * cam.fov_y).tan().max(0.2)
+    };
+    let half_w = half_h * aspect.max(0.25);
+    let span = (half_h * 2.0).max(10.0);
+    let step_exp = (span * 0.10).log10().floor();
+    let minor_step = 10.0_f64.powf(step_exp).max(1.0);
+
+    let p = &sketch.plane;
+    let rel = [
+        cam.target[0] - p.origin[0],
+        cam.target[1] - p.origin[1],
+        cam.target[2] - p.origin[2],
+    ];
+    let u_center = rel[0] * p.u_axis[0] + rel[1] * p.u_axis[1] + rel[2] * p.u_axis[2];
+    let v_center = rel[0] * p.v_axis[0] + rel[1] * p.v_axis[1] + rel[2] * p.v_axis[2];
+
+    let u_pad = half_w * 1.25;
+    let v_pad = half_h * 1.25;
+    let u_min = u_center - u_pad;
+    let u_max = u_center + u_pad;
+    let v_min = v_center - v_pad;
+    let v_max = v_center + v_pad;
+
+    let i_u_min =
+        ((u_min / minor_step).floor() as i64).max(((u_center / minor_step).round() as i64) - 40);
+    let i_u_max =
+        ((u_max / minor_step).ceil() as i64).min(((u_center / minor_step).round() as i64) + 40);
+    let i_v_min =
+        ((v_min / minor_step).floor() as i64).max(((v_center / minor_step).round() as i64) - 40);
+    let i_v_max =
+        ((v_max / minor_step).ceil() as i64).min(((v_center / minor_step).round() as i64) + 40);
+
+    let palette = ThemePalette::for_mode(snap.theme);
+    let minor_col = [
+        palette.grid_minor[0],
+        palette.grid_minor[1],
+        palette.grid_minor[2],
+        palette.grid_minor[3] * 0.60,
+    ];
+    let major_col = [
+        palette.grid_major[0],
+        palette.grid_major[1],
+        palette.grid_major[2],
+        palette.grid_major[3] * 0.78,
+    ];
+
+    let mut out = Vec::new();
+    for iu in i_u_min..=i_u_max {
+        if iu == 0 {
+            continue;
+        }
+        let u = (iu as f64) * minor_step;
+        let is_major = iu.rem_euclid(5) == 0;
+        let (col, w) = if is_major {
+            (major_col, 1.0_f32)
+        } else {
+            (minor_col, 0.75_f32)
+        };
+        out.push((
+            GpuOverlayLine3d {
+                start: p.lift_point([u, v_min]),
+                end: p.lift_point([u, v_max]),
+                color: col,
+            },
+            w,
+        ));
+    }
+    for iv in i_v_min..=i_v_max {
+        if iv == 0 {
+            continue;
+        }
+        let v = (iv as f64) * minor_step;
+        let is_major = iv.rem_euclid(5) == 0;
+        let (col, w) = if is_major {
+            (major_col, 1.0_f32)
+        } else {
+            (minor_col, 0.75_f32)
+        };
+        out.push((
+            GpuOverlayLine3d {
+                start: p.lift_point([u_min, v]),
+                end: p.lift_point([u_max, v]),
+                color: col,
+            },
+            w,
+        ));
+    }
+
+    // Origin U=0 and V=0 datum axes when visible within the padded plane bounds.
+    if (u_min..=u_max).contains(&0.0) {
+        out.push((
+            GpuOverlayLine3d {
+                start: p.lift_point([0.0, v_min]),
+                end: p.lift_point([0.0, v_max]),
+                color: sketch_axis_color(p.v_axis),
+            },
+            1.25,
+        ));
+    }
+    if (v_min..=v_max).contains(&0.0) {
+        out.push((
+            GpuOverlayLine3d {
+                start: p.lift_point([u_min, 0.0]),
+                end: p.lift_point([u_max, 0.0]),
+                color: sketch_axis_color(p.u_axis),
+            },
+            1.25,
+        ));
+    }
+    out
+}
+
 /// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
 /// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overlay`.
 pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
     if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
         return Vec::new();
     }
-    let mut lines = snap.overlay_3d_lines.clone();
+    let mut lines = Vec::new();
+    if snap.show_sketch_grid {
+        for (line, _) in build_sketch_plane_grid_lines(snap, 16.0 / 9.0) {
+            lines.push(line);
+        }
+    }
+    lines.extend(snap.overlay_3d_lines.iter().cloned());
 
     let mesh_wire_col = sim_mesh_wire_color(snap.theme);
     for &(ma, mb) in &snap.sim_mesh_wireframe_lines {
@@ -2173,5 +2370,39 @@ mod tests {
             cleared,
             "live camera orbit must clear cached render_frame_rgba"
         );
+    }
+
+    #[test]
+    fn sketch_plane_grid_renders_on_xy_xz_and_yz_planes_with_origin_marker()
+    -> Result<(), crate::error::AppError> {
+        for plane in ["xy", "xz", "yz"] {
+            let mut state = StudioState::blank();
+            state.sketch_start_with_offset(Some(plane), Some(0.0), None)?;
+            let snap = ViewportSnapshot::from_state(&state);
+            assert!(snap.show_sketch_grid);
+            assert!(!snap.scene.show_grid);
+            let lines_3d = build_overlay_3d_lines(&snap);
+            assert!(
+                lines_3d.len() >= 10,
+                "expected >= 10 sketch grid lines for {plane}, got {}",
+                lines_3d.len()
+            );
+            let ov = build_overlay_scene(&snap, 1280, 720, 2.0, true);
+            assert!(
+                ov.primitives
+                    .iter()
+                    .any(|p| matches!(p, OverlayPrimitive::Circle { .. })),
+                "expected origin ring primitive on {plane} sketch canvas"
+            );
+            assert!(
+                ov.primitives
+                    .iter()
+                    .filter(|p| matches!(p, OverlayPrimitive::Line { .. }))
+                    .count()
+                    >= 10,
+                "expected >= 10 projected grid lines on {plane} sketch canvas"
+            );
+        }
+        Ok(())
     }
 }

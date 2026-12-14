@@ -34,9 +34,11 @@ pub(crate) use loads::{
 pub use postprocess::{compute_nodal_fos, compute_reaction_equilibrium, probe_point_stress};
 pub use simp::solve_simp_topology;
 pub use solve::{
-    solve_load_cases_and_combinations, solve_static_study, solve_tet_buckling,
-    solve_tet_buckling_with_cancel, solve_tet_modal, solve_tet_modal_with_cancel, solve_tet_static,
-    solve_tet_static_with_config, solve_tet_thermal, solve_tet_thermal_with_convections,
+    solve_load_cases_and_combinations, solve_static_study, solve_static_study_multimaterial,
+    solve_tet_buckling, solve_tet_buckling_multimaterial, solve_tet_buckling_with_cancel,
+    solve_tet_modal, solve_tet_modal_multimaterial, solve_tet_modal_with_cancel, solve_tet_static,
+    solve_tet_static_multimaterial, solve_tet_static_with_config, solve_tet_thermal,
+    solve_tet_thermal_multimaterial, solve_tet_thermal_with_convections,
 };
 pub use types::{
     BatchStudyResult, BearingProfile, BucklingFeaResult, DirichletBc, FixedTemperatureBc,
@@ -45,5 +47,5 @@ pub use types::{
     NodalLoad, ReactionEquilibriumReport, RemoteCoupling, SimpConfig, SimpResult,
     SparsePreconditioner, StaticFeaResult, StaticSolverConfig, StaticStudyResult,
     StressProbeResult, SupportSpec, SurfaceHeatFlux, SurfaceTraction, TargetGeometry,
-    ThermalFeaResult, TorqueCoupling,
+    ThermalFeaResult, TieConstraint, TorqueCoupling,
 };

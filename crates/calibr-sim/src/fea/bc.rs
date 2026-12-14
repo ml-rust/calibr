@@ -561,6 +561,25 @@ pub(crate) fn resolve_target_geometry(
             nodes: (0..mesh.nodes.len()).collect(),
             ..ResolvedTarget::default()
         }),
+        TargetGeometry::MeshRegion { nodes, triangles } => {
+            if nodes.is_empty() && triangles.is_empty() {
+                return Err(SimError::InvalidParameter(
+                    "TargetGeometry::MeshRegion cannot be empty".to_string(),
+                ));
+            }
+            let mut all_nodes = nodes.clone();
+            for tri in triangles {
+                all_nodes.extend(tri.iter().copied());
+            }
+            let (is_planar, average_normal) = summarize_triangles_planarity(mesh, triangles, None);
+            Ok(ResolvedTarget {
+                nodes: all_nodes,
+                triangles: triangles.clone(),
+                is_planar,
+                average_normal,
+                ..ResolvedTarget::default()
+            })
+        }
     }
 }
 

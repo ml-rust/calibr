@@ -412,6 +412,24 @@ pub enum TargetGeometry {
     },
     /// Entire solid body / all mesh elements.
     AllBodies,
+    /// Pre-resolved mesh node set and boundary triangles (used for multi-body studies).
+    MeshRegion {
+        /// Global mesh node indices on the target region.
+        nodes: BTreeSet<usize>,
+        /// Global boundary corner triangles `[n0, n1, n2]` on the target region.
+        triangles: Vec<[usize; 3]>,
+    },
+}
+
+/// Linear multipoint surface-tie constraint coupling a slave node to a master boundary triangle.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TieConstraint {
+    /// Slave node index tied to `master_tri`.
+    pub slave_node: usize,
+    /// Master boundary triangle corner node indices `[m0, m1, m2]`.
+    pub master_tri: [usize; 3],
+    /// Barycentric weights `[w0, w1, w2]` summing to `1.0`.
+    pub weights: [f64; 3],
 }
 
 impl TargetGeometry {

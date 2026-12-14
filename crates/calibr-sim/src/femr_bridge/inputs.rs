@@ -7,10 +7,10 @@ use std::sync::atomic::AtomicBool;
 use cadr::brep::BrepModel;
 use femr::FemrError;
 use femr::core::{
-    FixedTemperature, LinearMpc, LocalFrame, LocalSupport, PilotNode, SolidMaterial,
-    SolidNodalLoad, SolidSupport, SurfaceConvection, SurfaceHeatFlux as FemrSurfaceHeatFlux,
-    SurfaceTraction as FemrSurfaceTraction, SurfaceTractionField, TetElements,
-    TetMesh as FemrTetMesh, TractionFieldKind, WinklerSupport,
+    FixedTemperature, LinearMpc, LocalFrame, LocalSupport, MpcDof, MpcTerm, PilotNode,
+    SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection,
+    SurfaceHeatFlux as FemrSurfaceHeatFlux, SurfaceTraction as FemrSurfaceTraction,
+    SurfaceTractionField, TetElements, TetMesh as FemrTetMesh, TractionFieldKind, WinklerSupport,
 };
 use femr::material::{
     FatigueSpec as FemrFatigueSpec, J2Plasticity, MaterialError, MaterialOrientation, Matrix6,
@@ -31,8 +31,8 @@ use crate::fcm::FcmBoundaryCondition;
 use crate::fea::{
     BearingProfile, DirichletBc, FixedTemperatureBc, ForceDistribution, IsotropicMaterial,
     LoadCsys, LoadSpec, NodalLoad, RemoteCoupling, SupportSpec, SurfaceHeatFlux, SurfaceTraction,
-    TargetGeometry, TorqueCoupling, build_edge_force_nodal_loads, build_point_force_nodal_loads,
-    cartesian_basis_from_csys, check_geometric_rigid_body_modes,
+    TargetGeometry, TieConstraint, TorqueCoupling, build_edge_force_nodal_loads,
+    build_point_force_nodal_loads, cartesian_basis_from_csys, check_geometric_rigid_body_modes,
     compute_nodal_normals_from_triangles, resolve_target_geometry, surface_area_mm2,
     transform_vector_csys,
 };
@@ -589,7 +589,8 @@ fn unit_vector(v: [f64; 3], label: &str) -> Result<[f64; 3], SimError> {
 /// Winkler foundations, RBE2/RBE3 MPCs, and all consistent surface/body loads.
 pub(crate) struct FemrStudyInputs {
     pub(crate) mesh: FemrTetMesh,
-    pub(crate) material: SolidMaterial,
+    pub(crate) materials: Vec<SolidMaterial>,
+    pub(crate) element_material_ids: Option<Vec<usize>>,
     pub(crate) supports: Vec<SolidSupport>,
     pub(crate) local_supports: Vec<LocalSupport>,
     pub(crate) winkler_supports: Vec<WinklerSupport>,
@@ -613,11 +614,101 @@ impl FemrStudyInputs {
         cancel: Option<&AtomicBool>,
         dtype: DType,
     ) -> Result<Self, SimError> {
+        Self::prepare_inner::<R>(
+            mesh,
+            imprint,
+            model,
+            std::slice::from_ref(material),
+            None,
+            &[],
+            supports,
+            loads,
+            cancel,
+            dtype,
+        )
+    }
+
+    /// Converts supports, loads, per-element materials, and surface-tie constraints into
+    /// validated SI `femr` inputs without solving yet.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_multimaterial<R: Runtime<DType = DType>>(
+        mesh: &TetMesh,
+        imprint: Option<&AnalysisImprintMap>,
+        model: Option<&BrepModel>,
+        materials: &[IsotropicMaterial],
+        element_material_ids: &[usize],
+        tie_constraints: &[TieConstraint],
+        supports: &[SupportSpec],
+        loads: &[LoadSpec],
+        cancel: Option<&AtomicBool>,
+        dtype: DType,
+    ) -> Result<Self, SimError> {
+        Self::prepare_inner::<R>(
+            mesh,
+            imprint,
+            model,
+            materials,
+            Some(element_material_ids),
+            tie_constraints,
+            supports,
+            loads,
+            cancel,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner<R: Runtime<DType = DType>>(
+        mesh: &TetMesh,
+        imprint: Option<&AnalysisImprintMap>,
+        model: Option<&BrepModel>,
+        materials: &[IsotropicMaterial],
+        element_material_ids: Option<&[usize]>,
+        tie_constraints: &[TieConstraint],
+        supports: &[SupportSpec],
+        loads: &[LoadSpec],
+        cancel: Option<&AtomicBool>,
+        dtype: DType,
+    ) -> Result<Self, SimError> {
         check_cancelled(cancel)?;
         check_float_dtype::<R>(dtype)?;
         let femr_mesh = femr_mesh(mesh)?;
-        let femr_mat = femr_material(material);
-        femr_mat.validate().map_err(sim_error)?;
+        if materials.is_empty() {
+            return Err(SimError::InvalidParameter(
+                "materials slice must be non-empty".to_string(),
+            ));
+        }
+        let femr_mats = femr_materials(materials);
+        for mat in &femr_mats {
+            mat.validate().map_err(sim_error)?;
+        }
+        let owned_ids = if let Some(ids) = element_material_ids {
+            if ids.len() != mesh.elements.len() {
+                return Err(SimError::InvalidParameter(format!(
+                    "element_material_ids length ({}) must match element count ({})",
+                    ids.len(),
+                    mesh.elements.len()
+                )));
+            }
+            for (ei, &mid) in ids.iter().enumerate() {
+                if mid >= femr_mats.len() {
+                    return Err(SimError::InvalidParameter(format!(
+                        "element {ei} material index {mid} >= material count ({})",
+                        femr_mats.len()
+                    )));
+                }
+            }
+            Some(ids.to_vec())
+        } else {
+            None
+        };
+        let tet_mats = match owned_ids.as_deref() {
+            Some(ids) => TetMaterials::PerElement {
+                materials: &femr_mats,
+                element_material: ids,
+            },
+            None => TetMaterials::Uniform(&femr_mats[0]),
+        };
 
         let mut solid_supports = Vec::new();
         let mut local_supports = Vec::new();
@@ -837,7 +928,8 @@ impl FemrStudyInputs {
                         }
                         TargetGeometry::Faces(_)
                         | TargetGeometry::CircularPatch { .. }
-                        | TargetGeometry::RectPatch { .. } => {
+                        | TargetGeometry::RectPatch { .. }
+                        | TargetGeometry::MeshRegion { .. } => {
                             if resolved.triangles.is_empty() {
                                 return Err(SimError::InvalidParameter(
                                     "surface force target resolved to zero boundary triangles"
@@ -1051,12 +1143,8 @@ impl FemrStudyInputs {
                             "LoadSpec::Gravity requires TargetGeometry::AllBodies".to_string(),
                         ));
                     }
-                    let grav = build_gravity_nodal_loads(
-                        &femr_mesh,
-                        TetMaterials::Uniform(&femr_mat),
-                        *gravity_m_s2,
-                    )
-                    .map_err(sim_error)?;
+                    let grav = build_gravity_nodal_loads(&femr_mesh, tet_mats, *gravity_m_s2)
+                        .map_err(sim_error)?;
                     nodal_loads.extend(grav);
                 }
                 LoadSpec::Centrifugal {
@@ -1073,7 +1161,7 @@ impl FemrStudyInputs {
                     }
                     let rot = build_rotational_body_loads(
                         &femr_mesh,
-                        TetMaterials::Uniform(&femr_mat),
+                        tet_mats,
                         point_m(*axis_origin_mm),
                         *axis_dir,
                         *omega_rad_s,
@@ -1099,9 +1187,48 @@ impl FemrStudyInputs {
             })
             .collect();
 
+        for tie in tie_constraints {
+            for component in 0..3 {
+                mpcs.push(LinearMpc {
+                    terms: vec![
+                        MpcTerm {
+                            dof: MpcDof::Node {
+                                node: tie.slave_node,
+                                component,
+                            },
+                            coeff: 1.0,
+                        },
+                        MpcTerm {
+                            dof: MpcDof::Node {
+                                node: tie.master_tri[0],
+                                component,
+                            },
+                            coeff: -tie.weights[0],
+                        },
+                        MpcTerm {
+                            dof: MpcDof::Node {
+                                node: tie.master_tri[1],
+                                component,
+                            },
+                            coeff: -tie.weights[1],
+                        },
+                        MpcTerm {
+                            dof: MpcDof::Node {
+                                node: tie.master_tri[2],
+                                component,
+                            },
+                            coeff: -tie.weights[2],
+                        },
+                    ],
+                    rhs: 0.0,
+                });
+            }
+        }
+
         Ok(Self {
             mesh: femr_mesh,
-            material: femr_mat,
+            materials: femr_mats,
+            element_material_ids: owned_ids,
             supports: solid_supports,
             local_supports,
             winkler_supports,
@@ -1113,9 +1240,20 @@ impl FemrStudyInputs {
         })
     }
 
+    pub(crate) fn tet_materials(&self) -> TetMaterials<'_> {
+        match self.element_material_ids.as_deref() {
+            Some(ids) => TetMaterials::PerElement {
+                materials: &self.materials,
+                element_material: ids,
+            },
+            None => TetMaterials::Uniform(&self.materials[0]),
+        }
+    }
+
     /// Borrows a [`StaticSolidProblem`] over the converted SI inputs.
     pub(crate) fn problem(&self) -> StaticSolidProblem<'_> {
-        StaticSolidProblem::new(&self.mesh, &self.material)
+        StaticSolidProblem::new(&self.mesh, &self.materials[0])
+            .with_materials(self.tet_materials())
             .with_supports(&self.supports)
             .with_local_supports(&self.local_supports)
             .with_winkler_supports(&self.winkler_supports)

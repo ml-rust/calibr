@@ -22,14 +22,14 @@ use super::types::{
     BatchStudyResult, BucklingFeaResult, DirichletBc, FixedTemperatureBc, IsotropicMaterial,
     LoadCaseSpec, LoadCombinationKind, LoadCombinationSpec, LoadSpec, ModalFeaResult, NodalLoad,
     StaticFeaResult, StaticSolverConfig, StaticStudyResult, SupportSpec, SurfaceHeatFlux,
-    SurfaceTraction, ThermalFeaResult,
+    SurfaceTraction, ThermalFeaResult, TieConstraint,
 };
 use crate::error::{
     CsrMatrix, SimError, add3, check_cancelled, check_float_dtype, cross3, norm3,
     solve_spd_csr_multi_rhs_numr, solve_spd_csr_numr,
 };
 use crate::femr_bridge::{
-    self, FemrStructural, FemrStudyInputs, M_TO_MM, MM_TO_M, PA_TO_MPA, sim_error,
+    self, FemrBoundary, FemrStructural, FemrStudyInputs, M_TO_MM, MM_TO_M, PA_TO_MPA, sim_error,
 };
 use crate::mesher::{AnalysisImprintMap, TetMesh};
 use crate::thermomech::ConvectionBc;
@@ -94,6 +94,41 @@ where
     Ok(femr_bridge::static_result(sol))
 }
 
+/// Solves 3D linear static elasticity on a `Tet4` or `Tet10` mesh with per-element isotropic
+/// materials (`materials[element_material_ids[e]]`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_tet_static_multimaterial<R>(
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    config: &StaticSolverConfig,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<StaticFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    let boundary =
+        FemrBoundary::prepare::<R>(mesh, bcs, loads, tractions, config.cancel.as_deref(), dtype)?;
+    let solids = femr_bridge::femr_materials(materials);
+    for mat in &solids {
+        mat.validate().map_err(sim_error)?;
+    }
+    let problem = boundary.problem_with_materials(&solids, Some(element_material_ids))?;
+    let sol = femr::solver::solve_tet_static::<R>(
+        client,
+        &problem,
+        &femr_bridge::femr_static_config(config, dtype),
+        &femr_bridge::solve_options(config.cancel.as_ref()),
+    )
+    .map_err(sim_error)?;
+    Ok(femr_bridge::static_result(sol))
+}
+
 /// Solves undamped structural natural frequencies (Hz) and mass-normalized mode shapes with the
 /// `femr` kernel: dense Cholesky reduction for small systems and shift-invert sparse generalized
 /// Lanczos (`numr::IterativeSolvers::sparse_eig_generalized_symmetric`) otherwise.
@@ -133,6 +168,40 @@ where
     let sol = femr::solver::solve_tet_modal::<R>(
         client,
         &input.problem(),
+        num_modes,
+        dtype,
+        &femr_bridge::solve_options(cancel.as_ref()),
+    )
+    .map_err(sim_error)?;
+    Ok(femr_bridge::modal_result(sol))
+}
+
+/// Solves undamped structural natural frequencies (Hz) and mode shapes with per-element isotropic
+/// materials (`materials[element_material_ids[e]]`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_tet_modal_multimaterial<R>(
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+    bcs: &[DirichletBc],
+    num_modes: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<ModalFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    let boundary = FemrBoundary::prepare::<R>(mesh, bcs, &[], &[], cancel.as_deref(), dtype)?;
+    let solids = femr_bridge::femr_materials(materials);
+    for mat in &solids {
+        mat.validate().map_err(sim_error)?;
+    }
+    let problem = boundary.problem_with_materials(&solids, Some(element_material_ids))?;
+    let sol = femr::solver::solve_tet_modal::<R>(
+        client,
+        &problem,
         num_modes,
         dtype,
         &femr_bridge::solve_options(cancel.as_ref()),
@@ -189,6 +258,49 @@ where
     let fluxes = femr_bridge::femr_heat_fluxes(heat_fluxes);
     let films = femr_bridge::femr_convections(convections);
     let problem = TetThermalProblem::new(&femr_mesh, &femr_material, &fixed)
+        .with_heat_fluxes(&fluxes)
+        .with_convections(&films);
+    let sol = femr::solver::solve_tet_thermal::<R>(client, &problem, dtype, &SolveOptions::new())
+        .map_err(sim_error)?;
+    Ok(femr_bridge::thermal_result(sol))
+}
+
+/// Solves steady-state isotropic heat conduction on a `Tet4` or `Tet10` mesh with per-element
+/// isotropic materials (`materials[element_material_ids[e]]`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_tet_thermal_multimaterial<R>(
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+    fixed_temps: &[FixedTemperatureBc],
+    heat_fluxes: &[SurfaceHeatFlux],
+    convections: &[ConvectionBc],
+    client: &R::Client,
+    dtype: DType,
+) -> Result<ThermalFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    check_float_dtype::<R>(dtype)?;
+    if materials.is_empty() {
+        return Err(SimError::InvalidParameter(
+            "materials slice must be non-empty".to_string(),
+        ));
+    }
+    let femr_mesh = femr_bridge::femr_mesh(mesh)?;
+    let femr_materials = femr_bridge::femr_materials(materials);
+    for mat in &femr_materials {
+        mat.validate().map_err(sim_error)?;
+    }
+    let fixed = femr_bridge::femr_fixed_temperatures(fixed_temps);
+    let fluxes = femr_bridge::femr_heat_fluxes(heat_fluxes);
+    let films = femr_bridge::femr_convections(convections);
+    let problem = TetThermalProblem::new(&femr_mesh, &femr_materials[0], &fixed)
+        .with_materials(TetMaterials::PerElement {
+            materials: &femr_materials,
+            element_material: element_material_ids,
+        })
         .with_heat_fluxes(&fluxes)
         .with_convections(&films);
     let sol = femr::solver::solve_tet_thermal::<R>(client, &problem, dtype, &SolveOptions::new())
@@ -261,6 +373,45 @@ where
     })
 }
 
+/// Solves linearized structural buckling with per-element isotropic materials
+/// (`materials[element_material_ids[e]]`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_tet_buckling_multimaterial<R>(
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    num_modes: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<BucklingFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    let boundary =
+        FemrBoundary::prepare::<R>(mesh, bcs, loads, tractions, cancel.as_deref(), dtype)?;
+    let solids = femr_bridge::femr_materials(materials);
+    for mat in &solids {
+        mat.validate().map_err(sim_error)?;
+    }
+    let problem = boundary.problem_with_materials(&solids, Some(element_material_ids))?;
+    let sol = femr::solver::solve_tet_buckling::<R>(
+        client,
+        &problem,
+        num_modes,
+        dtype,
+        &femr_bridge::solve_options(cancel.as_ref()),
+    )
+    .map_err(sim_error)?;
+    Ok(BucklingFeaResult {
+        critical_load_factors: sol.load_factors,
+    })
+}
+
 /// Solves a rich 3D linear static structural study with [`SupportSpec`] (`Fixed`, `Roller`, `Pin`,
 /// `PrescribedDisplacement`, `Symmetry`, `ElasticWinkler`) and [`LoadSpec`] (`Force`, `Pressure`,
 /// `Hydrostatic`, `Bearing`, `Torque`, `RemoteForce`, `Gravity`, `Centrifugal`) through `femr`.
@@ -285,6 +436,48 @@ where
         imprint,
         model,
         material,
+        supports,
+        loads,
+        config.cancel.as_deref(),
+        dtype,
+    )?;
+    let sol = femr::solver::solve_static_solid::<R>(
+        client,
+        &inputs.problem(),
+        &femr_bridge::femr_static_study_config(config, dtype),
+        &femr_bridge::solve_options(config.cancel.as_ref()),
+    )
+    .map_err(sim_error)?;
+    Ok(femr_bridge::static_study_result(sol))
+}
+
+/// Solves a rich 3D linear static structural study with per-element isotropic materials
+/// (`materials[element_material_ids[e]]`) and optional surface [`TieConstraint`] equations.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_static_study_multimaterial<R>(
+    mesh: &TetMesh,
+    imprint: Option<&AnalysisImprintMap>,
+    model: Option<&BrepModel>,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+    tie_constraints: &[TieConstraint],
+    supports: &[SupportSpec],
+    loads: &[LoadSpec],
+    config: &StaticSolverConfig,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<StaticStudyResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    let inputs = FemrStudyInputs::prepare_multimaterial::<R>(
+        mesh,
+        imprint,
+        model,
+        materials,
+        element_material_ids,
+        tie_constraints,
         supports,
         loads,
         config.cancel.as_deref(),
@@ -359,8 +552,8 @@ where
     )
     .map_err(sim_error)?;
 
-    let k_solid = assemble_tet_stiffness_csr(&first.mesh, TetMaterials::Uniform(&first.material))
-        .map_err(sim_error)?;
+    let k_solid =
+        assemble_tet_stiffness_csr(&first.mesh, first.tet_materials()).map_err(sim_error)?;
     let k_winkler_opt = if first.winkler_supports.is_empty() {
         None
     } else {
@@ -484,8 +677,7 @@ where
         }
 
         let stress =
-            recover_tet_stresses(&first.mesh, TetMaterials::Uniform(&first.material), &full_u)
-                .map_err(sim_error)?;
+            recover_tet_stresses(&first.mesh, first.tet_materials(), &full_u).map_err(sim_error)?;
         let element_von_mises_mpa: Vec<f64> = stress
             .element_von_mises_pa
             .into_iter()

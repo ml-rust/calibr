@@ -132,6 +132,7 @@ textarea {
 
 /* Middle Workbench Band */
 .studio-body {
+  position: relative;
   display: grid;
   min-height: 0;
   min-width: 0;
@@ -143,19 +144,27 @@ textarea {
 }
 
 .studio-body-left {
-  grid-template-columns: 6.4rem 32rem minmax(0, 1fr);
+  grid-template-columns: 6.4rem var(--left-dock-w, 32rem) minmax(0, 1fr);
 }
 
 .studio-body-right {
-  grid-template-columns: 6.4rem minmax(0, 1fr) 38.4rem;
+  grid-template-columns: 6.4rem minmax(0, 1fr) var(--right-dock-w, 38.4rem);
 }
 
 .studio-body-3col {
-  grid-template-columns: 6.4rem 32rem minmax(0, 1fr) 38.4rem;
+  grid-template-columns: 6.4rem var(--left-dock-w, 32rem) minmax(0, 1fr) var(--right-dock-w, 38.4rem);
 }
 
 .studio-body-zen {
   grid-template-columns: minmax(0, 1fr);
+}
+
+.dock-resize-left {
+  left: calc(6.4rem + var(--left-dock-w, 32rem) - 3px);
+}
+
+.dock-resize-right {
+  right: calc(var(--right-dock-w, 38.4rem) - 3px);
 }
 
 /* Workspace Rail (64px) */
@@ -178,7 +187,7 @@ textarea {
 .left-sidebar {
   display: flex;
   flex-direction: column;
-  width: 32rem;
+  width: var(--left-dock-w, 32rem);
   height: 100%;
   min-height: 0;
   min-width: 0;
@@ -245,7 +254,7 @@ textarea {
 .right-inspector {
   display: flex;
   flex-direction: column;
-  width: 38.4rem;
+  width: var(--right-dock-w, 38.4rem);
   height: 100%;
   min-height: 0;
   min-width: 0;
@@ -299,15 +308,15 @@ textarea {
 
 @media (max-width: 1599px) {
   .studio-body-3col {
-    grid-template-columns: 5.6rem 26.4rem minmax(0, 1fr) 32rem;
+    grid-template-columns: 5.6rem var(--left-dock-w, 26.4rem) minmax(0, 1fr) var(--right-dock-w, 32rem);
   }
 
   .studio-body-left {
-    grid-template-columns: 5.6rem 26.4rem minmax(0, 1fr);
+    grid-template-columns: 5.6rem var(--left-dock-w, 26.4rem) minmax(0, 1fr);
   }
 
   .studio-body-right {
-    grid-template-columns: 5.6rem minmax(0, 1fr) 32rem;
+    grid-template-columns: 5.6rem minmax(0, 1fr) var(--right-dock-w, 32rem);
   }
 
   .studio-body-1col {
@@ -319,11 +328,19 @@ textarea {
   }
 
   .left-sidebar {
-    width: 26.4rem;
+    width: var(--left-dock-w, 26.4rem);
   }
 
   .right-inspector {
-    width: 32rem;
+    width: var(--right-dock-w, 32rem);
+  }
+
+  .dock-resize-left {
+    left: calc(5.6rem + var(--left-dock-w, 26.4rem) - 3px);
+  }
+
+  .dock-resize-right {
+    right: calc(var(--right-dock-w, 32rem) - 3px);
   }
 
   .rail-item {
@@ -335,15 +352,15 @@ textarea {
 
 @media (max-width: 1279px) {
   .studio-body-3col {
-    grid-template-columns: 4.8rem 24rem minmax(0, 1fr) 30rem;
+    grid-template-columns: 4.8rem var(--left-dock-w, 24rem) minmax(0, 1fr) var(--right-dock-w, 30rem);
   }
 
   .studio-body-left {
-    grid-template-columns: 4.8rem 24rem minmax(0, 1fr);
+    grid-template-columns: 4.8rem var(--left-dock-w, 24rem) minmax(0, 1fr);
   }
 
   .studio-body-right {
-    grid-template-columns: 4.8rem minmax(0, 1fr) 30rem;
+    grid-template-columns: 4.8rem minmax(0, 1fr) var(--right-dock-w, 30rem);
   }
 
   .studio-body-1col {
@@ -356,11 +373,19 @@ textarea {
   }
 
   .left-sidebar {
-    width: 24rem;
+    width: var(--left-dock-w, 24rem);
   }
 
   .right-inspector {
-    width: 30rem;
+    width: var(--right-dock-w, 30rem);
+  }
+
+  .dock-resize-left {
+    left: calc(4.8rem + var(--left-dock-w, 24rem) - 3px);
+  }
+
+  .dock-resize-right {
+    right: calc(var(--right-dock-w, 30rem) - 3px);
   }
 
   .rail-item {

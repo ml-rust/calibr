@@ -21,11 +21,13 @@ use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 
 use super::{
     ActiveGizmoDrag, ActiveSketchDrag, AssemblyComponentRecord, BodyTreeRow, CommandPaletteState,
-    ContextMenuState, CopilotState, DesignTableModalState, DimHudState, DocumentTabEntry,
-    DrawingSheetConfig, ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel,
-    MassPropsCache, MaterialLibraryModalState, OnboardingTutorial, ParamRow, PartCollectorTarget,
-    PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget, SimSetupState,
-    SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    ContextMenuState, CopilotState, DesignTableModalState, DimHudState, DockResizeTarget,
+    DocumentTabEntry, DrawingSheetConfig, ExplodeStepEntry, FeatureTreeRow, FilePromptState,
+    InspectorPanel, LEFT_DOCK_MAX_PX, LEFT_DOCK_MIN_PX, MassPropsCache, MaterialLibraryModalState,
+    OnboardingTutorial, ParamRow, PartCollectorTarget, PersistentAssistantRuntime,
+    RIGHT_INSPECTOR_MAX_PX, RIGHT_INSPECTOR_MIN_PX, SidebarDragItem, SimCollectorTarget,
+    SimSetupState, SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile,
+    WorldCallout,
 };
 use crate::components::icons::CadIcon;
 use crate::document::{CommandHistory, ImportedFileResult, SessionCacheFileGuard};
@@ -86,6 +88,12 @@ pub struct StudioState {
     pub zen_mode: bool,
     /// Left dock visibility flag (`244 px` when open, `0 px` when closed or zen).
     pub left_dock_open: bool,
+    /// User-configured left Browser dock width (`240..=480 px`), or `None` for responsive default.
+    pub left_dock_width_px: Option<u32>,
+    /// User-configured right Inspector dock width (`300..=520 px`), or `None` for responsive default.
+    pub right_inspector_width_px: Option<u32>,
+    /// Active pointer-drag dock resize target, if any.
+    pub active_dock_resize: Option<DockResizeTarget>,
     /// Contextual right inspector state (`Hidden` when idle = `0 px`).
     pub inspector: InspectorPanel,
     /// `true` after explicitly closing the contextual Body/Sketch inspector until selection or mode changes.
@@ -411,6 +419,9 @@ impl Default for StudioState {
             theme: ThemeMode::Dark,
             zen_mode: false,
             left_dock_open: true,
+            left_dock_width_px: None,
+            right_inspector_width_px: None,
+            active_dock_resize: None,
             inspector: InspectorPanel::Hidden,
             inspector_dismissed: false,
             command_palette: None,
@@ -586,5 +597,32 @@ impl StudioState {
             history: CommandHistory::new(blank_doc, crate::document::DEFAULT_UNDO_CAPACITY),
             ..Self::default()
         }
+    }
+
+    /// Sets the user-configured left Browser dock width (`240..=480 px`), bumping `layout_revision`.
+    pub fn set_left_dock_width(&mut self, width_px: u32) {
+        let clamped = width_px.clamp(LEFT_DOCK_MIN_PX, LEFT_DOCK_MAX_PX);
+        if self.left_dock_width_px != Some(clamped) {
+            self.left_dock_width_px = Some(clamped);
+            self.bump_layout_revision();
+        }
+    }
+
+    /// Sets the user-configured right Inspector dock width (`300..=520 px`), bumping `layout_revision`.
+    pub fn set_right_inspector_width(&mut self, width_px: u32) {
+        let clamped = width_px.clamp(RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_MAX_PX);
+        if self.right_inspector_width_px != Some(clamped) {
+            self.right_inspector_width_px = Some(clamped);
+            self.bump_layout_revision();
+        }
+    }
+
+    /// Resets a dock's custom width override to `None` (responsive default), bumping `layout_revision`.
+    pub fn reset_dock_width(&mut self, target: DockResizeTarget) {
+        match target {
+            DockResizeTarget::LeftBrowser => self.left_dock_width_px = None,
+            DockResizeTarget::RightInspector => self.right_inspector_width_px = None,
+        }
+        self.bump_layout_revision();
     }
 }

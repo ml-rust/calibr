@@ -7,12 +7,15 @@ use super::schedule::{
     GLIDE_HOVER_SETTLE_MS, GLIDE_HOVER_SETTLE_TICKS, MIN_TICK_UNIT, StepSchedule,
     split_beat_frame_ticks,
 };
-use crate::automation::{compute_ui_tree, ui_semantic_slug};
+use crate::automation::compute_ui_tree;
 #[cfg(any(test, feature = "video-export"))]
 use crate::components::CadIcon;
-use crate::state::{LayoutMetrics, StudioState};
 #[cfg(any(test, feature = "video-export"))]
-use crate::state::{SimCollectorTarget, SimSetupState, compute_layout, face_anchor_and_normal};
+use crate::state::{
+    InspectorPanel, SimBrowserSelection, SimCollectorTarget, SimSetupState, SimSetupTab,
+    compute_layout, face_anchor_and_normal,
+};
+use crate::state::{LayoutMetrics, StudioState};
 #[cfg(any(test, feature = "video-export"))]
 use crate::studio_renderer::SyntheticPointer;
 use crate::studio_renderer::{PersistentStudioRenderer, resolve_pointer_from_ui_tree};
@@ -77,11 +80,13 @@ pub(super) fn dropdown_choreography_targets(
     action: &StudioAction,
 ) -> Option<(&'static str, String)> {
     match action {
-        StudioAction::WorkspaceSet { workspace } => {
-            let slug = crate::state::parse_workspace_mode(workspace)
-                .map(|m| ui_semantic_slug(m.label()))
-                .unwrap_or_else(|_| ui_semantic_slug(workspace));
-            Some(("topbar.workspace-switcher", format!("workspace.{slug}")))
+        StudioAction::SimGenerateMesh => Some(("sim.browser.mesh.more", "sim.mesh".to_owned())),
+        StudioAction::SimSetElementOrder { order } => {
+            match order.trim().to_ascii_lowercase().as_str() {
+                "tet4" => Some(("sim.element_order", "sim.order.tet4".to_owned())),
+                "tet10" => Some(("sim.element_order", "sim.order.tet10".to_owned())),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -208,6 +213,69 @@ where
 }
 
 #[cfg(any(test, feature = "video-export"))]
+fn select_sim_browser_node_for_choreography(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    selection: SimBrowserSelection,
+    expected_dom_id: &str,
+) -> Result<(), String> {
+    state.sim_setup.selected_node = selection;
+    state.sim_setup.active_tab = if matches!(selection, SimBrowserSelection::Results) {
+        SimSetupTab::Results
+    } else {
+        SimSetupTab::Setup
+    };
+    state.inspector = InspectorPanel::SimSetup;
+    match selection {
+        SimBrowserSelection::Material(_) => {
+            let first_bid = state
+                .bodies
+                .iter()
+                .find(|b| !b.is_open_surface && !state.hole_bodies.contains(&b.id))
+                .map(|b| calibr::model::BodyId(b.id))
+                .or_else(|| state.scene.bodies.keys().next().copied())
+                .unwrap_or(calibr::model::BodyId(1));
+            state.sim_setup.materials_section_open = true;
+            state.sim_setup.expanded_material_body = Some(first_bid);
+            state.sim_setup.expanded_support_id = None;
+            state.sim_setup.expanded_load_id = None;
+        }
+        SimBrowserSelection::Support(idx) => {
+            state.sim_setup.active_support_idx = idx;
+            state.sim_setup.supports_section_open = true;
+            state.sim_setup.expanded_support_id =
+                Some(state.sim_setup.supports.get(idx).map_or(1, |s| s.id));
+            state.sim_setup.expanded_load_id = None;
+            state.sim_setup.expanded_material_body = None;
+        }
+        SimBrowserSelection::Load(idx) => {
+            state.sim_setup.active_load_idx = idx;
+            state.sim_setup.loads_section_open = true;
+            state.sim_setup.expanded_load_id =
+                Some(state.sim_setup.loads.get(idx).map_or(1, |l| l.id));
+            state.sim_setup.expanded_support_id = None;
+            state.sim_setup.expanded_material_body = None;
+        }
+        _ => {
+            state.sim_setup.expanded_material_body = None;
+            state.sim_setup.expanded_support_id = None;
+            state.sim_setup.expanded_load_id = None;
+        }
+    }
+    let _ = renderer.render_frame(state, false, None)?;
+    if renderer.element_rect_physical(expected_dom_id).is_none() {
+        // `state_render_digests` hashes `expanded_*` and `focused_semantic_id` rather than
+        // `sim_setup.selected_node`; nudge focus once when `expanded_*` happened to match.
+        let prev_focus = state.focused_semantic_id.take();
+        state.focused_semantic_id = Some("__sim_sel_sync".to_owned());
+        let _ = renderer.render_frame(state, false, None)?;
+        state.focused_semantic_id = prev_focus;
+        let _ = renderer.render_frame(state, false, None)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "video-export"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_dropdown_select_choreography<F>(
     renderer: &mut PersistentStudioRenderer,
@@ -233,6 +301,15 @@ where
     let metrics = compute_layout(state, logical_w, logical_h);
     state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
     let mut cur_ptr = initial_pointer;
+
+    if trigger_id == "sim.element_order" {
+        select_sim_browser_node_for_choreography(
+            renderer,
+            state,
+            SimBrowserSelection::GlobalMesh,
+            trigger_id,
+        )?;
+    }
 
     if let Some(trigger_pos) =
         resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, trigger_id)
@@ -290,6 +367,11 @@ where
     }
 
     state.open_popover_id = None;
+    if trigger_id == "sim.browser.mesh.more" && option_id == "sim.mesh" {
+        state.sim_setup.selected_node = SimBrowserSelection::GlobalMesh;
+        state.sim_setup.active_tab = SimSetupTab::Setup;
+        state.inspector = InspectorPanel::SimSetup;
+    }
     Ok(DragChoreographyOutcome {
         spent_ticks,
         end_pointer: cur_ptr,
@@ -329,6 +411,13 @@ where
     let metrics = compute_layout(state, logical_w, logical_h);
     state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
     let mut cur_ptr = initial_pointer;
+
+    select_sim_browser_node_for_choreography(
+        renderer,
+        state,
+        SimBrowserSelection::Material(0),
+        "sim.material",
+    )?;
 
     if let Some(trigger_pos) =
         resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "sim.material")
@@ -721,6 +810,13 @@ where
     let metrics = compute_layout(state, logical_w, logical_h);
     state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
     let mut cur_ptr = initial_pointer;
+
+    let desired_selection = match target_kind {
+        SimCollectorTarget::Fixed => SimBrowserSelection::Support(0),
+        SimCollectorTarget::Load => SimBrowserSelection::Load(0),
+        _ => SimBrowserSelection::StudySettings,
+    };
+    select_sim_browser_node_for_choreography(renderer, state, desired_selection, collector_id)?;
 
     if let Some(collector_pos) =
         resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, collector_id)

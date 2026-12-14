@@ -475,7 +475,7 @@
         "action": "workspace_set",
         "workspace": "simulation"
       },
-      "target_semantic_id": "workspace.sim",
+      "target_semantic_id": "rail.sim",
       "duration_ms": 8000,
       "motion": true,
       "transition": {
@@ -495,7 +495,7 @@
       "action": {
         "action": "sim_open_setup"
       },
-      "target_semantic_id": "tool.fea",
+      "target_semantic_id": "sim.browser.study-settings",
       "duration_ms": 6000,
       "motion": false,
       "transition": {
@@ -516,7 +516,7 @@
         "action": "sim_apply_material",
         "slug": "al_6061_t6"
       },
-      "target_semantic_id": "sim.mat.al_6061_t6",
+      "target_semantic_id": "sim.material",
       "duration_ms": 9500,
       "motion": true,
       "transition": {
@@ -557,9 +557,9 @@
       "action": {
         "action": "sim_generate_mesh"
       },
-      "target_semantic_id": "sim.mesh",
+      "target_semantic_id": "sim.browser.mesh.more",
       "duration_ms": 7000,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -663,7 +663,7 @@
         "action": "workspace_set",
         "workspace": "drawing"
       },
-      "target_semantic_id": "workspace.drawing",
+      "target_semantic_id": "rail.drawing",
       "duration_ms": 7500,
       "motion": true,
       "transition": {

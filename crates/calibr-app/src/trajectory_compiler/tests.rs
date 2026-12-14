@@ -10,11 +10,12 @@ use super::artifacts::{
     render_voiceover_script, rgba_to_luma,
 };
 use super::choreography::{
-    ease_out_quint, effective_glide_ticks, interpolate_camera_spherical, norm3,
-    recommended_glide_ms, resolve_beat4_settled_pointer, resolve_step_pointer_pos,
-    run_dropdown_select_choreography, run_material_library_choreography,
-    run_sim_face_pick_choreography, run_sketch_rect_drag_choreography,
-    run_sketch_start_choreography, split_glide_travel_and_settle_ticks, sub3,
+    dropdown_choreography_targets, ease_out_quint, effective_glide_ticks, emit_click_frames,
+    emit_glide_frames, interpolate_camera_spherical, norm3, recommended_glide_ms,
+    resolve_beat4_settled_pointer, resolve_step_pointer_pos, run_dropdown_select_choreography,
+    run_material_library_choreography, run_sim_face_pick_choreography,
+    run_sketch_rect_drag_choreography, run_sketch_start_choreography,
+    split_glide_travel_and_settle_ticks, sub3,
 };
 use super::compiler::{apply_trajectory_camera, logical_size_from_physical};
 use super::schedule::{
@@ -24,8 +25,8 @@ use super::schedule::{
 use super::*;
 use crate::components::CadIcon;
 use crate::state::{
-    OnboardingTutorial, SimCollectorTarget, StudioState, WorkspaceMode, compute_layout,
-    face_anchor_and_normal,
+    OnboardingTutorial, SimBrowserSelection, SimCollectorTarget, StudioState, WorkspaceMode,
+    compute_layout, face_anchor_and_normal,
 };
 use crate::studio_renderer::PersistentStudioRenderer;
 
@@ -465,7 +466,16 @@ fn mounting_bracket_1440p60_tutorial_validates_and_replays_cleanly()
     );
     assert_eq!(
         traj.steps[drawing_enter_idx].target_semantic_id.as_deref(),
-        Some("workspace.drawing")
+        Some("rail.drawing")
+    );
+    assert!(
+        traj.steps.iter().all(|step| {
+            let tid = step.target_semantic_id.as_deref().unwrap_or("");
+            !tid.starts_with("workspace.")
+                && tid != "topbar.workspace-switcher"
+                && tid != "tool.fea"
+        }),
+        "mounting_bracket_1440p60 must not contain stale v0.1 target_semantic_id values"
     );
     assert!(
         traj.steps
@@ -1116,30 +1126,46 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
     sim_state.set_viewport_size(sim_metrics.viewport_rect[2], sim_metrics.viewport_rect[3]);
     let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
 
-    // 2. WorkspaceSet dropdown choreography opens topbar.workspace-switcher and locates workspace.sim.
-    let mut saw_ws_popover = false;
-    let ws_out = run_dropdown_select_choreography(
-        &mut sim_renderer,
-        &mut sim_state,
-        1280,
-        720,
-        1.0,
-        sched,
-        "topbar.workspace-switcher",
-        "workspace.sim",
+    // 2. WorkspaceSet clicks rail.sim directly without opening any switcher popover.
+    assert_eq!(
+        dropdown_choreography_targets(&StudioAction::WorkspaceSet {
+            workspace: "simulation".to_owned(),
+        }),
         None,
-        |_rgba, _fticks, st, _ptr| {
-            if st.open_popover_id.as_deref() == Some("topbar.workspace-switcher") {
-                saw_ws_popover = true;
-            }
-            Ok(())
-        },
-    )?;
-    assert!(ws_out.spent_ticks > 0);
-    assert!(
-        saw_ws_popover,
-        "expected topbar.workspace-switcher open popover"
+        "WorkspaceSet must click rail.sim directly without dropdown choreography"
     );
+    let rail_sim_rect = sim_renderer
+        .element_rect_physical("rail.sim")
+        .ok_or("missing rail.sim in WorkspaceRail")?;
+    let rail_sim_pos =
+        resolve_step_pointer_pos(&sim_renderer, &sim_state, 1280, 720, 1.0, "rail.sim")
+            .ok_or("failed to resolve rail.sim pointer pos")?;
+    assert!(
+        rail_sim_pos[0] >= rail_sim_rect[0]
+            && rail_sim_pos[0] <= rail_sim_rect[0] + rail_sim_rect[2]
+            && rail_sim_pos[1] >= rail_sim_rect[1]
+            && rail_sim_pos[1] <= rail_sim_rect[1] + rail_sim_rect[3],
+        "expected rail.sim pointer {rail_sim_pos:?} inside {rail_sim_rect:?}"
+    );
+    let ws_glide = emit_glide_frames(
+        &mut sim_renderer,
+        &sim_state,
+        [640.0, 360.0],
+        rail_sim_pos,
+        sched.glide_ticks,
+        0,
+        sched.frame_ticks,
+        |_rgba, _fticks, _ptr| Ok(()),
+    )?;
+    let ws_click = emit_click_frames(
+        &mut sim_renderer,
+        &sim_state,
+        rail_sim_pos,
+        sched.click_ticks,
+        sched.frame_ticks,
+        |_rgba, _fticks, _ptr| Ok(()),
+    )?;
+    assert!(ws_glide > 0 && ws_click > 0);
     assert!(sim_state.open_popover_id.is_none());
 
     sim_state
@@ -1151,7 +1177,8 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
         .dispatch_action(&StudioAction::SimOpenSetup)
         .map_err(|e| format!("SimOpenSetup failed: {e}"))?;
 
-    // 3. SimApplyMaterial choreography opens material_library_modal, filters Metals, selects sim.mat.al_6061_t6, and clicks Apply.
+    // 3. SimApplyMaterial choreography selects Material(0), opens material_library_modal, filters Metals, selects sim.mat.al_6061_t6, and clicks Apply.
+    let mut saw_mat_selection = false;
     let mut saw_mat_modal = false;
     let mut saw_metals_filter = false;
     let mut saw_al_preview = false;
@@ -1165,6 +1192,9 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
         "al_6061_t6",
         None,
         |_rgba, _fticks, st, _ptr| {
+            if st.sim_setup.selected_node == SimBrowserSelection::Material(0) {
+                saw_mat_selection = true;
+            }
             if st.material_library_modal.open {
                 saw_mat_modal = true;
                 if st.material_library_modal.category == "metals" {
@@ -1178,6 +1208,10 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
         },
     )?;
     assert!(mat_out.spent_ticks > 0);
+    assert!(
+        saw_mat_selection,
+        "expected Material(0) selection before clicking sim.material"
+    );
     assert!(saw_mat_modal, "expected material_library_modal open hold");
     assert!(
         saw_metals_filter,
@@ -1205,7 +1239,58 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
     );
     sim_state.material_library_modal.open = false;
 
-    // 4. SimSetFixedSupport face-pick choreography activates collector and projects X-min face centroid.
+    // 4. SimGenerateMesh popover choreography opens sim.browser.mesh.more and locates sim.mesh.
+    assert_eq!(
+        dropdown_choreography_targets(&StudioAction::SimGenerateMesh),
+        Some(("sim.browser.mesh.more", "sim.mesh".to_owned()))
+    );
+    let mut saw_mesh_popover = false;
+    let mesh_out = run_dropdown_select_choreography(
+        &mut sim_renderer,
+        &mut sim_state,
+        1280,
+        720,
+        1.0,
+        sched,
+        "sim.browser.mesh.more",
+        "sim.mesh",
+        mat_out.end_pointer,
+        |_rgba, _fticks, st, _ptr| {
+            if st.open_popover_id.as_deref() == Some("sim.browser.mesh.more") {
+                saw_mesh_popover = true;
+            }
+            Ok(())
+        },
+    )?;
+    assert!(mesh_out.spent_ticks > 0);
+    assert!(
+        saw_mesh_popover,
+        "expected sim.browser.mesh.more open popover"
+    );
+    assert!(sim_state.open_popover_id.is_none());
+    assert_eq!(
+        sim_state.sim_setup.selected_node,
+        SimBrowserSelection::GlobalMesh
+    );
+    sim_state.open_popover_id = Some("sim.browser.mesh.more".to_owned());
+    let _ = sim_renderer.render_frame(&sim_state, false, None)?;
+    let sim_mesh_rect = sim_renderer
+        .element_rect_physical("sim.mesh")
+        .ok_or("missing sim.mesh inside sim.browser.mesh.more popover")?;
+    let mesh_end_ptr = mesh_out
+        .end_pointer
+        .ok_or("missing end_pointer from SimGenerateMesh choreography")?;
+    assert!(
+        mesh_end_ptr[0] >= sim_mesh_rect[0]
+            && mesh_end_ptr[0] <= sim_mesh_rect[0] + sim_mesh_rect[2]
+            && mesh_end_ptr[1] >= sim_mesh_rect[1]
+            && mesh_end_ptr[1] <= sim_mesh_rect[1] + sim_mesh_rect[3],
+        "expected final click {mesh_end_ptr:?} inside sim.mesh {sim_mesh_rect:?}"
+    );
+    sim_state.open_popover_id = None;
+
+    // 5. SimSetFixedSupport face-pick choreography selects Support(0), activates collector, and projects X-min face centroid.
+    let mut saw_support_selection = false;
     let mut saw_collector_ring = false;
     let face_out = run_sim_face_pick_choreography(
         &mut sim_renderer,
@@ -1217,8 +1302,11 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
         "sim.fixed_set",
         SimCollectorTarget::Fixed,
         "X-min",
-        None,
+        mesh_out.end_pointer,
         |_rgba, _fticks, st, _ptr| {
+            if st.sim_setup.selected_node == SimBrowserSelection::Support(0) {
+                saw_support_selection = true;
+            }
             if st.active_sim_collector == Some(SimCollectorTarget::Fixed) {
                 saw_collector_ring = true;
             }
@@ -1226,12 +1314,51 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
         },
     )?;
     assert!(face_out.spent_ticks > 0);
+    assert!(
+        saw_support_selection,
+        "expected Support(0) selection before clicking sim.fixed_set"
+    );
     assert!(saw_collector_ring, "expected active_sim_collector ring");
     assert!(sim_state.active_sim_collector.is_none());
     let (x_min_world, _) =
         face_anchor_and_normal(&sim_state.scene, "X-min").ok_or("missing X-min anchor")?;
     let sim_vp = compute_layout(&sim_state, 1280, 720);
     assert!(project_world_to_physical(&sim_state, &sim_vp, 1.0, x_min_world).is_some());
+
+    // 6. SimSetLoad face-pick choreography selects Load(0), activates collector, and locates sim.load_set.
+    let mut saw_load_selection = false;
+    let mut saw_load_collector = false;
+    let load_out = run_sim_face_pick_choreography(
+        &mut sim_renderer,
+        &mut sim_state,
+        1280,
+        720,
+        1.0,
+        sched,
+        "sim.load_set",
+        SimCollectorTarget::Load,
+        "X-max",
+        face_out.end_pointer,
+        |_rgba, _fticks, st, _ptr| {
+            if st.sim_setup.selected_node == SimBrowserSelection::Load(0) {
+                saw_load_selection = true;
+            }
+            if st.active_sim_collector == Some(SimCollectorTarget::Load) {
+                saw_load_collector = true;
+            }
+            Ok(())
+        },
+    )?;
+    assert!(load_out.spent_ticks > 0);
+    assert!(
+        saw_load_selection,
+        "expected Load(0) selection before clicking sim.load_set"
+    );
+    assert!(
+        saw_load_collector,
+        "expected Load active_sim_collector ring"
+    );
+    assert!(sim_state.active_sim_collector.is_none());
     Ok(())
 }
 

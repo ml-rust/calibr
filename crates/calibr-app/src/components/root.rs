@@ -5,6 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use calibr::view::ThemeMode;
+use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
+    Key as KbKey, NamedKey as KbNamedKey,
+};
 use dioxus_native::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use dioxus_native::winit::dpi::{LogicalSize, PhysicalPosition, Position, Size};
@@ -33,8 +36,10 @@ use crate::settings::{
     update_window_geometry_from_state,
 };
 use crate::state::{
-    FilePromptMode, FilePromptState, InitialStudioState, StudioState, ViewportLiveSlice,
-    WorkspaceMode, WorkspaceProfile,
+    DockResizeTarget, FilePromptMode, FilePromptState, InitialStudioState, LEFT_DOCK_MAX_PX,
+    LEFT_DOCK_MIN_PX, RIGHT_INSPECTOR_MAX_PX, RIGHT_INSPECTOR_MIN_PX, StudioState,
+    ViewportLiveSlice, WorkspaceMode, WorkspaceProfile, compute_layout, responsive_dock_widths,
+    scale_chrome_px,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::viewport_bridge::sanitize_scale;
@@ -209,7 +214,8 @@ pub fn RootApp() -> Element {
 #[component]
 pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_state = props.initial_state.0.clone();
-    let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
+    let window_ctx = try_consume_context::<Arc<dyn Window>>();
+    let has_window = window_ctx.is_some();
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut pending_live_rx: Option<calibr_axp::LiveActionReceiver> = None;
@@ -324,6 +330,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     });
     let _overlay_portal = use_context_provider(|| Signal::new(OverlayPortalState::default()));
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
+    let mut body_width = use_signal(|| 0.0_f64);
+    let mut drag_window_w = use_signal(|| 0.0_f64);
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut prev_layout_stamp = use_hook(|| CopyValue::new(None));
@@ -510,6 +518,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         workspace,
         left_open,
         right_open,
+        active_dock_resize,
+        body_style,
         show_start_hub,
         active_tutorial,
         ui_zoom_percent,
@@ -518,6 +528,10 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         let app = state.read();
         #[cfg(not(target_arch = "wasm32"))]
         app.sync_automation();
+        let left_open = !app.zen_mode && app.left_dock_open;
+        let right_open = !app.zen_mode && app.has_docked_inspector();
+        let win_w = resolve_body_window_width(&app, window_ctx.as_ref(), *body_width.read());
+        let body_style = compute_body_dock_style(&app, win_w, left_open, right_open);
         let spotlight = app
             .active_tutorial
             .as_ref()
@@ -540,8 +554,10 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             app.theme,
             app.zen_mode,
             app.workspace,
-            !app.zen_mode && app.left_dock_open,
-            !app.zen_mode && app.has_docked_inspector(),
+            left_open,
+            right_open,
+            app.active_dock_resize,
+            body_style,
             app.show_start_hub,
             app.active_tutorial.clone(),
             app.ui_zoom_percent,
@@ -571,8 +587,31 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         }
     };
 
+    let left_handle_cls = if active_dock_resize == Some(DockResizeTarget::LeftBrowser) {
+        "dock-resize-handle dock-resize-left is-dragging"
+    } else {
+        "dock-resize-handle dock-resize-left"
+    };
+    let right_handle_cls = if active_dock_resize == Some(DockResizeTarget::RightInspector) {
+        "dock-resize-handle dock-resize-right is-dragging"
+    } else {
+        "dock-resize-handle dock-resize-right"
+    };
+
     let font_override = crate::screenshots::font_override_css();
     let ui_zoom_css = crate::settings::ui_zoom_root_font_size_css(ui_zoom_percent);
+
+    let live_shell_up = viewport_live.clone();
+    let live_body_move = viewport_live.clone();
+    let win_body_move = window_ctx.clone();
+    let win_left_down = window_ctx.clone();
+    let live_left_dbl = viewport_live.clone();
+    let win_left_key = window_ctx.clone();
+    let live_left_key = viewport_live.clone();
+    let win_right_down = window_ctx.clone();
+    let live_right_dbl = viewport_live.clone();
+    let win_right_key = window_ctx.clone();
+    let live_right_key = viewport_live.clone();
 
     rsx! {
         style { "{TOKENS_CSS}" }
@@ -591,20 +630,23 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             class: "{shell_cls}",
             "data-theme": "{theme_attr}",
             onmouseup: move |_| {
-                let has_pointer = viewport_live.has_active_pointer_drag();
-                let (has_sidebar, has_gizmo, has_sketch_drag) = {
+                drag_window_w.set(0.0);
+                let has_pointer = live_shell_up.has_active_pointer_drag();
+                let (has_sidebar, has_gizmo, has_sketch_drag, has_dock_resize) = {
                     let app = state.read();
                     (
                         app.sidebar_drag_item.is_some(),
-                        app.active_gizmo_drag.is_some() || viewport_live.has_active_gizmo_drag(),
-                        app.active_sketch_drag.is_some() || viewport_live.has_active_sketch_drag(),
+                        app.active_gizmo_drag.is_some() || live_shell_up.has_active_gizmo_drag(),
+                        app.active_sketch_drag.is_some() || live_shell_up.has_active_sketch_drag(),
+                        app.active_dock_resize.is_some(),
                     )
                 };
-                if has_sidebar || has_gizmo || has_sketch_drag || has_pointer {
-                    let _ = viewport_live.take_pointer_drag();
+                if has_sidebar || has_gizmo || has_sketch_drag || has_pointer || has_dock_resize {
+                    let _ = live_shell_up.take_pointer_drag();
                     let mut app = state.write();
-                    viewport_live.flush_to_state(&mut app);
+                    live_shell_up.flush_to_state(&mut app);
                     app.sidebar_drag_item = None;
+                    app.active_dock_resize = None;
                     if app.active_gizmo_drag.is_some() {
                         if let Err(err) = app.commit_gizmo_drag() {
                             app.toast = Some((true, format!("{err}")));
@@ -614,16 +656,132 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     }
                     let _ = app.sketch_pointer_up();
                     sync_bridge(&bridge.read(), &app);
-                    viewport_live.reset_from_state(&app);
+                    live_shell_up.reset_from_state(&app);
                 }
             },
             TopBar {}
-            main { class: "{body_cls}",
+            main {
+                class: "{body_cls}",
+                style: "{body_style}",
+                onmounted: move |evt| {
+                    let data = evt.data();
+                    dioxus_native::prelude::spawn(async move {
+                        if let Ok(rect) = data.get_client_rect().await
+                            && rect.size.width.is_finite()
+                            && rect.size.width > 1.0
+                            && (*body_width.peek() - rect.size.width).abs() > 0.5
+                        {
+                            body_width.set(rect.size.width);
+                        }
+                    });
+                },
+                onresize: move |evt| {
+                    if let Ok(sz) = evt.get_border_box_size()
+                        && sz.width.is_finite()
+                        && sz.width > 1.0
+                        && (*body_width.peek() - sz.width).abs() > 0.5
+                    {
+                        body_width.set(sz.width);
+                    }
+                },
+                onmousemove: move |evt| {
+                    let target = state.peek().active_dock_resize;
+                    let Some(target) = target else {
+                        return;
+                    };
+                    let coords = evt.client_coordinates();
+                    if !coords.x.is_finite() {
+                        return;
+                    }
+                    let cached_w = *drag_window_w.read();
+                    let window_w = if cached_w.is_finite() && cached_w > 1.0 {
+                        cached_w
+                    } else {
+                        resolve_body_window_width(
+                            &state.peek(),
+                            win_body_move.as_ref(),
+                            *body_width.read(),
+                        )
+                    };
+                    let mut app = state.write();
+                    let norm_zoom = crate::settings::normalize_ui_zoom_percent(app.ui_zoom_percent);
+                    let zoom_factor = f64::from(norm_zoom) / 100.0;
+                    match target {
+                        DockResizeTarget::LeftBrowser => {
+                            let rail_base_px =
+                                responsive_dock_widths(window_w.round().max(1.0) as u32).0;
+                            let rail_w = f64::from(scale_chrome_px(rail_base_px, norm_zoom));
+                            let next_w = ((coords.x - rail_w).max(0.0) / zoom_factor).round() as u32;
+                            app.set_left_dock_width(next_w);
+                        }
+                        DockResizeTarget::RightInspector => {
+                            let next_w =
+                                ((window_w - coords.x).max(0.0) / zoom_factor).round() as u32;
+                            app.set_right_inspector_width(next_w);
+                        }
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                    live_body_move.reset_from_state(&app);
+                },
+                onmouseup: move |_| {
+                    drag_window_w.set(0.0);
+                    if state.peek().active_dock_resize.is_some() {
+                        state.write().active_dock_resize = None;
+                    }
+                },
                 if !zen_mode {
                     WorkspaceRail {}
                 }
                 if left_open {
                     Sidebar {}
+                    div {
+                        id: "dock.resize.left",
+                        class: "{left_handle_cls}",
+                        tabindex: "0",
+                        title: "Drag to resize Browser (double-click to reset)",
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "dock.resize.left",
+                                evt.data(),
+                            );
+                        },
+                        onmousedown: move |evt| {
+                            evt.stop_propagation();
+                            let w = resolve_body_window_width(
+                                &state.peek(),
+                                win_left_down.as_ref(),
+                                *body_width.read(),
+                            );
+                            drag_window_w.set(w);
+                            state.write().active_dock_resize = Some(DockResizeTarget::LeftBrowser);
+                        },
+                        ondoubleclick: move |evt| {
+                            evt.stop_propagation();
+                            drag_window_w.set(0.0);
+                            let mut app = state.write();
+                            app.active_dock_resize = None;
+                            app.reset_dock_width(DockResizeTarget::LeftBrowser);
+                            sync_bridge(&bridge.read(), &app);
+                            live_left_dbl.reset_from_state(&app);
+                        },
+                        onkeydown: move |evt: KeyboardEvent| {
+                            let w = resolve_body_window_width(
+                                &state.peek(),
+                                win_left_key.as_ref(),
+                                *body_width.read(),
+                            );
+                            handle_dock_resize_keydown(
+                                &evt,
+                                DockResizeTarget::LeftBrowser,
+                                w,
+                                state,
+                                bridge,
+                                &live_left_key,
+                            );
+                        },
+                    }
                 }
                 div { class: "central-region",
                     if !zen_mode && workspace != WorkspaceMode::Sim {
@@ -632,6 +790,55 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     Viewport {}
                 }
                 if right_open {
+                    div {
+                        id: "dock.resize.right",
+                        class: "{right_handle_cls}",
+                        tabindex: "0",
+                        title: "Drag to resize Inspector (double-click to reset)",
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "dock.resize.right",
+                                evt.data(),
+                            );
+                        },
+                        onmousedown: move |evt| {
+                            evt.stop_propagation();
+                            let w = resolve_body_window_width(
+                                &state.peek(),
+                                win_right_down.as_ref(),
+                                *body_width.read(),
+                            );
+                            drag_window_w.set(w);
+                            state.write().active_dock_resize =
+                                Some(DockResizeTarget::RightInspector);
+                        },
+                        ondoubleclick: move |evt| {
+                            evt.stop_propagation();
+                            drag_window_w.set(0.0);
+                            let mut app = state.write();
+                            app.active_dock_resize = None;
+                            app.reset_dock_width(DockResizeTarget::RightInspector);
+                            sync_bridge(&bridge.read(), &app);
+                            live_right_dbl.reset_from_state(&app);
+                        },
+                        onkeydown: move |evt: KeyboardEvent| {
+                            let w = resolve_body_window_width(
+                                &state.peek(),
+                                win_right_key.as_ref(),
+                                *body_width.read(),
+                            );
+                            handle_dock_resize_keydown(
+                                &evt,
+                                DockResizeTarget::RightInspector,
+                                w,
+                                state,
+                                bridge,
+                                &live_right_key,
+                            );
+                        },
+                    }
                     Inspector {}
                 }
             }
@@ -1331,4 +1538,176 @@ fn match_toolbar_shortcut(ch: &str, profile: WorkspaceProfile) -> Option<(&'stat
         ([b'k' | b'K'], WorkspaceProfile::Direct) => Some(("Knife", CadIcon::Trim)),
         _ => None,
     }
+}
+
+fn resolve_body_window_width(
+    state: &StudioState,
+    window_ctx: Option<&Arc<dyn Window>>,
+    measured_body_w: f64,
+) -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(win) = window_ctx {
+        let (_, (win_w, _)) = read_window_pos_and_logical_size(win.as_ref());
+        if win_w > 0 {
+            return f64::from(win_w);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = window_ctx;
+
+    if measured_body_w.is_finite() && measured_body_w > 1.0 {
+        return measured_body_w;
+    }
+
+    let metrics = compute_layout(state, 0, 0);
+    let scale = if state.dpi_scale.is_finite() && state.dpi_scale > 0.0 {
+        f64::from(state.dpi_scale)
+    } else {
+        1.0
+    };
+    (f64::from(metrics.left_dock_px)
+        + (f64::from(state.viewport_size.0.max(1)) / scale)
+        + f64::from(metrics.right_inspector_px))
+    .max(1.0)
+}
+
+fn compute_body_dock_style(
+    app: &StudioState,
+    window_w: f64,
+    left_open: bool,
+    right_open: bool,
+) -> String {
+    if app.zen_mode {
+        return String::new();
+    }
+    let has_custom_left = left_open && app.left_dock_width_px.is_some();
+    let has_custom_right = right_open && app.right_inspector_width_px.is_some();
+    if !has_custom_left && !has_custom_right {
+        return String::new();
+    }
+    let win_w_u32 = if window_w.is_finite() && window_w > 1.0 {
+        window_w.round() as u32
+    } else {
+        0
+    };
+    let mut style = String::new();
+    if win_w_u32 > 0 {
+        let metrics = compute_layout(app, win_w_u32, 1000);
+        let (rail_base_px, base_left, base_right) = responsive_dock_widths(win_w_u32);
+        let rail_px = scale_chrome_px(rail_base_px, app.ui_zoom_percent);
+        let sidebar_px = metrics.left_dock_px.saturating_sub(rail_px);
+        let right_px = metrics.right_inspector_px;
+        let unshrunk_left = if left_open {
+            scale_chrome_px(
+                app.left_dock_width_px
+                    .unwrap_or(base_left)
+                    .clamp(LEFT_DOCK_MIN_PX, LEFT_DOCK_MAX_PX),
+                app.ui_zoom_percent,
+            )
+        } else {
+            0
+        };
+        let unshrunk_right = if right_open {
+            scale_chrome_px(
+                app.right_inspector_width_px
+                    .unwrap_or(base_right)
+                    .clamp(RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_MAX_PX),
+                app.ui_zoom_percent,
+            )
+        } else {
+            0
+        };
+        if left_open && (has_custom_left || sidebar_px < unshrunk_left) {
+            let _ = std::fmt::Write::write_fmt(
+                &mut style,
+                format_args!("--left-dock-w: {sidebar_px}px; "),
+            );
+        }
+        if right_open && (has_custom_right || right_px < unshrunk_right) {
+            let _ = std::fmt::Write::write_fmt(
+                &mut style,
+                format_args!("--right-dock-w: {right_px}px; "),
+            );
+        }
+    } else {
+        if let Some(w) = app.left_dock_width_px
+            && left_open
+        {
+            let scaled = scale_chrome_px(
+                w.clamp(LEFT_DOCK_MIN_PX, LEFT_DOCK_MAX_PX),
+                app.ui_zoom_percent,
+            );
+            let _ =
+                std::fmt::Write::write_fmt(&mut style, format_args!("--left-dock-w: {scaled}px; "));
+        }
+        if let Some(w) = app.right_inspector_width_px
+            && right_open
+        {
+            let scaled = scale_chrome_px(
+                w.clamp(RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_MAX_PX),
+                app.ui_zoom_percent,
+            );
+            let _ = std::fmt::Write::write_fmt(
+                &mut style,
+                format_args!("--right-dock-w: {scaled}px; "),
+            );
+        }
+    }
+    style
+}
+
+fn handle_dock_resize_keydown(
+    evt: &KeyboardEvent,
+    target: DockResizeTarget,
+    window_w: f64,
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    viewport_live: &ViewportLiveSlice,
+) {
+    let delta: Option<i32> = match evt.key() {
+        KbKey::Named(KbNamedKey::ArrowLeft) => match target {
+            DockResizeTarget::LeftBrowser => Some(-16),
+            DockResizeTarget::RightInspector => Some(16),
+        },
+        KbKey::Named(KbNamedKey::ArrowRight) => match target {
+            DockResizeTarget::LeftBrowser => Some(16),
+            DockResizeTarget::RightInspector => Some(-16),
+        },
+        KbKey::Named(KbNamedKey::Home) => {
+            evt.prevent_default();
+            evt.stop_propagation();
+            let mut app = state.write();
+            app.reset_dock_width(target);
+            sync_bridge(&bridge.read(), &app);
+            viewport_live.reset_from_state(&app);
+            return;
+        }
+        _ => None,
+    };
+    let Some(step) = delta else {
+        return;
+    };
+    evt.prevent_default();
+    evt.stop_propagation();
+    let win_w_u32 = window_w.round().max(1.0) as u32;
+    let (_, base_left, base_right) = responsive_dock_widths(win_w_u32);
+    let mut app = state.write();
+    match target {
+        DockResizeTarget::LeftBrowser => {
+            let cur = app
+                .left_dock_width_px
+                .unwrap_or(base_left)
+                .clamp(LEFT_DOCK_MIN_PX, LEFT_DOCK_MAX_PX);
+            app.set_left_dock_width(cur.saturating_add_signed(step));
+        }
+        DockResizeTarget::RightInspector => {
+            let cur = app
+                .right_inspector_width_px
+                .unwrap_or(base_right)
+                .clamp(RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_MAX_PX);
+            app.set_right_inspector_width(cur.saturating_add_signed(step));
+        }
+    }
+    sync_bridge(&bridge.read(), &app);
+    viewport_live.reset_from_state(&app);
 }

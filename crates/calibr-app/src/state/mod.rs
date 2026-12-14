@@ -34,7 +34,6 @@ mod tool_setup;
 mod viewport_live;
 mod workspace;
 
-pub(crate) use actions::parse_workspace_mode;
 pub(crate) use assembly::is_identity_se3;
 pub use compute::ComputeRevisionStamp;
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,11 +79,13 @@ pub use viewport_live::{
 };
 pub use workspace::{
     AssemblyComponentRecord, BodyTreeRow, CommandPaletteItem, CommandPaletteState,
-    DocumentTabSummary, DrawingSheetConfig, FeatureBuilderKind, FeatureBuilderState,
-    FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState, InspectorPanel,
-    LEFT_DOCK_WIDTH_PX, LayoutMetrics, ParamRow, PartCollectorTarget, PopupDragMode,
-    PopupDragState, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, SidebarDragItem,
-    SketchSessionState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WORKSPACE_RAIL_WIDTH_PX,
-    WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout, responsive_dock_widths,
+    DockResizeTarget, DocumentTabSummary, DrawingSheetConfig, FeatureBuilderKind,
+    FeatureBuilderState, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
+    InspectorPanel, LEFT_DOCK_MAX_PX, LEFT_DOCK_MIN_PX, LEFT_DOCK_WIDTH_PX, LayoutMetrics,
+    MIN_VIEWPORT_WIDTH_PX, ParamRow, PartCollectorTarget, PopupDragMode, PopupDragState,
+    RIGHT_INSPECTOR_MAX_PX, RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX,
+    SidebarDragItem, SketchSessionState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX,
+    WORKSPACE_RAIL_WIDTH_PX, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
+    responsive_dock_widths,
 };
 pub(crate) use workspace::{DocumentSessionSnapshot, DocumentTabEntry, scale_chrome_px};

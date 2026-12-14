@@ -40,6 +40,30 @@ pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 384;
 /// Bottom status strip height in logical pixels when visible.
 pub const STATUS_BAR_HEIGHT_PX: u32 = 28;
 
+/// Minimum user-resized width of the left Browser dock in logical pixels.
+pub const LEFT_DOCK_MIN_PX: u32 = 240;
+
+/// Maximum user-resized width of the left Browser dock in logical pixels.
+pub const LEFT_DOCK_MAX_PX: u32 = 480;
+
+/// Minimum user-resized width of the right Inspector dock in logical pixels.
+pub const RIGHT_INSPECTOR_MIN_PX: u32 = 300;
+
+/// Maximum user-resized width of the right Inspector dock in logical pixels.
+pub const RIGHT_INSPECTOR_MAX_PX: u32 = 520;
+
+/// Minimum central viewport width preserved before open docks shrink proportionally.
+pub const MIN_VIEWPORT_WIDTH_PX: u32 = 480;
+
+/// Active dock edge being drag-resized by the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockResizeTarget {
+    /// Left Model/Workbench Browser dock divider.
+    LeftBrowser,
+    /// Right contextual Inspector dock divider.
+    RightInspector,
+}
+
 /// Top-level modeling workspace tabs shown in Row 1 of the Studio top bar.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -341,17 +365,41 @@ pub fn compute_layout(state: &StudioState, width: u32, height: u32) -> LayoutMet
     } else {
         scale_chrome_px(rail_base_px, state.ui_zoom_percent)
     };
-    let sidebar_px = if state.zen_mode || !state.left_dock_open {
+    let browser_target_px = state
+        .left_dock_width_px
+        .unwrap_or(browser_base_px)
+        .clamp(LEFT_DOCK_MIN_PX, LEFT_DOCK_MAX_PX);
+    let inspector_target_px = state
+        .right_inspector_width_px
+        .unwrap_or(inspector_base_px)
+        .clamp(RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_MAX_PX);
+    let mut sidebar_px = if state.zen_mode || !state.left_dock_open {
         0
     } else {
-        scale_chrome_px(browser_base_px, state.ui_zoom_percent)
+        scale_chrome_px(browser_target_px, state.ui_zoom_percent)
     };
+    let mut right_inspector_px = if state.zen_mode || !state.has_docked_inspector() {
+        0
+    } else {
+        scale_chrome_px(inspector_target_px, state.ui_zoom_percent)
+    };
+
+    if width > 0 {
+        let dock_sum = sidebar_px.saturating_add(right_inspector_px);
+        let max_dock_sum = width
+            .saturating_sub(rail_px)
+            .saturating_sub(MIN_VIEWPORT_WIDTH_PX);
+        if dock_sum > 0 && dock_sum > max_dock_sum {
+            let shrunk_sidebar = ((u64::from(sidebar_px) * u64::from(max_dock_sum))
+                + u64::from(dock_sum / 2))
+                / u64::from(dock_sum);
+            sidebar_px = (shrunk_sidebar as u32).min(max_dock_sum);
+            if right_inspector_px > 0 {
+                right_inspector_px = max_dock_sum.saturating_sub(sidebar_px);
+            }
+        }
+    }
     let left_dock_px = rail_px + sidebar_px;
-    let right_inspector_px = if state.zen_mode || !state.has_docked_inspector() {
-        0
-    } else {
-        scale_chrome_px(inspector_base_px, state.ui_zoom_percent)
-    };
 
     let vp_w = width
         .saturating_sub(left_dock_px)
@@ -1222,11 +1270,79 @@ mod tests {
         assert_eq!(m_compact.right_inspector_px, 320);
 
         let m_narrow = compute_layout(&state, 1024, 768);
-        assert_eq!(m_narrow.left_dock_px, 48 + 240);
-        assert_eq!(m_narrow.right_inspector_px, 300);
+        assert_eq!(m_narrow.left_dock_px, 48 + 220);
+        assert_eq!(m_narrow.right_inspector_px, 276);
+        assert_eq!(m_narrow.viewport_rect[2], MIN_VIEWPORT_WIDTH_PX);
 
         let m_min = compute_layout(&state, 960, 600);
-        assert_eq!(m_min.left_dock_px, 48 + 240);
+        assert_eq!(m_min.left_dock_px, 48 + 192);
         assert_eq!(m_min.right_inspector_px, 240);
+        assert_eq!(m_min.viewport_rect[2], MIN_VIEWPORT_WIDTH_PX);
+    }
+
+    #[test]
+    fn dock_resize_clamping_reset_and_compute_layout() {
+        let mut state = StudioState::blank();
+        assert_eq!(state.left_dock_width_px, None);
+        assert_eq!(state.right_inspector_width_px, None);
+        assert_eq!(state.active_dock_resize, None);
+
+        state.open_feature_builder(FeatureBuilderKind::Extrude);
+
+        let rev0 = state.layout_revision;
+        state.set_left_dock_width(120);
+        assert_eq!(state.left_dock_width_px, Some(LEFT_DOCK_MIN_PX));
+        assert!(state.layout_revision > rev0);
+
+        let rev1 = state.layout_revision;
+        state.set_left_dock_width(720);
+        assert_eq!(state.left_dock_width_px, Some(LEFT_DOCK_MAX_PX));
+        assert!(state.layout_revision > rev1);
+
+        state.set_left_dock_width(360);
+        assert_eq!(state.left_dock_width_px, Some(360));
+
+        let rev2 = state.layout_revision;
+        state.set_right_inspector_width(150);
+        assert_eq!(state.right_inspector_width_px, Some(RIGHT_INSPECTOR_MIN_PX));
+        assert!(state.layout_revision > rev2);
+
+        let rev3 = state.layout_revision;
+        state.set_right_inspector_width(900);
+        assert_eq!(state.right_inspector_width_px, Some(RIGHT_INSPECTOR_MAX_PX));
+        assert!(state.layout_revision > rev3);
+
+        state.set_right_inspector_width(420);
+        assert_eq!(state.right_inspector_width_px, Some(420));
+
+        let custom = compute_layout(&state, 1920, 1080);
+        assert_eq!(custom.left_dock_px, WORKSPACE_RAIL_WIDTH_PX + 360);
+        assert_eq!(custom.right_inspector_px, 420);
+        assert_eq!(custom.viewport_rect[2], 1920 - 64 - 360 - 420);
+
+        // Proportional shrink preserves MIN_VIEWPORT_WIDTH_PX when both docks exceed budget.
+        state.set_left_dock_width(LEFT_DOCK_MAX_PX);
+        state.set_right_inspector_width(RIGHT_INSPECTOR_MAX_PX);
+        let constrained = compute_layout(&state, 1280, 720);
+        assert_eq!(constrained.left_dock_px, 56 + 357);
+        assert_eq!(constrained.right_inspector_px, 387);
+        assert_eq!(constrained.viewport_rect[2], MIN_VIEWPORT_WIDTH_PX);
+
+        let rev4 = state.layout_revision;
+        state.reset_dock_width(DockResizeTarget::LeftBrowser);
+        assert_eq!(state.left_dock_width_px, None);
+        assert!(state.layout_revision > rev4);
+
+        let rev5 = state.layout_revision;
+        state.reset_dock_width(DockResizeTarget::RightInspector);
+        assert_eq!(state.right_inspector_width_px, None);
+        assert!(state.layout_revision > rev5);
+
+        let restored = compute_layout(&state, 1920, 1080);
+        assert_eq!(
+            restored.left_dock_px,
+            WORKSPACE_RAIL_WIDTH_PX + LEFT_DOCK_WIDTH_PX
+        );
+        assert_eq!(restored.right_inspector_px, RIGHT_INSPECTOR_WIDTH_PX);
     }
 }

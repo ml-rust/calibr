@@ -32,6 +32,7 @@ use crate::femr_bridge::{
     self, FemrStructural, FemrStudyInputs, M_TO_MM, MM_TO_M, PA_TO_MPA, sim_error,
 };
 use crate::mesher::{AnalysisImprintMap, TetMesh};
+use crate::thermomech::ConvectionBc;
 
 /// Solves 3D linear static elasticity on a `Tet4` or `Tet10` mesh using `numr::Runtime`
 /// with the default [`StaticSolverConfig`] (`SparsePreconditioner::Jacobi`).
@@ -154,13 +155,42 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_tet_thermal_with_convections::<R>(
+        mesh,
+        material,
+        fixed_temps,
+        heat_fluxes,
+        &[],
+        client,
+        dtype,
+    )
+}
+
+/// Solves steady-state isotropic heat conduction on a `Tet4` or `Tet10` mesh with prescribed
+/// temperatures (`degC`), surface heat fluxes (`W/m^2`), and Robin surface convection
+/// boundaries (`h` in `W/(m^2*K)`, `T_ambient` in `degC`).
+pub fn solve_tet_thermal_with_convections<R>(
+    mesh: &TetMesh,
+    material: &IsotropicMaterial,
+    fixed_temps: &[FixedTemperatureBc],
+    heat_fluxes: &[SurfaceHeatFlux],
+    convections: &[ConvectionBc],
+    client: &R::Client,
+    dtype: DType,
+) -> Result<ThermalFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
     check_float_dtype::<R>(dtype)?;
     let femr_mesh = femr_bridge::femr_mesh(mesh)?;
     let femr_material = femr_bridge::femr_material(material);
     let fixed = femr_bridge::femr_fixed_temperatures(fixed_temps);
     let fluxes = femr_bridge::femr_heat_fluxes(heat_fluxes);
-    let problem =
-        TetThermalProblem::new(&femr_mesh, &femr_material, &fixed).with_heat_fluxes(&fluxes);
+    let films = femr_bridge::femr_convections(convections);
+    let problem = TetThermalProblem::new(&femr_mesh, &femr_material, &fixed)
+        .with_heat_fluxes(&fluxes)
+        .with_convections(&films);
     let sol = femr::solver::solve_tet_thermal::<R>(client, &problem, dtype, &SolveOptions::new())
         .map_err(sim_error)?;
     Ok(femr_bridge::thermal_result(sol))

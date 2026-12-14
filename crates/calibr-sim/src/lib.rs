@@ -41,7 +41,7 @@ pub use fea::{
     compute_nodal_fos, compute_reaction_equilibrium, probe_point_stress, solve_h_adaptive_static,
     solve_load_cases_and_combinations, solve_simp_topology, solve_static_study, solve_tet_buckling,
     solve_tet_buckling_with_cancel, solve_tet_modal, solve_tet_modal_with_cancel, solve_tet_static,
-    solve_tet_static_with_config, solve_tet_thermal,
+    solve_tet_static_with_config, solve_tet_thermal, solve_tet_thermal_with_convections,
 };
 pub use handoff::{export_gmsh_msh41, export_inp};
 pub use mesher::{

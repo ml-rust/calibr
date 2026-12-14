@@ -642,6 +642,11 @@ pub fn export_scene_with_eval_and_meshes(
         "GLB" | "GLTF" => export_glb(&meshes)?,
         "DXF" => {
             if let Some(ev) = eval
+                && let Some(flat) = ev.flat_patterns.values().next()
+                && let Ok(dxf) = crate::state::build_flat_pattern_dxf_string(flat, "Calibr Sheet")
+            {
+                dxf.into_bytes()
+            } else if let Some(ev) = eval
                 && let Ok(sheet) = build_hlr_drawing_sheet_from_eval(ev, "Calibr Part")
                 && let Ok(dxf) = export_sheet_dxf(&sheet)
             {

@@ -26,6 +26,64 @@ use crate::viewport_bridge::{
 
 use super::support::sample_box_state;
 
+type EdgePick = (cadr::brep::EdgeId, [f64; 3]);
+
+fn pick_parallel_loft_edges(state: &StudioState) -> Result<(BodyId, Vec<EdgePick>), AppError> {
+    let eval = state
+        .last_eval
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing eval".to_string()))?;
+    let (&bid, b) = eval
+        .bodies
+        .iter()
+        .next()
+        .ok_or_else(|| AppError::Render("missing default body".to_string()))?;
+    let mut candidates = Vec::new();
+    for eid in b.solid.edge_ids() {
+        let e = b
+            .solid
+            .model
+            .edges
+            .get(eid)
+            .ok_or_else(|| AppError::Render("missing edge".to_string()))?;
+        let p0 = e
+            .curve
+            .try_eval(e.t_range.0)
+            .map_err(|err| AppError::Render(err.to_string()))?;
+        let p1 = e
+            .curve
+            .try_eval(e.t_range.1)
+            .map_err(|err| AppError::Render(err.to_string()))?;
+        let pm = e
+            .curve
+            .try_eval(0.5 * (e.t_range.0 + e.t_range.1))
+            .map_err(|err| AppError::Render(err.to_string()))?;
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dz = p1[2] - p0[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if len > 1e-6 {
+            candidates.push((eid, pm, [dx / len, dy / len, dz / len]));
+        }
+    }
+    let mut pts = Vec::new();
+    'pair: for (i, &(eid_a, pm_a, dir_a)) in candidates.iter().enumerate() {
+        for &(eid_b, pm_b, dir_b) in candidates.iter().skip(i + 1) {
+            let dot = dir_a[0] * dir_b[0] + dir_a[1] * dir_b[1] + dir_a[2] * dir_b[2];
+            let dpx = pm_b[0] - pm_a[0];
+            let dpy = pm_b[1] - pm_a[1];
+            let dpz = pm_b[2] - pm_a[2];
+            let sep = (dpx * dpx + dpy * dpy + dpz * dpz).sqrt();
+            if dot > 0.99 && sep > 1.0 {
+                pts.push((eid_a, pm_a));
+                pts.push((eid_b, pm_b));
+                break 'pair;
+            }
+        }
+    }
+    Ok((bid, pts))
+}
+
 #[test]
 fn orbit_by_performs_zero_mesh_rebuilds() -> Result<(), AppError> {
     let mut state = sample_box_state()?;
@@ -2670,6 +2728,21 @@ fn g0d5_toolbar_and_palette_open_setup_without_silent_mutation() -> Result<(), A
         &state.inspector,
         InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::SurfaceLoft
     ));
+    let (loft_bid, loft_edges) = pick_parallel_loft_edges(&state)?;
+    assert_eq!(loft_edges.len(), 2);
+    for (eid, pt) in loft_edges {
+        let hit = calibr::view::PickHit {
+            body_id: loft_bid,
+            entity: calibr::view::PickEntity::Edge(eid),
+            point: pt,
+            normal: [0.0, 0.0, 1.0],
+            shading_normal: [0.0, 0.0, 1.0],
+            distance: 1.0,
+        };
+        assert!(
+            state.apply_part_collector_hits(crate::state::PartCollectorTarget::ToolEdges, &[hit])
+        );
+    }
     state.apply_tool_setup()?;
     assert_ne!(state.history.doc.content_hash(), base_hash);
     assert!(state.bodies.iter().any(|b| b.is_open_surface));
@@ -3569,5 +3642,313 @@ fn g2_1_multi_sheet_drawing_iso_first_angle_title_block_and_pdfa2b() -> Result<(
     let pdf_bytes = std::fs::read(&pdf_path)
         .map_err(|e| AppError::Cli(format!("failed to read exported pdf: {e}")))?;
     assert!(pdf_bytes.starts_with(b"%PDF-"));
+    Ok(())
+}
+
+#[test]
+fn g2_2_surface_collectors_curvature_combs_zebra_and_user_thicken() -> Result<(), AppError> {
+    use crate::state::{PartCollectorTarget, ToolSetupKind};
+    use calibr::view::{PickEntity, PickHit, ShadingMode};
+
+    // Blank document without edges or sketches must reject surface_loft cleanly (no synthetic stub).
+    let mut blank = StudioState::blank();
+    assert!(blank.surface_loft().is_err());
+
+    // Pick 2 distinct B-Rep edges on default box via SurfaceLoft ToolSetup collector.
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Surface);
+    let (bid, edges_vec) = pick_parallel_loft_edges(&state)?;
+    assert_eq!(edges_vec.len(), 2);
+
+    state.open_tool_setup(ToolSetupKind::SurfaceLoft);
+    for (eid, pt) in edges_vec {
+        let hit = PickHit {
+            body_id: bid,
+            entity: PickEntity::Edge(eid),
+            point: pt,
+            normal: [0.0, 0.0, 1.0],
+            shading_normal: [0.0, 0.0, 1.0],
+            distance: 1.0,
+        };
+        assert!(state.apply_part_collector_hits(PartCollectorTarget::ToolEdges, &[hit]));
+    }
+    state.apply_tool_setup()?;
+    assert!(
+        state.bodies.iter().any(|b| b.is_open_surface),
+        "expected SurfaceLoft from picked B-Rep edges to produce an open surface body"
+    );
+
+    // Offset and Thicken via ToolSetup and InspectorPanel::SurfaceKnit (with user thicken_mm != 2.0).
+    let open_bid = state
+        .bodies
+        .iter()
+        .find(|b| b.is_open_surface)
+        .map(|b| b.id)
+        .ok_or_else(|| AppError::Render("missing open surface body".to_string()))?;
+    state.scene.selection.selected_bodies.clear();
+    state
+        .scene
+        .selection
+        .selected_bodies
+        .insert(calibr::model::BodyId(open_bid));
+    state.open_tool_setup(ToolSetupKind::SurfaceOffset);
+    state.apply_tool_setup()?;
+
+    state.open_surface_knit_inspector(0.02);
+    if let InspectorPanel::SurfaceKnit {
+        ref mut thicken_mm, ..
+    } = state.inspector
+    {
+        *thicken_mm = 3.5;
+    }
+    let user_thicken = match state.inspector {
+        InspectorPanel::SurfaceKnit { thicken_mm, .. } => thicken_mm,
+        _ => 0.0,
+    };
+    assert!((user_thicken - 3.5).abs() < 1e-9);
+    let thicken_res =
+        state.dispatch_human_action(&StudioAction::SurfaceThickenApply { thickness_mm: None })?;
+    assert!(
+        (thicken_res.data["thickness_mm"].as_f64().unwrap_or(0.0) - 3.5).abs() < 1e-9,
+        "expected SurfaceThickenApply to inherit SurfaceKnit::thicken_mm=3.5"
+    );
+
+    // Exact B-Rep surface curvature combs & Zebra reflection shading on cylindrical faces.
+    let mut curv_state = StudioState::blank();
+    curv_state.open_sample("mounting-bracket")?;
+    let on = curv_state.toggle_curvature_combs();
+    assert!(on);
+    assert!(curv_state.show_curvature_combs);
+    assert!(!curv_state.overlay_3d_lines.is_empty());
+    assert!(
+        curv_state.sketch_dof_label.contains("K=") && curv_state.sketch_dof_label.contains("H="),
+        "expected exact B-Rep K and H curvature summary, got {}",
+        curv_state.sketch_dof_label
+    );
+    let off = curv_state.toggle_curvature_combs();
+    assert!(!off);
+    assert!(curv_state.overlay_3d_lines.is_empty());
+
+    assert_ne!(curv_state.scene.shading, ShadingMode::Zebra);
+    curv_state.toggle_zebra_shading();
+    assert_eq!(curv_state.scene.shading, ShadingMode::Zebra);
+    curv_state.toggle_zebra_shading();
+    assert_ne!(curv_state.scene.shading, ShadingMode::Zebra);
+    Ok(())
+}
+
+#[test]
+fn g2_2_sheet_metal_v2_workflows_bend_overlay_and_flat_dxf() -> Result<(), AppError> {
+    use crate::state::ToolSetupKind;
+    use calibr::model::{CstPatch, FeatureDecl, PatchOp};
+    use calibr::sketch::{Sketch2d, SketchPlane};
+
+    let mut state = StudioState::blank();
+    state.set_workspace(WorkspaceMode::SheetMetal);
+
+    // Base flange with DIN 6935 allowance model.
+    state.open_tool_setup(ToolSetupKind::SheetBaseFlange);
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.sheet_allowance_model = "DIN6935".to_string();
+    }
+    state.apply_tool_setup()?;
+
+    // Edge flange, Hem, and Jog on distinct edges via ToolSetup.
+    state.open_tool_setup(ToolSetupKind::SheetEdgeFlange);
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.mode = "Right".to_string();
+    }
+    state.apply_tool_setup()?;
+    state.open_tool_setup(ToolSetupKind::SheetHem);
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.mode = "Left".to_string();
+    }
+    state.apply_tool_setup()?;
+    state.open_tool_setup(ToolSetupKind::SheetJog);
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.mode = "Front".to_string();
+    }
+    state.apply_tool_setup()?;
+
+    // Unfold via SheetUnfold with 3D bend-line overlay active.
+    state.open_tool_setup(ToolSetupKind::SheetUnfold);
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.show_bend_lines = true;
+    }
+    state.apply_tool_setup()?;
+    assert!(
+        !state.overlay_3d_lines.is_empty(),
+        "expected 3D bend-line overlay segments after SheetUnfold"
+    );
+    let overlay_off = state.toggle_feature_edit_flag("3D Bend Overlay")?;
+    assert!(!overlay_off);
+    assert!(state.overlay_3d_lines.is_empty());
+    let overlay_on = state.toggle_feature_edit_flag("3D Bend Overlay")?;
+    assert!(overlay_on);
+    assert!(!state.overlay_3d_lines.is_empty());
+
+    // Export AC1015 flat-pattern DXF with BEND_UP / BEND_DOWN layers.
+    struct LocalTempDir(std::path::PathBuf);
+    impl Drop for LocalTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = LocalTempDir(
+        std::env::temp_dir().join(format!("calibr_g2_2_sheet_dxf_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0)?;
+    let dxf_path = dir.0.join("bracket_flat.dxf");
+    let written = state.sheet_export_flat_pattern_dxf(&dxf_path)?;
+    assert!(written > 0);
+    let dxf_txt = std::fs::read_to_string(&dxf_path)?;
+    assert!(dxf_txt.contains("AC1015"));
+    assert!(dxf_txt.contains("BEND_UP") || dxf_txt.contains("BEND_DOWN"));
+
+    // Contour flange from a real 2D open-polyline sketch via ToolSetupKind::SheetContourFlange.
+    let mut sk = Sketch2d::new(SketchPlane::xy());
+    sk.add_line([0.0, 0.0], [30.0, 0.0], false, false)
+        .map_err(|e| AppError::Render(e.to_string()))?;
+    sk.add_line([30.0, 0.0], [30.0, 20.0], false, false)
+        .map_err(|e| AppError::Render(e.to_string()))?;
+    let sk_json = serde_json::to_string(&sk).map_err(|e| AppError::Render(e.to_string()))?;
+    let sk_fid = state.next_feature_id();
+    let mut sk_params = std::collections::BTreeMap::new();
+    sk_params.insert(
+        "sketch_json".to_string(),
+        crate::state::evaluate::quote_cst_string(&sk_json),
+    );
+    let sk_name = "ContourProfile".to_string();
+    state.apply_cst_patch(
+        CstPatch::new(vec![PatchOp::InsertFeature {
+            before: state.insert_before_feature(),
+            feature: Box::new(
+                FeatureDecl::new(sk_fid, "sketch", sk_name.clone()).with_params(sk_params),
+            ),
+        }]),
+        "Add contour flange profile sketch",
+    )?;
+    state.open_tool_setup(ToolSetupKind::SheetContourFlange);
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.sheet_sketch = sk_name;
+        ts.sheet_allowance_model = "BendTable".to_string();
+    }
+    state.apply_tool_setup()?;
+    assert!(state.bodies.len() >= 2);
+    Ok(())
+}
+
+#[test]
+fn g2_2_exact_brep_measure_and_inertia_tensor_readout() -> Result<(), AppError> {
+    use cadr::brep::Surface;
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // 1. Face-face min distance between +Z and -Z faces of default box -> exact plane separation.
+    let (bid, face_pos_z, face_neg_z, expected_z_dist, edge_a, edge_b) = {
+        let eval = state
+            .last_eval
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing eval".to_string()))?;
+        let (&bid, body) = eval
+            .bodies
+            .iter()
+            .next()
+            .ok_or_else(|| AppError::Render("missing body".to_string()))?;
+        let mut f_top = None;
+        let mut f_bot = None;
+        for fid in body.solid.face_ids() {
+            if let Some(f) = body.solid.model.faces.get(fid)
+                && let Surface::Plane { origin, normal, .. } = f.surface
+            {
+                if normal[2] > 0.9 {
+                    f_top = Some((fid, origin[2]));
+                } else if normal[2] < -0.9 {
+                    f_bot = Some((fid, origin[2]));
+                }
+            }
+        }
+        let edges = body.solid.edge_ids();
+        let (ft, zt) = f_top.ok_or_else(|| AppError::Render("missing +Z face".to_string()))?;
+        let (fb, zb) = f_bot.ok_or_else(|| AppError::Render("missing -Z face".to_string()))?;
+        (bid, ft, fb, (zt - zb).abs(), edges[0], edges[2])
+    };
+    assert!(expected_z_dist > 1.0);
+    state.scene.selection.selected_faces.clear();
+    state.scene.selection.selected_edges.clear();
+    state
+        .scene
+        .selection
+        .selected_faces
+        .insert((bid, face_pos_z));
+    state
+        .scene
+        .selection
+        .selected_faces
+        .insert((bid, face_neg_z));
+    let ff = state.run_live_measure();
+    assert!(
+        (ff.min_distance_mm - expected_z_dist).abs() < 1e-6,
+        "expected exact {expected_z_dist} mm separation between +Z and -Z faces, got {}",
+        ff.min_distance_mm
+    );
+
+    // 2. Two edges exact B-Rep measure.
+    state.scene.selection.selected_faces.clear();
+    state.scene.selection.selected_edges.insert((bid, edge_a));
+    state.scene.selection.selected_edges.insert((bid, edge_b));
+    let ee = state.run_live_measure();
+    assert!(ee.length_a_mm.is_some() && ee.length_b_mm.is_some());
+    assert!(ee.min_distance_mm.is_finite());
+
+    // 3. Exact B-Rep mass properties & inertia tensor.
+    let mp = state
+        .active_measure_mass_properties()
+        .ok_or_else(|| AppError::Render("missing exact B-Rep mass properties".to_string()))?;
+    assert!(mp.volume > 0.0 && mp.surface_area > 0.0 && mp.mass > 0.0);
+    assert!(
+        mp.principal_moments[0] > 0.0
+            && mp.principal_moments[1] > 0.0
+            && mp.principal_moments[2] > 0.0
+    );
+    assert!(mp.inertia_centroid[0][0] > 0.0);
+
+    state.active_measures.clear();
+    let label = state.live_mass_props_label();
+    assert!(label.starts_with("Vol ") && label.contains("cm³"));
+
+    // 4. Cylindrical face single-target measure exposes exact radius on mounting-bracket bore.
+    state.open_sample("mounting-bracket")?;
+    let cyl_pick = {
+        let eval = state
+            .last_eval
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing bracket eval".to_string()))?;
+        let (&b_bid, b_body) = eval
+            .bodies
+            .iter()
+            .next()
+            .ok_or_else(|| AppError::Render("missing bracket body".to_string()))?;
+        let mut found = None;
+        for fid in b_body.solid.face_ids() {
+            if let Some(f) = b_body.solid.model.faces.get(fid)
+                && matches!(f.surface, Surface::Cylinder { .. })
+            {
+                found = Some((b_bid, fid));
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            AppError::Render("missing cylinder face on mounting-bracket".to_string())
+        })?
+    };
+    state.scene.selection.selected_faces.clear();
+    state.scene.selection.selected_edges.clear();
+    state.scene.selection.selected_faces.insert(cyl_pick);
+    let cyl_res = state.run_live_measure();
+    assert!(cyl_res.radius_a_mm.unwrap_or(0.0) > 0.0);
     Ok(())
 }

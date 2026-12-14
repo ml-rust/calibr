@@ -59,6 +59,7 @@ pub use part_types::{
     ExplodeStepEntry, MakerShapeKind, SketchDimEditState, explode_axis_from_label,
     explode_axis_label,
 };
+pub use sheet_metal::build_flat_pattern_dxf_string;
 pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{
     MaterialCatalogEntry, MaterialLibraryModalState, SimCollectorTarget, SimLoadDirection,

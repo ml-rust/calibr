@@ -1689,7 +1689,10 @@ impl StudioState {
                 )
             }
             StudioAction::SurfaceThickenApply { thickness_mm } => {
-                let thickness = thickness_mm.unwrap_or(2.0);
+                let thickness = thickness_mm.unwrap_or_else(|| match self.inspector {
+                    InspectorPanel::SurfaceKnit { thicken_mm, .. } => thicken_mm,
+                    _ => 2.0,
+                });
                 if !thickness.is_finite() || thickness <= 0.0 {
                     return Err(AppError::Render(
                         "surface thicken thickness_mm must be finite and positive".to_owned(),

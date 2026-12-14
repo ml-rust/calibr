@@ -45,6 +45,8 @@ pub enum ToolSetupKind {
     SurfaceTrim,
     /// Surface UV boundary extension (`distance`).
     SurfaceExtend,
+    /// Surface or solid face offset (`distance`).
+    SurfaceOffset,
     /// Mesh rigid translation (`dx`, `dy`, `dz`).
     MeshMove,
     /// Mesh duplicate body confirmation.
@@ -65,11 +67,17 @@ pub enum ToolSetupKind {
     AssemblyInsert,
     /// Assembly mate solver (`Coincident`, `Concentric`, `Parallel`).
     AssemblyMate,
-    /// Sheet-metal base flange (`width`, `depth`, `thickness`).
+    /// Sheet-metal base flange (`width`, `depth`, `thickness`, `BendAllowanceModel`).
     SheetBaseFlange,
-    /// Sheet-metal edge flange (`edge`, `length`, `angle`, `radius`).
+    /// Sheet-metal edge flange (`edge`, `length`, `angle`, `radius`, `direction`, `relief`).
     SheetEdgeFlange,
-    /// Sheet-metal flat-pattern unfold confirmation.
+    /// Sheet-metal 180-degree hem (`edge`, `length`, `radius`, `direction`, `kind`, `gap`).
+    SheetHem,
+    /// Sheet-metal stepped offset bend-pair jog (`edge`, `offset`, `run`, `angle`, `radius`, `direction`).
+    SheetJog,
+    /// Sheet-metal contour flange (`sketch`/`points`, `width`, `thickness`, `radius`, `BendAllowanceModel`).
+    SheetContourFlange,
+    /// Sheet-metal flat-pattern unfold, 3D bend-line overlay, and DXF export.
     SheetUnfold,
 }
 
@@ -95,6 +103,7 @@ impl ToolSetupKind {
             Self::SurfaceThicken => "Thicken Surface",
             Self::SurfaceTrim => "Trim Surface",
             Self::SurfaceExtend => "Extend Surface",
+            Self::SurfaceOffset => "Offset Surface",
             Self::MeshMove => "Move Mesh",
             Self::MeshCopy => "Copy Mesh",
             Self::MeshScale => "Scale Mesh",
@@ -107,6 +116,9 @@ impl ToolSetupKind {
             Self::AssemblyMate => "Add Assembly Mate",
             Self::SheetBaseFlange => "Base Flange",
             Self::SheetEdgeFlange => "Edge Flange",
+            Self::SheetHem => "Sheet Hem",
+            Self::SheetJog => "Sheet Jog",
+            Self::SheetContourFlange => "Contour Flange",
             Self::SheetUnfold => "Unfold Flat Pattern",
         }
     }
@@ -205,6 +217,48 @@ pub struct ToolSetupState {
     pub mate_secondary_value: String,
     /// Live assembly DOF readout string displayed in `AssemblyMate`.
     pub mate_dof_summary: String,
+    /// Picked multi-edge collector entries `(body_id, anchor, label)` for `SurfaceLoft` / `SurfaceBoundaryFill`.
+    pub surface_edges: Vec<(u64, String, String)>,
+    /// Selected sketch names for `SurfaceLoft` / `SurfaceSweep` / `SurfaceBoundaryFill`.
+    pub surface_sketches: Vec<String>,
+    /// Primary picked edge `(body_id, anchor, label, midpoint)` for `SurfaceSweep` / `SheetEdgeFlange` / `SheetHem` / `SheetJog`.
+    pub tool_edge: Option<(u64, String, String, [f64; 3])>,
+    /// Secondary picked edge `(body_id, anchor, label)` for `SurfaceSweep` rail.
+    pub tool_edge2: Option<(u64, String, String)>,
+    /// Second body ID for `SurfaceTrim` tool surface.
+    pub tool_body2_id: Option<u64>,
+    /// Picked second face PTN anchor for `SurfaceTrim`.
+    pub face2_anchor: Option<String>,
+    /// Display label for `face2_anchor` chip.
+    pub face2_label: String,
+    /// Surface boundary continuity order (`"G0"`, `"G1"`, `"G2"`).
+    pub surface_continuity: String,
+    /// Symmetric flag for `SurfaceThicken`.
+    pub symmetric: bool,
+    /// Keep target positive side flag for `SurfaceTrim`.
+    pub trim_keep_target_positive: bool,
+    /// Keep tool positive side flag for `SurfaceTrim`.
+    pub trim_keep_tool_positive: bool,
+    /// Append trimmed tool faces into target body for `SurfaceTrim`.
+    pub trim_keep_tool: bool,
+    /// Consume tool body after `SurfaceTrim`.
+    pub trim_consume_tool: bool,
+    /// Sheet-metal `BendAllowanceModel` label (`"K-Factor"`, `"DIN 6935"`, `"Bend Table (V-Die)"`).
+    pub sheet_allowance_model: String,
+    /// Sheet-metal K-factor expression (`"0.44"`).
+    pub sheet_k_factor: String,
+    /// Sheet-metal bend fold direction (`"Up"`, `"Down"`).
+    pub sheet_direction: String,
+    /// Sheet-metal corner relief kind (`"Tear"`, `"Mitered"`, `"RoundCorner"`, `"Obround"`, `"Rectangular"`).
+    pub sheet_relief: String,
+    /// Sheet-metal hem profile kind (`"Closed"`, `"Teardrop"`).
+    pub sheet_hem_kind: String,
+    /// Sheet-metal jog bend angle expression (`"45 deg"`).
+    pub sheet_jog_angle: String,
+    /// Selected sketch name for `SheetContourFlange`.
+    pub sheet_sketch: String,
+    /// Toggle 3D bend-line overlay on `SheetUnfold`.
+    pub show_bend_lines: bool,
 }
 
 impl ToolSetupState {
@@ -246,6 +300,27 @@ impl ToolSetupState {
         self.mate_flipped = false;
         self.mate_secondary_value = "1.0".to_string();
         self.mate_dof_summary = "Ready (solve for live DOF)".to_string();
+        self.surface_edges = Vec::new();
+        self.surface_sketches = Vec::new();
+        self.tool_edge = None;
+        self.tool_edge2 = None;
+        self.tool_body2_id = None;
+        self.face2_anchor = None;
+        self.face2_label = String::new();
+        self.surface_continuity = "G2".to_string();
+        self.symmetric = false;
+        self.trim_keep_target_positive = true;
+        self.trim_keep_tool_positive = true;
+        self.trim_keep_tool = false;
+        self.trim_consume_tool = true;
+        self.sheet_allowance_model = "K-Factor".to_string();
+        self.sheet_k_factor = "0.44".to_string();
+        self.sheet_direction = "Up".to_string();
+        self.sheet_relief = "Tear".to_string();
+        self.sheet_hem_kind = "Closed".to_string();
+        self.sheet_jog_angle = "45 deg".to_string();
+        self.sheet_sketch = String::new();
+        self.show_bend_lines = true;
         self
     }
 
@@ -299,6 +374,27 @@ impl ToolSetupState {
                 mate_flipped: false,
                 mate_secondary_value: "1.0".to_string(),
                 mate_dof_summary: "Ready (solve for live DOF)".to_string(),
+                surface_edges: Vec::new(),
+                surface_sketches: Vec::new(),
+                tool_edge: None,
+                tool_edge2: None,
+                tool_body2_id: None,
+                face2_anchor: None,
+                face2_label: String::new(),
+                surface_continuity: "G2".to_string(),
+                symmetric: false,
+                trim_keep_target_positive: true,
+                trim_keep_tool_positive: true,
+                trim_keep_tool: false,
+                trim_consume_tool: true,
+                sheet_allowance_model: "K-Factor".to_string(),
+                sheet_k_factor: "0.44".to_string(),
+                sheet_direction: "Up".to_string(),
+                sheet_relief: "Tear".to_string(),
+                sheet_hem_kind: "Closed".to_string(),
+                sheet_jog_angle: "45 deg".to_string(),
+                sheet_sketch: String::new(),
+                show_bend_lines: true,
             },
             ToolSetupKind::CircularPattern => Self {
                 kind,
@@ -392,6 +488,39 @@ impl ToolSetupState {
                 kind,
                 target_summary,
                 primary_value: "10 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: "u_max".to_string(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
+            ToolSetupKind::SurfaceOffset => Self {
+                kind,
+                target_summary,
+                primary_value: "2 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
+            ToolSetupKind::SurfaceBoundaryFill => Self {
+                kind,
+                target_summary,
+                primary_value: "0.01 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
+            ToolSetupKind::SurfaceTrim => Self {
+                kind,
+                target_summary,
+                primary_value: "0.01 mm".to_string(),
                 secondary_value: String::new(),
                 tertiary_value: String::new(),
                 mode: String::new(),
@@ -498,6 +627,39 @@ impl ToolSetupState {
                 error: None,
                 ..Self::empty_shell(kind, String::new())
             },
+            ToolSetupKind::SheetHem => Self {
+                kind,
+                target_summary,
+                primary_value: "12 mm".to_string(),
+                secondary_value: "0.5 mm".to_string(),
+                tertiary_value: "0.5 mm".to_string(),
+                mode: "right".to_string(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
+            ToolSetupKind::SheetJog => Self {
+                kind,
+                target_summary,
+                primary_value: "10 mm".to_string(),
+                secondary_value: "20 mm".to_string(),
+                tertiary_value: "2 mm".to_string(),
+                mode: "right".to_string(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
+            ToolSetupKind::SheetContourFlange => Self {
+                kind,
+                target_summary,
+                primary_value: "40 mm".to_string(),
+                secondary_value: "2 mm".to_string(),
+                tertiary_value: "2 mm".to_string(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
             ToolSetupKind::SketchConstraint => Self {
                 kind,
                 target_summary,
@@ -513,8 +675,6 @@ impl ToolSetupState {
             | ToolSetupKind::SketchExtend
             | ToolSetupKind::SurfaceLoft
             | ToolSetupKind::SurfaceSweep
-            | ToolSetupKind::SurfaceBoundaryFill
-            | ToolSetupKind::SurfaceTrim
             | ToolSetupKind::MeshCopy
             | ToolSetupKind::MeshRepair
             | ToolSetupKind::MeshConvertToBrep
@@ -573,6 +733,27 @@ impl ToolSetupState {
             mate_flipped: false,
             mate_secondary_value: "1.0".to_string(),
             mate_dof_summary: "Ready (solve for live DOF)".to_string(),
+            surface_edges: Vec::new(),
+            surface_sketches: Vec::new(),
+            tool_edge: None,
+            tool_edge2: None,
+            tool_body2_id: None,
+            face2_anchor: None,
+            face2_label: String::new(),
+            surface_continuity: "G2".to_string(),
+            symmetric: false,
+            trim_keep_target_positive: true,
+            trim_keep_tool_positive: true,
+            trim_keep_tool: false,
+            trim_consume_tool: true,
+            sheet_allowance_model: "K-Factor".to_string(),
+            sheet_k_factor: "0.44".to_string(),
+            sheet_direction: "Up".to_string(),
+            sheet_relief: "Tear".to_string(),
+            sheet_hem_kind: "Closed".to_string(),
+            sheet_jog_angle: "45 deg".to_string(),
+            sheet_sketch: String::new(),
+            show_bend_lines: true,
         }
     }
 }
@@ -628,7 +809,8 @@ impl StudioState {
             }
             ToolSetupKind::SurfaceThicken
             | ToolSetupKind::SurfaceTrim
-            | ToolSetupKind::SurfaceExtend => {
+            | ToolSetupKind::SurfaceExtend
+            | ToolSetupKind::SurfaceOffset => {
                 if open_surface_count > 0 {
                     format!("{open_surface_count} open surface body(s)")
                 } else {
@@ -648,10 +830,13 @@ impl StudioState {
             ToolSetupKind::AssemblyInsert | ToolSetupKind::AssemblyMate => {
                 format!("Assembly bodies: {active_body_count}")
             }
-            ToolSetupKind::SheetBaseFlange => {
+            ToolSetupKind::SheetBaseFlange | ToolSetupKind::SheetContourFlange => {
                 format!("New sheet-metal base ({active_body_count} bodies)")
             }
-            ToolSetupKind::SheetEdgeFlange | ToolSetupKind::SheetUnfold => {
+            ToolSetupKind::SheetEdgeFlange
+            | ToolSetupKind::SheetHem
+            | ToolSetupKind::SheetJog
+            | ToolSetupKind::SheetUnfold => {
                 format!("Sheet body {} ({active_body_count} bodies)", target_body.0)
             }
         };
@@ -663,10 +848,55 @@ impl StudioState {
                 | ToolSetupKind::CircularPattern
                 | ToolSetupKind::Mirror
                 | ToolSetupKind::Hole
+                | ToolSetupKind::SurfaceExtend
+                | ToolSetupKind::SurfaceThicken
+                | ToolSetupKind::SurfaceOffset
+                | ToolSetupKind::SheetEdgeFlange
+                | ToolSetupKind::SheetHem
+                | ToolSetupKind::SheetJog
+                | ToolSetupKind::SheetUnfold
         ) && active_body_count > 0
         {
-            setup.source_body_id = Some(target_body.0);
-            setup.source_body_label = format!("Body {}", target_body.0);
+            let preferred_bid = if matches!(
+                kind,
+                ToolSetupKind::SurfaceExtend | ToolSetupKind::SurfaceThicken
+            ) {
+                self.bodies
+                    .iter()
+                    .find(|b| b.is_open_surface)
+                    .map(|b| BodyId(b.id))
+                    .unwrap_or(target_body)
+            } else {
+                target_body
+            };
+            setup.source_body_id = Some(preferred_bid.0);
+            setup.source_body_label = format!("Body {}", preferred_bid.0);
+        }
+        if kind == ToolSetupKind::SurfaceTrim {
+            let open_ids: Vec<u64> = self
+                .bodies
+                .iter()
+                .filter(|b| b.is_open_surface)
+                .map(|b| b.id)
+                .collect();
+            if let Some(&first_open) = open_ids.first() {
+                setup.source_body_id = Some(first_open);
+                setup.source_body_label = format!("Body {first_open}");
+            }
+            if let Some(&second_open) = open_ids.get(1) {
+                setup.tool_body2_id = Some(second_open);
+            }
+        }
+        if kind == ToolSetupKind::SheetContourFlange
+            && let Some(first_sk) = self
+                .history
+                .doc
+                .features()
+                .iter()
+                .rev()
+                .find(|f| f.kind.eq_ignore_ascii_case("sketch"))
+        {
+            setup.sheet_sketch = first_sk.name.clone();
         }
         if kind == ToolSetupKind::LinearPattern {
             let (bmin, bmax) = self
@@ -923,24 +1153,107 @@ impl StudioState {
                 let _ = self.apply_constraint_to_selected_segments(&setup.mode)?;
             }
             ToolSetupKind::SurfaceLoft => {
-                let _ = self.surface_loft()?;
+                let edges: Vec<(u64, String)> = setup
+                    .surface_edges
+                    .iter()
+                    .map(|(bid, a, _)| (*bid, a.clone()))
+                    .collect();
+                let _ = self.surface_loft_from_refs(
+                    &edges,
+                    &setup.surface_sketches,
+                    &setup.surface_continuity,
+                )?;
             }
             ToolSetupKind::SurfaceSweep => {
-                let _ = self.surface_sweep()?;
+                let profile_edge = setup
+                    .tool_edge
+                    .as_ref()
+                    .map(|(bid, a, _, _)| (*bid, a.as_str()));
+                let rail_edge = setup
+                    .tool_edge2
+                    .as_ref()
+                    .map(|(bid, a, _)| (*bid, a.as_str()));
+                let p_sk = setup.surface_sketches.first().map(String::as_str);
+                let r_sk = setup.surface_sketches.get(1).map(String::as_str);
+                let _ = self.surface_sweep_from_refs(
+                    profile_edge,
+                    p_sk,
+                    rail_edge,
+                    r_sk,
+                    None,
+                    &setup.surface_continuity,
+                )?;
             }
             ToolSetupKind::SurfaceBoundaryFill => {
-                let _ = self.surface_boundary_fill()?;
+                let edges: Vec<(u64, String)> = setup
+                    .surface_edges
+                    .iter()
+                    .map(|(bid, a, _)| (*bid, a.clone()))
+                    .collect();
+                let tol = if setup.primary_value.trim().is_empty() {
+                    0.01
+                } else {
+                    self.eval_inline_length_mm(&setup.primary_value)?.max(1e-4)
+                };
+                let _ = self.surface_boundary_fill_from_refs(
+                    setup.source_body_id.map(BodyId),
+                    &edges,
+                    &setup.surface_sketches,
+                    &setup.surface_continuity,
+                    tol,
+                )?;
             }
             ToolSetupKind::SurfaceThicken => {
                 let thickness = self.eval_inline_length_mm(&setup.primary_value)?.max(0.05);
-                let _ = self.surface_thicken(thickness)?;
+                let _ = self.surface_thicken_with(
+                    setup.source_body_id.map(BodyId),
+                    thickness,
+                    setup.symmetric,
+                )?;
             }
             ToolSetupKind::SurfaceTrim => {
-                let _ = self.surface_trim()?;
+                let target_body = setup.source_body_id.map(BodyId).ok_or_else(|| {
+                    AppError::Cli("select a Target surface body for Trim".to_owned())
+                })?;
+                let tool_body = setup.tool_body2_id.map(BodyId).ok_or_else(|| {
+                    AppError::Cli("select a Tool surface body for Trim".to_owned())
+                })?;
+                let tol = if setup.primary_value.trim().is_empty() {
+                    0.01
+                } else {
+                    self.eval_inline_length_mm(&setup.primary_value)?.max(1e-5)
+                };
+                let _ = self.surface_trim_bodies(
+                    target_body,
+                    tool_body,
+                    setup.trim_keep_target_positive,
+                    setup.trim_keep_tool_positive,
+                    setup.trim_keep_tool,
+                    setup.trim_consume_tool,
+                    tol,
+                )?;
             }
             ToolSetupKind::SurfaceExtend => {
                 let dist = self.eval_inline_length_mm(&setup.primary_value)?.max(0.1);
-                let _ = self.surface_extend(dist)?;
+                let side = if setup.mode.trim().is_empty() {
+                    "u_max"
+                } else {
+                    setup.mode.trim()
+                };
+                let _ = self.surface_extend_with(
+                    setup.source_body_id.map(BodyId),
+                    setup.face_anchor.as_deref(),
+                    side,
+                    dist,
+                )?;
+            }
+            ToolSetupKind::SurfaceOffset => {
+                let offset_mm = self.eval_inline_length_mm(&setup.primary_value)?;
+                let _ = self.surface_offset_with(
+                    setup.source_body_id.map(BodyId),
+                    setup.face_anchor.as_deref(),
+                    offset_mm,
+                )?;
             }
             ToolSetupKind::MeshMove => {
                 let dx = self.eval_inline_length_mm(&setup.primary_value)?;
@@ -1027,7 +1340,20 @@ impl StudioState {
                 let w = self.eval_inline_length_mm(&setup.primary_value)?.max(1.0);
                 let d = self.eval_inline_length_mm(&setup.secondary_value)?.max(1.0);
                 let t = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.2);
-                let _ = self.sheet_base_flange_with(w, d, t, 0.44)?;
+                let k_factor = self
+                    .eval_inline_expr(
+                        &setup.sheet_k_factor,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    )?
+                    .clamp(0.0, 1.0);
+                let _ = self.sheet_base_flange_with_model(
+                    w,
+                    d,
+                    t,
+                    &setup.sheet_allowance_model,
+                    k_factor,
+                )?;
             }
             ToolSetupKind::SheetEdgeFlange => {
                 let len = self.eval_inline_length_mm(&setup.primary_value)?.max(1.0);
@@ -1036,15 +1362,100 @@ impl StudioState {
                     .eval_inline_expr(&angle_raw, Some(Dimension::ANGLE), Unit::Deg)?
                     .clamp(1.0, 179.0);
                 let rad = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.1);
-                let edge = if setup.mode.trim().is_empty() {
+                let edge = if let Some((bid, _, _, mid_pt)) = &setup.tool_edge {
+                    self.resolve_sheet_edge_from_point(BodyId(*bid), *mid_pt)
+                } else if setup.mode.trim().is_empty() {
                     "right"
                 } else {
                     setup.mode.trim()
                 };
-                let _ = self.sheet_edge_flange_with(edge, len, angle, rad)?;
+                let _ = self.sheet_edge_flange_full(
+                    setup.source_body_id.map(BodyId),
+                    edge,
+                    len,
+                    angle,
+                    rad,
+                    &setup.sheet_direction,
+                    &setup.sheet_relief,
+                )?;
+            }
+            ToolSetupKind::SheetHem => {
+                let len = self.eval_inline_length_mm(&setup.primary_value)?.max(1.0);
+                let rad = self.eval_inline_length_mm(&setup.secondary_value)?.max(0.0);
+                let gap = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.1);
+                let edge = if let Some((bid, _, _, mid_pt)) = &setup.tool_edge {
+                    self.resolve_sheet_edge_from_point(BodyId(*bid), *mid_pt)
+                } else if setup.mode.trim().is_empty() {
+                    "right"
+                } else {
+                    setup.mode.trim()
+                };
+                let _ = self.sheet_hem_with(
+                    setup.source_body_id.map(BodyId),
+                    edge,
+                    len,
+                    rad,
+                    &setup.sheet_direction,
+                    &setup.sheet_hem_kind,
+                    gap,
+                )?;
+            }
+            ToolSetupKind::SheetJog => {
+                let offset_mm = self.eval_inline_length_mm(&setup.primary_value)?.max(0.5);
+                let run_mm = self.eval_inline_length_mm(&setup.secondary_value)?.max(1.0);
+                let rad = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.1);
+                let angle_raw = setup.sheet_jog_angle.trim().replace('°', " deg");
+                let angle_deg = self
+                    .eval_inline_expr(&angle_raw, Some(Dimension::ANGLE), Unit::Deg)?
+                    .clamp(5.0, 90.0);
+                let edge = if let Some((bid, _, _, mid_pt)) = &setup.tool_edge {
+                    self.resolve_sheet_edge_from_point(BodyId(*bid), *mid_pt)
+                } else if setup.mode.trim().is_empty() {
+                    "right"
+                } else {
+                    setup.mode.trim()
+                };
+                let _ = self.sheet_jog_with(
+                    setup.source_body_id.map(BodyId),
+                    edge,
+                    offset_mm,
+                    run_mm,
+                    angle_deg,
+                    rad,
+                    &setup.sheet_direction,
+                )?;
+            }
+            ToolSetupKind::SheetContourFlange => {
+                let width_mm = self.eval_inline_length_mm(&setup.primary_value)?.max(1.0);
+                let thickness_mm = self.eval_inline_length_mm(&setup.secondary_value)?.max(0.2);
+                let rad_mm = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.0);
+                let k_factor = self
+                    .eval_inline_expr(
+                        &setup.sheet_k_factor,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    )?
+                    .clamp(0.0, 1.0);
+                let sketch = setup.sheet_sketch.trim();
+                if sketch.is_empty() {
+                    return Err(AppError::Cli(
+                        "select a 2D sketch profile for Contour Flange".to_owned(),
+                    ));
+                }
+                let _ = self.sheet_contour_flange_with(
+                    sketch,
+                    width_mm,
+                    thickness_mm,
+                    rad_mm,
+                    &setup.sheet_allowance_model,
+                    k_factor,
+                )?;
             }
             ToolSetupKind::SheetUnfold => {
-                let _ = self.sheet_unfold_flat_pattern()?;
+                let _ = self.sheet_unfold_flat_pattern_with(
+                    setup.source_body_id.map(BodyId),
+                    setup.show_bend_lines,
+                )?;
             }
         }
         Ok(())

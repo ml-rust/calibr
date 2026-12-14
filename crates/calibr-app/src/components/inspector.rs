@@ -61,6 +61,9 @@ pub fn Inspector() -> Element {
         paper_sheets,
         active_sheet_index,
         drawing_setup_tab,
+        measure_mass,
+        sketch_names,
+        active_flat_summary,
     ) = {
         let app = state.read();
         let body_list: Vec<(u64, String)> = app
@@ -69,6 +72,32 @@ pub fn Inspector() -> Element {
             .iter()
             .map(|(bid, b)| (bid.0, b.name.clone()))
             .collect();
+        let measure_mass = app.active_measure_mass_properties();
+        let mut sketch_names: Vec<String> = app
+            .active_sketches_map()
+            .keys()
+            .filter(|k| *k != "active_sketch")
+            .cloned()
+            .collect();
+        if app.active_sketch.is_some() && !sketch_names.iter().any(|k| k == "active_sketch") {
+            sketch_names.push("active_sketch".to_string());
+        }
+        let active_flat_summary = app
+            .last_eval
+            .as_ref()
+            .and_then(|ev| {
+                ev.flat_patterns
+                    .get(&app.active_body_id())
+                    .or_else(|| ev.flat_patterns.values().next())
+            })
+            .map(|fp| {
+                (
+                    fp.bounding_rect_mm[0],
+                    fp.bounding_rect_mm[1],
+                    fp.bend_lines.len(),
+                    fp.total_cut_length_mm,
+                )
+            });
         (
             app.inspector.clone(),
             app.sim_setup.clone(),
@@ -90,6 +119,9 @@ pub fn Inspector() -> Element {
             app.paper_sheets.clone(),
             app.active_sheet_index,
             app.drawing_setup_tab.clone(),
+            measure_mass,
+            sketch_names,
+            active_flat_summary,
         )
     };
 
@@ -1040,31 +1072,108 @@ pub fn Inspector() -> Element {
                         div { class: "inspector-card",
                             div { class: "readout-row",
                                 span { class: "field-label", "Min Distance" }
-                                span { class: "field-value", "{m.min_distance_mm:.3} mm" }
+                                span { class: "field-value mono", "{m.min_distance_mm:.3} mm" }
                             }
                             if let Some(center) = m.center_distance_mm {
                                 div { class: "readout-row",
                                     span { class: "field-label", "Center Dist" }
-                                    span { class: "field-value", "{center:.3} mm" }
+                                    span { class: "field-value mono", "{center:.3} mm" }
                                 }
                             }
                             if let Some(max_d) = m.max_distance_mm {
                                 div { class: "readout-row",
                                     span { class: "field-label", "Max Distance" }
-                                    span { class: "field-value", "{max_d:.3} mm" }
+                                    span { class: "field-value mono", "{max_d:.3} mm" }
                                 }
                             }
                             div { class: "readout-row field-stacked",
                                 span { class: "field-label", "dX / dY / dZ" }
                                 span {
-                                    class: "field-value",
+                                    class: "field-value mono",
                                     "{m.delta_xyz_mm[0]:.2}, {m.delta_xyz_mm[1]:.2}, {m.delta_xyz_mm[2]:.2}"
                                 }
                             }
                             if let Some(ang) = m.angle_deg {
                                 div { class: "readout-row",
                                     span { class: "field-label", "Angle" }
-                                    span { class: "field-value", "{ang:.2}°" }
+                                    span { class: "field-value mono", "{ang:.2}°" }
+                                }
+                            }
+                            if let Some(ra) = m.radius_a_mm {
+                                div { class: "readout-row",
+                                    span { class: "field-label", "Radius A" }
+                                    span { class: "field-value mono", "R {ra:.3} mm (Ø {ra * 2.0:.3})" }
+                                }
+                            }
+                            if let Some(rb) = m.radius_b_mm {
+                                div { class: "readout-row",
+                                    span { class: "field-label", "Radius B" }
+                                    span { class: "field-value mono", "R {rb:.3} mm (Ø {rb * 2.0:.3})" }
+                                }
+                            }
+                            if let Some(la) = m.length_a_mm {
+                                div { class: "readout-row",
+                                    span { class: "field-label", "Length A" }
+                                    span { class: "field-value mono", "{la:.3} mm" }
+                                }
+                            }
+                            if let Some(lb) = m.length_b_mm {
+                                div { class: "readout-row",
+                                    span { class: "field-label", "Length B" }
+                                    span { class: "field-value mono", "{lb:.3} mm" }
+                                }
+                            }
+                        }
+                        if let Some(mp) = measure_mass {
+                            {
+                                let vol_cm3 = mp.volume / 1000.0;
+                                let area_cm2 = mp.surface_area / 100.0;
+                                let mass_g = mp.mass * 1000.0;
+                                let ic = mp.inertia_centroid;
+                                let pm = mp.principal_moments;
+                                rsx! {
+                                    div { class: "inspector-card",
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "Volume" }
+                                            span { class: "field-value mono", "{vol_cm3:.3} cm³" }
+                                        }
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "Surface Area" }
+                                            span { class: "field-value mono", "{area_cm2:.3} cm²" }
+                                        }
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "Mass" }
+                                            span { class: "field-value mono", "{mass_g:.2} g ({mp.mass:.4} kg)" }
+                                        }
+                                        div { class: "readout-row field-stacked",
+                                            span { class: "field-label", "CG [X, Y, Z]" }
+                                            span {
+                                                class: "field-value mono",
+                                                "{mp.centroid[0]:.2}, {mp.centroid[1]:.2}, {mp.centroid[2]:.2} mm"
+                                            }
+                                        }
+                                        div { class: "readout-row field-stacked",
+                                            span { class: "field-label", "Principal I [I1, I2, I3]" }
+                                            span {
+                                                class: "field-value mono",
+                                                "{pm[0]:.2}, {pm[1]:.2}, {pm[2]:.2} kg·mm²"
+                                            }
+                                        }
+                                        div { class: "readout-row field-stacked",
+                                            span { class: "field-label", "Inertia [Ixx, Iyy, Izz]" }
+                                            span {
+                                                class: "field-value mono",
+                                                "{ic[0][0]:.2}, {ic[1][1]:.2}, {ic[2][2]:.2} kg·mm²"
+                                            }
+                                        }
+                                        div { class: "readout-row field-stacked",
+                                            span { class: "field-label", "Products [Ixy, Ixz, Iyz]" }
+                                            span {
+                                                class: "field-value mono",
+                                                "{ic[0][1]:.2}, {ic[0][2]:.2}, {ic[1][2]:.2} kg·mm²"
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3030,6 +3139,7 @@ pub fn Inspector() -> Element {
                     InspectorPanel::SurfaceKnit {
                         free_edges,
                         tolerance_mm,
+                        thicken_mm,
                         open_body_count,
                     } => rsx! {
                         div { class: "inspector-card",
@@ -3079,6 +3189,44 @@ pub fn Inspector() -> Element {
                                     }
                                 },
                             }
+                            UnitExprInput {
+                                id: Some("surface_knit.thickness".to_owned()),
+                                label: "Thickness".to_owned(),
+                                value: format!("{thicken_mm:.2}"),
+                                unit: "mm".to_owned(),
+                                on_input: move |raw: String| {
+                                    let mut app = state.write();
+                                    if let Ok(v) = app.eval_inline_length_mm(&raw)
+                                        && v > 0.0
+                                        && let InspectorPanel::SurfaceKnit {
+                                            ref mut thicken_mm,
+                                            ..
+                                        } = app.inspector
+                                    {
+                                        *thicken_mm = v;
+                                    }
+                                },
+                                on_commit: move |raw: String| {
+                                    let mut app = state.write();
+                                    match app.eval_inline_length_mm(&raw) {
+                                        Ok(v) if v > 0.0 => {
+                                            if let InspectorPanel::SurfaceKnit {
+                                                ref mut thicken_mm,
+                                                ..
+                                            } = app.inspector
+                                            {
+                                                *thicken_mm = v;
+                                            }
+                                        }
+                                        Ok(_) => {
+                                            app.toast = Some((true, "Thickness must be positive".to_owned()));
+                                        }
+                                        Err(err) => {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                    }
+                                },
+                            }
                             div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
                                 button {
                                     class: "secondary-btn",
@@ -3098,7 +3246,7 @@ pub fn Inspector() -> Element {
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         if let Err(err) = app.dispatch_human_action(&StudioAction::SurfaceThickenApply {
-                                            thickness_mm: Some(2.0),
+                                            thickness_mm: Some(thicken_mm),
                                         }) {
                                             app.toast = Some((true, format!("{err}")));
                                         }
@@ -3369,6 +3517,10 @@ pub fn Inspector() -> Element {
                             ToolSetupKind::SketchOffset => Some(("Offset", "mm")),
                             ToolSetupKind::SurfaceThicken => Some(("Thickness", "mm")),
                             ToolSetupKind::SurfaceExtend => Some(("Distance", "mm")),
+                            ToolSetupKind::SurfaceOffset => Some(("Offset", "mm")),
+                            ToolSetupKind::SurfaceBoundaryFill | ToolSetupKind::SurfaceTrim => {
+                                Some(("Tolerance", "mm"))
+                            }
                             ToolSetupKind::MeshMove => Some(("Delta X", "mm")),
                             ToolSetupKind::MeshScale => Some(("Scale", "")),
                             ToolSetupKind::MeshPlaneCut => Some(("Plane Offset", "mm")),
@@ -3387,7 +3539,11 @@ pub fn Inspector() -> Element {
                                     _ => None,
                                 }
                             }
-                            ToolSetupKind::SheetEdgeFlange => Some(("Length", "mm")),
+                            ToolSetupKind::SheetEdgeFlange | ToolSetupKind::SheetHem => {
+                                Some(("Length", "mm"))
+                            }
+                            ToolSetupKind::SheetJog => Some(("Step Offset", "mm")),
+                            ToolSetupKind::SheetContourFlange => Some(("Extrude Width", "mm")),
                             _ => None,
                         };
                         let secondary_spec: Option<(&str, &str)> = match ts.kind {
@@ -3405,13 +3561,23 @@ pub fn Inspector() -> Element {
                             }
                             ToolSetupKind::MeshMove => Some(("Delta Y", "mm")),
                             ToolSetupKind::SheetEdgeFlange => Some(("Angle", "deg")),
+                            ToolSetupKind::SheetHem => Some(("Bend Radius", "mm")),
+                            ToolSetupKind::SheetJog => Some(("Flat Run", "mm")),
+                            ToolSetupKind::SheetContourFlange => Some(("Thickness", "mm")),
                             _ => None,
                         };
                         let tertiary_spec: Option<(&str, &str)> = match ts.kind {
                             ToolSetupKind::AddBox => Some(("Height", "mm")),
                             ToolSetupKind::SheetBaseFlange => Some(("Thickness", "mm")),
                             ToolSetupKind::MeshMove => Some(("Delta Z", "mm")),
-                            ToolSetupKind::SheetEdgeFlange => Some(("Bend Radius", "mm")),
+                            ToolSetupKind::SheetEdgeFlange
+                            | ToolSetupKind::SheetJog
+                            | ToolSetupKind::SheetContourFlange => Some(("Bend Radius", "mm")),
+                            ToolSetupKind::SheetHem
+                                if ts.sheet_hem_kind.eq_ignore_ascii_case("Teardrop") =>
+                            {
+                                Some(("Gap", "mm"))
+                            }
                             _ => None,
                         };
                         let axis_options: &[&str] = match ts.kind {
@@ -3423,7 +3589,10 @@ pub fn Inspector() -> Element {
                         };
                         let mode_options: &[&str] = match ts.kind {
                             ToolSetupKind::Boolean => &["Union", "Cut", "Intersect"],
-                            ToolSetupKind::SheetEdgeFlange => &["right", "left", "front", "back"],
+                            ToolSetupKind::SurfaceExtend => &["u_min", "u_max", "v_min", "v_max"],
+                            ToolSetupKind::SheetEdgeFlange
+                            | ToolSetupKind::SheetHem
+                            | ToolSetupKind::SheetJog => &["right", "left", "front", "back"],
                             ToolSetupKind::SketchConstraint => &[
                                 "Horizontal",
                                 "Vertical",
@@ -3445,7 +3614,35 @@ pub fn Inspector() -> Element {
                                 | ToolSetupKind::CircularPattern
                                 | ToolSetupKind::Mirror
                                 | ToolSetupKind::Hole
+                                | ToolSetupKind::SurfaceThicken
+                                | ToolSetupKind::SurfaceOffset
                         );
+                        let ts_surface_edge_entries: Vec<(String, String)> = ts
+                            .surface_edges
+                            .iter()
+                            .map(|(_, a, lbl)| (a.clone(), lbl.clone()))
+                            .collect();
+                        let ts_tool_edge_chip = ts
+                            .tool_edge
+                            .as_ref()
+                            .map(|(_, _, lbl, _)| lbl.clone())
+                            .unwrap_or_default();
+                        let ts_tool_edge2_chip = ts
+                            .tool_edge2
+                            .as_ref()
+                            .map(|(_, _, lbl)| lbl.clone())
+                            .unwrap_or_default();
+                        let ts_face2_chip = if ts.face2_anchor.is_some() {
+                            if ts.face2_label.is_empty() {
+                                "Picked Tool Face".to_string()
+                            } else {
+                                ts.face2_label.clone()
+                            }
+                        } else if let Some(b2) = ts.tool_body2_id {
+                            format!("Body #{b2}")
+                        } else {
+                            String::new()
+                        };
                         let ts_body_chip = ts
                             .source_body_id
                             .map_or_else(String::new, |id| format!("Body #{id}"));
@@ -3859,6 +4056,432 @@ pub fn Inspector() -> Element {
                                             }
                                         }),
                                     )}
+                                }
+                                if matches!(
+                                    ts.kind,
+                                    ToolSetupKind::SurfaceLoft | ToolSetupKind::SurfaceBoundaryFill
+                                ) {
+                                    {render_multi_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.surface_edges",
+                                        if ts.kind == ToolSetupKind::SurfaceLoft {
+                                            "Section Edges"
+                                        } else {
+                                            "Boundary Edges"
+                                        },
+                                        PartCollectorTarget::ToolEdges,
+                                        active_part_collector,
+                                        &ts_surface_edge_entries,
+                                        "Click B-Rep edges in viewport...",
+                                        Callback::new(move |idx: usize| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                state.write().inspector
+                                                && idx < setup.surface_edges.len()
+                                            {
+                                                setup.surface_edges.remove(idx);
+                                            }
+                                        }),
+                                    )}
+                                    {render_surface_sketch_selector(state, &sketch_names, &ts.surface_sketches)}
+                                    if ts.kind == ToolSetupKind::SurfaceBoundaryFill {
+                                        {render_single_part_collector(
+                                            state,
+                                            mounted_nodes,
+                                            "tool_setup.collector.boundary_target",
+                                            "Attach Shell",
+                                            PartCollectorTarget::TargetBody,
+                                            active_part_collector,
+                                            &ts_body_chip,
+                                            "Optional existing open shell...",
+                                            Callback::new(move |_| {
+                                                if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                    state.write().inspector
+                                                {
+                                                    setup.source_body_id = None;
+                                                    setup.source_body_label.clear();
+                                                }
+                                            }),
+                                        )}
+                                    }
+                                    PopoverSelect {
+                                        id: "tool_setup.surface_continuity".to_owned(),
+                                        label: "Continuity".to_owned(),
+                                        options: vec![plain_opt("G2"), plain_opt("G1"), plain_opt("G0")],
+                                        selected: ts.surface_continuity.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_c: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.surface_continuity = next_c;
+                                            }
+                                        },
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::SurfaceSweep {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.sweep_profile",
+                                        "Profile Edge",
+                                        PartCollectorTarget::ToolEdge,
+                                        active_part_collector,
+                                        &ts_tool_edge_chip,
+                                        "Click profile edge in viewport...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                state.write().inspector
+                                            {
+                                                setup.tool_edge = None;
+                                            }
+                                        }),
+                                    )}
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.sweep_rail",
+                                        "Guide Rail",
+                                        PartCollectorTarget::ToolEdge2,
+                                        active_part_collector,
+                                        &ts_tool_edge2_chip,
+                                        "Click rail edge in viewport...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                state.write().inspector
+                                            {
+                                                setup.tool_edge2 = None;
+                                            }
+                                        }),
+                                    )}
+                                    {render_surface_sketch_selector(state, &sketch_names, &ts.surface_sketches)}
+                                    PopoverSelect {
+                                        id: "tool_setup.surface_continuity".to_owned(),
+                                        label: "Continuity".to_owned(),
+                                        options: vec![plain_opt("G2"), plain_opt("G1"), plain_opt("G0")],
+                                        selected: ts.surface_continuity.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_c: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.surface_continuity = next_c;
+                                            }
+                                        },
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::SurfaceTrim {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.trim_target",
+                                        "Target Surface",
+                                        PartCollectorTarget::ToolFace,
+                                        active_part_collector,
+                                        if ts_face_chip.is_empty() { &ts_body_chip } else { &ts_face_chip },
+                                        "Click target surface face...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                state.write().inspector
+                                            {
+                                                setup.face_anchor = None;
+                                                setup.face_label.clear();
+                                                setup.source_body_id = None;
+                                            }
+                                        }),
+                                    )}
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.trim_tool",
+                                        "Tool Surface",
+                                        PartCollectorTarget::ToolFace2,
+                                        active_part_collector,
+                                        &ts_face2_chip,
+                                        "Click cutting tool face...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                state.write().inspector
+                                            {
+                                                setup.face2_anchor = None;
+                                                setup.face2_label.clear();
+                                                setup.tool_body2_id = None;
+                                            }
+                                        }),
+                                    )}
+                                    div { class: "checkbox-group",
+                                        button {
+                                            id: "tool_setup.trim_keep_target_positive",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.trim_keep_target_positive = !setup.trim_keep_target_positive;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.trim_keep_target_positive { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.trim_keep_target_positive { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Keep Target + Side" }
+                                        }
+                                        button {
+                                            id: "tool_setup.trim_keep_tool",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.trim_keep_tool = !setup.trim_keep_tool;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.trim_keep_tool { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.trim_keep_tool { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Keep Tool Faces" }
+                                        }
+                                    }
+                                }
+                                if matches!(ts.kind, ToolSetupKind::SurfaceExtend | ToolSetupKind::SurfaceOffset) {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.surface_face",
+                                        "Target Face",
+                                        PartCollectorTarget::ToolFace,
+                                        active_part_collector,
+                                        &ts_face_chip,
+                                        "Click face in viewport...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                state.write().inspector
+                                            {
+                                                setup.face_anchor = None;
+                                                setup.face_label.clear();
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if ts.kind == ToolSetupKind::SurfaceThicken {
+                                    div { class: "checkbox-group",
+                                        button {
+                                            id: "tool_setup.surface_symmetric",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.symmetric = !setup.symmetric;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.symmetric { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.symmetric { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Symmetric Both Sides" }
+                                        }
+                                    }
+                                }
+                                if matches!(
+                                    ts.kind,
+                                    ToolSetupKind::SheetBaseFlange | ToolSetupKind::SheetContourFlange
+                                ) {
+                                    if ts.kind == ToolSetupKind::SheetContourFlange {
+                                        {
+                                            let sk_opts: Vec<SelectOption> =
+                                                sketch_names.iter().map(|s| plain_opt(s)).collect();
+                                            rsx! {
+                                                PopoverSelect {
+                                                    id: "tool_setup.sheet_sketch".to_owned(),
+                                                    label: "Profile Sketch".to_owned(),
+                                                    options: sk_opts,
+                                                    selected: ts.sheet_sketch.clone(),
+                                                    compact: true,
+                                                    preferred_width: Some(220.0),
+                                                    on_select: move |sk_name: String| {
+                                                        let mut app = state.write();
+                                                        if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                            setup.sheet_sketch = sk_name;
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                    PopoverSelect {
+                                        id: "tool_setup.sheet_allowance".to_owned(),
+                                        label: "Bend Model".to_owned(),
+                                        options: vec![
+                                            plain_opt("K-Factor"),
+                                            plain_opt("DIN 6935"),
+                                            plain_opt("Bend Table (V-Die)"),
+                                        ],
+                                        selected: ts.sheet_allowance_model.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_model: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.sheet_allowance_model = next_model;
+                                            }
+                                        },
+                                    }
+                                    if ts.sheet_allowance_model == "K-Factor" {
+                                        UnitExprInput {
+                                            id: Some("tool_setup.sheet_k_factor".to_owned()),
+                                            label: "K-Factor".to_owned(),
+                                            value: ts.sheet_k_factor.clone(),
+                                            unit: String::new(),
+                                            on_input: move |next_val: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.sheet_k_factor = next_val;
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if matches!(
+                                    ts.kind,
+                                    ToolSetupKind::SheetEdgeFlange
+                                        | ToolSetupKind::SheetHem
+                                        | ToolSetupKind::SheetJog
+                                ) {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.sheet_edge",
+                                        "Bend Edge",
+                                        PartCollectorTarget::ToolEdge,
+                                        active_part_collector,
+                                        &ts_tool_edge_chip,
+                                        "Click sheet-metal edge...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                state.write().inspector
+                                            {
+                                                setup.tool_edge = None;
+                                            }
+                                        }),
+                                    )}
+                                    PopoverSelect {
+                                        id: "tool_setup.sheet_direction".to_owned(),
+                                        label: "Direction".to_owned(),
+                                        options: vec![plain_opt("Up"), plain_opt("Down")],
+                                        selected: ts.sheet_direction.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_dir: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.sheet_direction = next_dir;
+                                            }
+                                        },
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::SheetEdgeFlange {
+                                    PopoverSelect {
+                                        id: "tool_setup.sheet_relief".to_owned(),
+                                        label: "Corner Relief".to_owned(),
+                                        options: vec![
+                                            plain_opt("Tear"),
+                                            plain_opt("Mitered"),
+                                            plain_opt("RoundCorner"),
+                                            plain_opt("Obround"),
+                                            plain_opt("Rectangular"),
+                                        ],
+                                        selected: ts.sheet_relief.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_rel: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.sheet_relief = next_rel;
+                                            }
+                                        },
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::SheetHem {
+                                    PopoverSelect {
+                                        id: "tool_setup.sheet_hem_kind".to_owned(),
+                                        label: "Hem Type".to_owned(),
+                                        options: vec![plain_opt("Closed"), plain_opt("Teardrop")],
+                                        selected: ts.sheet_hem_kind.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_hk: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.sheet_hem_kind = next_hk;
+                                            }
+                                        },
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::SheetJog {
+                                    UnitExprInput {
+                                        id: Some("tool_setup.sheet_jog_angle".to_owned()),
+                                        label: "Jog Angle".to_owned(),
+                                        value: strip_matching_unit_suffix(&ts.sheet_jog_angle, "deg"),
+                                        unit: "deg".to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.sheet_jog_angle = next_val;
+                                            }
+                                        },
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::SheetUnfold {
+                                    if let Some((fw, fh, n_bends, cut_len)) = active_flat_summary {
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "Blank Size" }
+                                            span { class: "field-value mono", "{fw:.2} × {fh:.2} mm" }
+                                        }
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "Bend Lines" }
+                                            span { class: "field-value mono", "{n_bends}" }
+                                        }
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "Cut Length" }
+                                            span { class: "field-value mono", "{cut_len:.2} mm" }
+                                        }
+                                    }
+                                    div { class: "checkbox-group",
+                                        button {
+                                            id: "tool_setup.show_bend_lines",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.show_bend_lines = !setup.show_bend_lines;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.show_bend_lines { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.show_bend_lines { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Show 3D Bend Lines" }
+                                        }
+                                    }
+                                    div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px;",
+                                        button {
+                                            id: "tool_setup.export_flat_dxf",
+                                            class: "secondary-btn",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                app.open_export_modal();
+                                                if let InspectorPanel::ExportModal {
+                                                    ref mut active_format,
+                                                    ..
+                                                } = app.inspector
+                                                {
+                                                    *active_format = "DXF".to_string();
+                                                }
+                                                app.export_path = "flat_pattern.dxf".to_string();
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "Export Flat DXF"
+                                        }
+                                    }
                                 }
                                 if ts.kind == ToolSetupKind::Hole {
                                     {render_single_part_collector(
@@ -5259,6 +5882,60 @@ fn render_multi_part_collector(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+fn render_surface_sketch_selector(
+    mut state: Signal<StudioState>,
+    sketch_names: &[String],
+    selected_sketches: &[String],
+) -> Element {
+    let sk_opts: Vec<SelectOption> = sketch_names.iter().map(|s| plain_opt(s)).collect();
+    let selected_list: Vec<(usize, String)> = selected_sketches
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, s.clone()))
+        .collect();
+    rsx! {
+        if !sk_opts.is_empty() {
+            PopoverSelect {
+                id: "tool_setup.surface_sketch_add".to_owned(),
+                label: "Add Sketch".to_owned(),
+                options: sk_opts,
+                selected: selected_sketches.last().cloned().unwrap_or_default(),
+                compact: true,
+                preferred_width: Some(220.0),
+                on_select: move |sk_name: String| {
+                    let mut app = state.write();
+                    if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector
+                        && !setup.surface_sketches.contains(&sk_name)
+                    {
+                        setup.surface_sketches.push(sk_name);
+                    }
+                },
+            }
+        }
+        for (idx, sk_name) in selected_list {
+            div {
+                key: "surface-sketch-{idx}-{sk_name}",
+                class: "readout-row",
+                span { class: "readout-label", "Sketch {idx + 1}" }
+                span { class: "readout-value mono", "{sk_name}" }
+                button {
+                    class: "icon-btn",
+                    title: "Remove Sketch",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector
+                            && idx < setup.surface_sketches.len()
+                        {
+                            setup.surface_sketches.remove(idx);
+                        }
+                    },
+                    "×"
                 }
             }
         }

@@ -1,11 +1,15 @@
 //! `StudioState` measurement and analysis actions.
 
+use std::f64::consts::{PI, TAU};
+
+use cadr::brep::{Curve, EdgeId, FaceId, MassProperties, Surface};
 use calibr::ai::diff_documents;
 use calibr::features::EvaluatorConfig;
+use calibr::model::BodyId;
 use calibr::sim::{DfmConfig, DfmReport, MoldToolingReport, analyze_mold_tooling, run_dfm_check};
 use calibr::view::{
     DisplayMaterial, GpuOverlayLine3d, MeasurePrecision, MeasureResult, MeasureTarget,
-    SectionPlane, ShadingMode, build_curvature_comb_lines, measure_targets,
+    SectionPlane, ShadingMode, build_curvature_comb_lines, measure_single_target, measure_targets,
 };
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
@@ -14,44 +18,424 @@ use super::fea_solve::mesh_aabb;
 use super::{InspectorPanel, StudioState};
 use crate::error::AppError;
 
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+#[inline]
+fn rotate_by_se3(rot: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        rot[0][0] * v[0] + rot[0][1] * v[1] + rot[0][2] * v[2],
+        rot[1][0] * v[0] + rot[1][1] * v[1] + rot[1][2] * v[2],
+        rot[2][0] * v[0] + rot[2][1] * v[1] + rot[2][2] * v[2],
+    ]
+}
+
+/// Exact surface curvature sample `(point, unit_normal, k1, k2, mean_h, gaussian_k)`.
+pub type SurfaceCurvatureSample = ([f64; 3], [f64; 3], f64, f64, f64, f64);
+
+/// Evaluates exact Gaussian (`K`), mean (`H`), and principal curvatures `(k1, k2)` plus
+/// outward unit normal at `(u, v)` from second-order surface derivatives.
+pub fn sample_surface_curvature_at(
+    surface: &Surface,
+    sense: bool,
+    u: f64,
+    v: f64,
+) -> Option<SurfaceCurvatureSample> {
+    let ders = surface.derivatives(u, v).ok()?;
+    let su = ders.du;
+    let sv = ders.dv;
+    let n_cross = cross3(su, sv);
+    let len = norm3(n_cross);
+    if !len.is_finite() || len <= 1e-12 {
+        return None;
+    }
+    let sign = if sense { 1.0 } else { -1.0 };
+    let n = [
+        sign * n_cross[0] / len,
+        sign * n_cross[1] / len,
+        sign * n_cross[2] / len,
+    ];
+    let e = dot3(su, su);
+    let f = dot3(su, sv);
+    let g = dot3(sv, sv);
+    if e <= 1e-24 || g <= 1e-24 {
+        return None;
+    }
+    let l = dot3(ders.duu, n);
+    let m = dot3(ders.duv, n);
+    let n_coef = dot3(ders.dvv, n);
+
+    let (w11, w12, w22) = if e >= g {
+        let alpha = f / e;
+        let c_sq = (len / e) * len;
+        let w11 = l / e;
+        let w12 = (m - alpha * l) / len;
+        let w22 = (n_coef - alpha * (2.0 * m - alpha * l)) / c_sq;
+        (w11, w12, w22)
+    } else {
+        let beta = f / g;
+        let c_sq = (len / g) * len;
+        let w11 = n_coef / g;
+        let w12 = (m - beta * n_coef) / len;
+        let w22 = (l - beta * (2.0 * m - beta * n_coef)) / c_sq;
+        (w11, w12, w22)
+    };
+
+    let half_trace = 0.5 * (w11 + w22);
+    let half_diff = 0.5 * (w11 - w22);
+    let disc = half_diff.hypot(w12);
+    let k1 = half_trace + disc;
+    let k2 = half_trace - disc;
+    let gaussian_k = k1 * k2;
+    Some((ders.p, n, k1, k2, half_trace, gaussian_k))
+}
+
 impl StudioState {
     // -------------------------------------------------------------------------
     // Inspect & Viz Workspace Actions (Measure, Section, DFM, Zebra, Diff, Check)
     // -------------------------------------------------------------------------
 
-    /// Runs real exact CAD measurement via `calibr::view::measure_targets` between selected bodies
-    /// or extreme corners of the active body, populating `active_measures` and `InspectorPanel::Measure`.
-    pub fn run_live_measure(&mut self) -> MeasureResult {
-        let mut points: Vec<[f64; 3]> = Vec::new();
-        for &bid in &self.scene.selection.selected_bodies {
-            if let Some(body) = self.scene.bodies.get(&bid)
-                && let Some((bmin, bmax)) = mesh_aabb(&body.mesh.welded_positions)
+    /// Returns exact B-Rep [`MassProperties`] from `self.last_eval` (for the selected body,
+    /// active body, or combined multi-body evaluation).
+    #[must_use]
+    pub fn active_measure_mass_properties(&self) -> Option<MassProperties> {
+        let eval = self.last_eval.as_ref()?;
+        if self.scene.selection.selected_bodies.len() == 1
+            && let Some(&bid) = self.scene.selection.selected_bodies.iter().next()
+            && let Some(b) = eval.bodies.get(&bid)
+        {
+            return Some(b.mass.clone());
+        }
+        if eval.bodies.len() == 1 {
+            return eval.bodies.values().next().map(|b| b.mass.clone());
+        }
+        eval.combined_mass.clone().or_else(|| {
+            eval.bodies
+                .get(&self.active_body_id())
+                .map(|b| b.mass.clone())
+        })
+    }
+
+    fn face_world_triangles(&self, bid: BodyId, fid: FaceId) -> Vec<[[f64; 3]; 3]> {
+        let Some(sb) = self.scene.bodies.get(&bid) else {
+            return Vec::new();
+        };
+        let mut tris = Vec::new();
+        for (ti, &tfid) in sb.mesh.triangle_faces.iter().enumerate() {
+            if tfid != fid {
+                continue;
+            }
+            if let Some(&[i0, i1, i2]) = sb.mesh.welded_triangles.get(ti)
+                && let (Some(&p0), Some(&p1), Some(&p2)) = (
+                    sb.mesh.welded_positions.get(i0),
+                    sb.mesh.welded_positions.get(i1),
+                    sb.mesh.welded_positions.get(i2),
+                )
             {
-                points.push([
-                    0.5 * (bmin[0] + bmax[0]),
-                    0.5 * (bmin[1] + bmax[1]),
-                    0.5 * (bmin[2] + bmax[2]),
-                ]);
+                tris.push([p0, p1, p2]);
             }
         }
-        let (pa, pb) = if points.len() >= 2 {
-            (points[0], points[1])
-        } else {
-            let (bmin, bmax) = self
+        tris
+    }
+
+    fn build_face_measure_target(&self, bid: BodyId, fid: FaceId) -> Option<MeasureTarget> {
+        let (solid, _) = self.body_solid_and_history(bid)?;
+        let face = solid.model.faces.get(fid)?;
+        let pose = self.assembly_instance_transforms.get(&bid);
+        let xform_pt = |p: [f64; 3]| -> [f64; 3] { pose.map_or(p, |se3| se3.apply_point(p)) };
+        let xform_dir =
+            |d: [f64; 3]| -> [f64; 3] { pose.map_or(d, |se3| rotate_by_se3(&se3.rot, d)) };
+        let triangles = self.face_world_triangles(bid, fid);
+
+        match face.surface {
+            Surface::Plane { origin, normal, .. } => {
+                let n = if face.sense {
+                    normal
+                } else {
+                    [-normal[0], -normal[1], -normal[2]]
+                };
+                Some(MeasureTarget::BoundedPlane {
+                    origin: xform_pt(origin),
+                    normal: xform_dir(n),
+                    triangles,
+                })
+            }
+            Surface::Cylinder {
+                origin,
+                axis,
+                radius,
+                ..
+            } => {
+                let w_orig = xform_pt(origin);
+                let w_axis = xform_dir(axis);
+                let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                for tri in &triangles {
+                    for &p in tri {
+                        let s = dot3(
+                            [p[0] - w_orig[0], p[1] - w_orig[1], p[2] - w_orig[2]],
+                            w_axis,
+                        );
+                        s_min = s_min.min(s);
+                        s_max = s_max.max(s);
+                    }
+                }
+                if !s_min.is_finite() {
+                    s_min = 0.0;
+                    s_max = 0.0;
+                }
+                Some(MeasureTarget::BoundedCylinder {
+                    origin: w_orig,
+                    axis: w_axis,
+                    radius,
+                    s_min,
+                    s_max,
+                    triangles,
+                })
+            }
+            Surface::Sphere { center, radius, .. } => {
+                let w_center = xform_pt(center);
+                let normal = triangles
+                    .first()
+                    .map(|t| {
+                        let m = [
+                            (t[0][0] + t[1][0] + t[2][0]) / 3.0 - w_center[0],
+                            (t[0][1] + t[1][1] + t[2][1]) / 3.0 - w_center[1],
+                            (t[0][2] + t[1][2] + t[2][2]) / 3.0 - w_center[2],
+                        ];
+                        let len = norm3(m).max(1e-12);
+                        [m[0] / len, m[1] / len, m[2] / len]
+                    })
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                Some(MeasureTarget::SurfacePatch {
+                    centroid: w_center,
+                    normal,
+                    radius: Some(radius),
+                    triangles,
+                })
+            }
+            Surface::Torus {
+                center,
+                axis,
+                minor_radius,
+                ..
+            } => Some(MeasureTarget::SurfacePatch {
+                centroid: xform_pt(center),
+                normal: xform_dir(axis),
+                radius: Some(minor_radius),
+                triangles,
+            }),
+            _ => {
+                let sig = cadr::brep::FaceSignature::from_model(&solid.model, fid).ok()?;
+                let n = face.face_normal_at(0.0, 0.0);
+                Some(MeasureTarget::SurfacePatch {
+                    centroid: xform_pt(sig.centroid),
+                    normal: xform_dir(n),
+                    radius: None,
+                    triangles,
+                })
+            }
+        }
+    }
+
+    fn build_edge_measure_target(&self, bid: BodyId, eid: EdgeId) -> Option<MeasureTarget> {
+        let (solid, _) = self.body_solid_and_history(bid)?;
+        let edge = solid.model.edges.get(eid)?;
+        let pose = self.assembly_instance_transforms.get(&bid);
+        let xform_pt = |p: [f64; 3]| -> [f64; 3] { pose.map_or(p, |se3| se3.apply_point(p)) };
+        let xform_dir =
+            |d: [f64; 3]| -> [f64; 3] { pose.map_or(d, |se3| rotate_by_se3(&se3.rot, d)) };
+        let (t0, t1) = edge.t_range;
+
+        match edge.curve {
+            Curve::Line { .. } => {
+                let p0 = xform_pt(edge.curve.try_eval(t0).ok()?);
+                let p1 = xform_pt(edge.curve.try_eval(t1).ok()?);
+                Some(MeasureTarget::EdgeSegment { start: p0, end: p1 })
+            }
+            Curve::Circle {
+                center,
+                axis,
+                radius,
+                ..
+            } => {
+                let samples = 32usize;
+                let mut points = Vec::with_capacity(samples + 1);
+                for k in 0..=samples {
+                    let t = t0 + (t1 - t0) * (k as f64 / samples as f64);
+                    if let Ok(p) = edge.curve.try_eval(t) {
+                        points.push(xform_pt(p));
+                    }
+                }
+                let length = radius.abs() * (t1 - t0).abs();
+                Some(MeasureTarget::EdgeArc {
+                    center: xform_pt(center),
+                    normal: xform_dir(axis),
+                    radius,
+                    length,
+                    points,
+                })
+            }
+            Curve::Ellipse { .. } | Curve::Nurbs(_) => {
+                let samples = 32usize;
+                let mut points = Vec::with_capacity(samples + 1);
+                for k in 0..=samples {
+                    let t = t0 + (t1 - t0) * (k as f64 / samples as f64);
+                    if let Ok(p) = edge.curve.try_eval(t) {
+                        points.push(xform_pt(p));
+                    }
+                }
+                let mut length = 0.0_f64;
+                for w in points.windows(2) {
+                    length += norm3([w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]]);
+                }
+                Some(MeasureTarget::EdgePolyline { length, points })
+            }
+        }
+    }
+
+    fn body_surface_patch_target(&self, bid: BodyId) -> Option<MeasureTarget> {
+        let sb = self.scene.bodies.get(&bid)?;
+        let mut tris = Vec::with_capacity(sb.mesh.welded_triangles.len());
+        for &[i0, i1, i2] in &sb.mesh.welded_triangles {
+            if let (Some(&p0), Some(&p1), Some(&p2)) = (
+                sb.mesh.welded_positions.get(i0),
+                sb.mesh.welded_positions.get(i1),
+                sb.mesh.welded_positions.get(i2),
+            ) {
+                tris.push([p0, p1, p2]);
+            }
+        }
+        let (bmin, bmax) = mesh_aabb(&sb.mesh.welded_positions)?;
+        let centroid = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        Some(MeasureTarget::SurfacePatch {
+            centroid,
+            normal: [0.0, 0.0, 1.0],
+            radius: None,
+            triangles: tris,
+        })
+    }
+
+    /// Runs exact B-Rep CAD measurement (`measure_targets` / `measure_single_target`) across
+    /// selected faces, edges, bodies, or opposing faces of the active solid, populating
+    /// `active_measures` and `InspectorPanel::Measure`.
+    pub fn run_live_measure(&mut self) -> MeasureResult {
+        let mut targets: Vec<MeasureTarget> = Vec::new();
+        for &(bid, fid) in &self.scene.selection.selected_faces {
+            if let Some(t) = self.build_face_measure_target(bid, fid) {
+                targets.push(t);
+            }
+        }
+        for &(bid, eid) in &self.scene.selection.selected_edges {
+            if let Some(t) = self.build_edge_measure_target(bid, eid) {
+                targets.push(t);
+            }
+        }
+
+        let res = if targets.len() >= 2 {
+            measure_targets(&targets[0], &targets[1])
+        } else if targets.len() == 1 {
+            measure_single_target(&targets[0])
+        } else if self.scene.selection.selected_bodies.len() >= 2 {
+            let bids: Vec<BodyId> = self
                 .scene
-                .bounding_box()
-                .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-            ([bmin[0], bmin[1], bmax[2]], [bmax[0], bmin[1], bmax[2]])
+                .selection
+                .selected_bodies
+                .iter()
+                .copied()
+                .collect();
+            if let (Some(ta), Some(tb)) = (
+                self.body_surface_patch_target(bids[0]),
+                self.body_surface_patch_target(bids[1]),
+            ) {
+                measure_targets(&ta, &tb)
+            } else {
+                measure_targets(
+                    &MeasureTarget::Point([0.0, 0.0, 0.0]),
+                    &MeasureTarget::Point([0.0, 0.0, 0.0]),
+                )
+            }
+        } else {
+            let target_bid = self.active_body_id();
+            let opposing = self
+                .body_solid_and_history(target_bid)
+                .and_then(|(solid, _)| {
+                    let fids = solid.face_ids();
+                    if fids.len() < 2 {
+                        return None;
+                    }
+                    let mut min_face: Option<(f64, FaceId)> = None;
+                    let mut max_face: Option<(f64, FaceId)> = None;
+                    for fid in fids {
+                        let Ok(sig) = cadr::brep::FaceSignature::from_model(&solid.model, fid)
+                        else {
+                            continue;
+                        };
+                        let x = sig.centroid[0];
+                        if min_face.is_none_or(|(bx, _)| x < bx) {
+                            min_face = Some((x, fid));
+                        }
+                        if max_face.is_none_or(|(bx, _)| x > bx) {
+                            max_face = Some((x, fid));
+                        }
+                    }
+                    let (f_lo, f_hi) = (min_face?.1, max_face?.1);
+                    if f_lo == f_hi {
+                        return None;
+                    }
+                    Some((
+                        self.build_face_measure_target(target_bid, f_lo)?,
+                        self.build_face_measure_target(target_bid, f_hi)?,
+                    ))
+                });
+            if let Some((ta, tb)) = opposing {
+                measure_targets(&ta, &tb)
+            } else {
+                let (bmin, bmax) = self
+                    .scene
+                    .bounding_box()
+                    .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+                measure_targets(
+                    &MeasureTarget::Point([bmin[0], bmin[1], bmax[2]]),
+                    &MeasureTarget::Point([bmax[0], bmin[1], bmax[2]]),
+                )
+            }
         };
-        let res = measure_targets(&MeasureTarget::Point(pa), &MeasureTarget::Point(pb));
+
         self.active_measures.clear();
         self.active_measures.push((res, MeasurePrecision::micron()));
         self.inspector = InspectorPanel::Measure(res);
-        self.sketch_dof_label = format!("Measure: {:.3} mm", res.min_distance_mm);
+        let mut summary = format!("Measure: {:.3} mm", res.min_distance_mm);
+        if let Some(ang) = res.angle_deg {
+            summary.push_str(&format!(" · {ang:.2}°"));
+        }
+        if let Some(r) = res.radius_a_mm.or(res.radius_b_mm) {
+            summary.push_str(&format!(" · R{r:.2} mm"));
+        }
+        self.sketch_dof_label = summary;
         self.toast = Some((
             false,
             format!(
-                "Measured distance: {:.3} mm (dX {:.2}, dY {:.2}, dZ {:.2})",
+                "Measured: {:.3} mm (dX {:.2}, dY {:.2}, dZ {:.2})",
                 res.min_distance_mm, res.delta_xyz_mm[0], res.delta_xyz_mm[1], res.delta_xyz_mm[2]
             ),
         ));
@@ -348,7 +732,8 @@ impl StudioState {
         ));
     }
 
-    /// Toggles 3D Class-A curvature combs built via [`build_curvature_comb_lines`] on the active body.
+    /// Toggles 3D Class-A curvature combs built from exact B-Rep surface Gaussian and mean
+    /// curvatures (`Surface::derivatives` Weingarten operator) on the active body.
     pub fn toggle_curvature_combs(&mut self) -> bool {
         if self.show_curvature_combs {
             self.show_curvature_combs = false;
@@ -358,77 +743,199 @@ impl StudioState {
             self.bump_sketch_revision();
             return false;
         }
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene();
+        }
         let target_bid = self.active_body_id();
-        let body = self
+        let body_opt = self
             .scene
             .bodies
             .get(&target_bid)
             .or_else(|| self.scene.bodies.values().next());
+        let resolved_bid = body_opt.map_or(target_bid, |sb| sb.id);
+        let solid_opt = self
+            .body_solid_and_history(resolved_bid)
+            .map(|(s, _)| s.clone());
+        let pose = self
+            .assembly_instance_transforms
+            .get(&resolved_bid)
+            .copied();
+        let xform_pt = |p: [f64; 3]| -> [f64; 3] { pose.map_or(p, |se3| se3.apply_point(p)) };
+        let xform_dir =
+            |d: [f64; 3]| -> [f64; 3] { pose.map_or(d, |se3| rotate_by_se3(&se3.rot, d)) };
+
         let mut comb_lines = Vec::new();
-        if let Some(sb) = body {
-            let mut pts = Vec::new();
-            let mut norms = Vec::new();
-            let mut curvs = Vec::new();
-            let n_tris = sb.mesh.welded_triangles.len();
-            let step = (n_tris / 48).max(1);
-            for ti in (0..n_tris).step_by(step) {
-                let [i0, i1, i2] = sb.mesh.welded_triangles[ti];
-                let (Some(&p0), Some(&p1), Some(&p2)) = (
-                    sb.mesh.welded_positions.get(i0),
-                    sb.mesh.welded_positions.get(i1),
-                    sb.mesh.welded_positions.get(i2),
-                ) else {
+        let mut h_min = f64::INFINITY;
+        let mut h_max = f64::NEG_INFINITY;
+        let mut k_min = f64::INFINITY;
+        let mut k_max = f64::NEG_INFINITY;
+
+        let comb_scale = self.scene.bounding_box().map_or(20.0, |(bmin, bmax)| {
+            let diag = norm3([bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]]);
+            (0.25 * diag).clamp(8.0, 80.0)
+        });
+
+        if let Some(solid) = solid_opt {
+            let sb_mesh = body_opt.map(|b| &b.mesh);
+            for fid in solid.face_ids() {
+                let Some(face) = solid.model.faces.get(fid) else {
                     continue;
                 };
-                let p = [
-                    (p0[0] + p1[0] + p2[0]) / 3.0,
-                    (p0[1] + p1[1] + p2[1]) / 3.0,
-                    (p0[2] + p1[2] + p2[2]) / 3.0,
-                ];
-                let n_raw = sb
-                    .mesh
-                    .face_normals
-                    .get(ti)
-                    .map(|tri_n| {
-                        [
-                            (tri_n[0][0] + tri_n[1][0] + tri_n[2][0]) / 3.0,
-                            (tri_n[0][1] + tri_n[1][1] + tri_n[2][1]) / 3.0,
-                            (tri_n[0][2] + tri_n[1][2] + tri_n[2][2]) / 3.0,
-                        ]
-                    })
-                    .unwrap_or([0.0, 0.0, 1.0]);
-                let n_len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2])
-                    .sqrt()
-                    .max(1e-12);
-                let n = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
-                let prev_n = norms.last().copied().unwrap_or(n);
-                let prev_p = pts.last().copied().unwrap_or(p);
-                let ds = ((p[0] - prev_p[0]).powi(2)
-                    + (p[1] - prev_p[1]).powi(2)
-                    + (p[2] - prev_p[2]).powi(2))
-                .sqrt()
-                .max(1.0);
-                let dn = ((n[0] - prev_n[0]).powi(2)
-                    + (n[1] - prev_n[1]).powi(2)
-                    + (n[2] - prev_n[2]).powi(2))
-                .sqrt();
-                pts.push(p);
-                norms.push(n);
-                curvs.push((dn / ds).clamp(0.015, 0.35));
-            }
-            for seg in build_curvature_comb_lines(&pts, &norms, &curvs, 45.0) {
-                comb_lines.push(GpuOverlayLine3d {
-                    start: seg.start,
-                    end: seg.end,
-                    color: seg.color,
-                });
+                let is_periodic_u = matches!(
+                    face.surface,
+                    Surface::Cylinder { .. }
+                        | Surface::Cone { .. }
+                        | Surface::Sphere { .. }
+                        | Surface::Torus { .. }
+                );
+                let (u_min, u_max, v_min, v_max) = if let Surface::Nurbs(ref ns) = face.surface {
+                    let (u0, u1) = ns.domain_u();
+                    let (v0, v1) = ns.domain_v();
+                    (u0, u1, v0, v1)
+                } else {
+                    let mut sample_pts: Vec<[f64; 3]> = Vec::new();
+                    if let Some(mesh) = sb_mesh {
+                        for (ti, &tfid) in mesh.triangle_faces.iter().enumerate() {
+                            if tfid != fid {
+                                continue;
+                            }
+                            if let Some(&[i0, i1, i2]) = mesh.welded_triangles.get(ti) {
+                                for idx in [i0, i1, i2] {
+                                    if let Some(&p) = mesh.welded_positions.get(idx) {
+                                        let local_p =
+                                            pose.map_or(p, |se3| se3.inverse().apply_point(p));
+                                        sample_pts.push(local_p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if sample_pts.is_empty()
+                        && let Ok(eids) = solid.face_edge_ids(fid)
+                    {
+                        for eid in eids {
+                            if let Some(edge) = solid.model.edges.get(eid) {
+                                let (t0, t1) = edge.t_range;
+                                for step in 0..=6 {
+                                    let t = t0 + (t1 - t0) * (step as f64 / 6.0);
+                                    if let Ok(p) = edge.curve.try_eval(t) {
+                                        sample_pts.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut u_lo = f64::INFINITY;
+                    let mut u_hi = f64::NEG_INFINITY;
+                    let mut v_lo = f64::INFINITY;
+                    let mut v_hi = f64::NEG_INFINITY;
+                    let mut u_ref: Option<f64> = None;
+                    for p in sample_pts {
+                        if let Ok((mut u, v)) = face.surface.uv_project(p) {
+                            if is_periodic_u {
+                                if let Some(ur) = u_ref {
+                                    while u - ur > PI {
+                                        u -= TAU;
+                                    }
+                                    while u - ur < -PI {
+                                        u += TAU;
+                                    }
+                                } else {
+                                    u_ref = Some(u);
+                                }
+                            }
+                            u_lo = u_lo.min(u);
+                            u_hi = u_hi.max(u);
+                            v_lo = v_lo.min(v);
+                            v_hi = v_hi.max(v);
+                        }
+                    }
+                    if !u_lo.is_finite() || !v_lo.is_finite() {
+                        continue;
+                    }
+                    (u_lo, u_hi, v_lo, v_hi)
+                };
+
+                if (u_max - u_min).abs() <= 1e-9 && (v_max - v_min).abs() <= 1e-9 {
+                    continue;
+                }
+
+                let iso_fracs = [0.25_f64, 0.5, 0.75];
+                let samples_per_iso = 16usize;
+
+                // Sample u-isoparametric curves (varying u at fixed v).
+                for &vf in &iso_fracs {
+                    let v = v_min + (v_max - v_min) * vf;
+                    let mut pts = Vec::with_capacity(samples_per_iso + 1);
+                    let mut norms = Vec::with_capacity(samples_per_iso + 1);
+                    let mut curvs = Vec::with_capacity(samples_per_iso + 1);
+                    for iu in 0..=samples_per_iso {
+                        let u = u_min + (u_max - u_min) * (iu as f64 / samples_per_iso as f64);
+                        if let Some((p, n, k1, k2, mean_h, gauss_k)) =
+                            sample_surface_curvature_at(&face.surface, face.sense, u, v)
+                        {
+                            h_min = h_min.min(mean_h);
+                            h_max = h_max.max(mean_h);
+                            k_min = k_min.min(gauss_k);
+                            k_max = k_max.max(gauss_k);
+                            let k_dom = if k1.abs() >= k2.abs() { k1 } else { k2 };
+                            pts.push(xform_pt(p));
+                            norms.push(xform_dir(n));
+                            curvs.push(k_dom.clamp(-1.0, 1.0));
+                        }
+                    }
+                    for seg in build_curvature_comb_lines(&pts, &norms, &curvs, comb_scale) {
+                        comb_lines.push(GpuOverlayLine3d {
+                            start: seg.start,
+                            end: seg.end,
+                            color: seg.color,
+                        });
+                    }
+                }
+
+                // Sample v-isoparametric curves (varying v at fixed u).
+                for &uf in &iso_fracs {
+                    let u = u_min + (u_max - u_min) * uf;
+                    let mut pts = Vec::with_capacity(samples_per_iso + 1);
+                    let mut norms = Vec::with_capacity(samples_per_iso + 1);
+                    let mut curvs = Vec::with_capacity(samples_per_iso + 1);
+                    for iv in 0..=samples_per_iso {
+                        let v = v_min + (v_max - v_min) * (iv as f64 / samples_per_iso as f64);
+                        if let Some((p, n, k1, k2, mean_h, gauss_k)) =
+                            sample_surface_curvature_at(&face.surface, face.sense, u, v)
+                        {
+                            h_min = h_min.min(mean_h);
+                            h_max = h_max.max(mean_h);
+                            k_min = k_min.min(gauss_k);
+                            k_max = k_max.max(gauss_k);
+                            let k_dom = if k1.abs() >= k2.abs() { k1 } else { k2 };
+                            pts.push(xform_pt(p));
+                            norms.push(xform_dir(n));
+                            curvs.push(k_dom.clamp(-1.0, 1.0));
+                        }
+                    }
+                    for seg in build_curvature_comb_lines(&pts, &norms, &curvs, comb_scale) {
+                        comb_lines.push(GpuOverlayLine3d {
+                            start: seg.start,
+                            end: seg.end,
+                            color: seg.color,
+                        });
+                    }
+                }
             }
         }
+
         let count = comb_lines.len();
         self.overlay_3d_lines = comb_lines;
         self.show_curvature_combs = true;
-        self.sketch_dof_label = format!("Class-A Curvature Combs: {count} segments");
-        self.toast = Some((false, format!("Curvature combs active ({count} segments)")));
+        if h_min.is_finite() && k_min.is_finite() {
+            self.sketch_dof_label = format!(
+                "B-Rep Curvature Combs: {count} segs · H=[{h_min:.4}, {h_max:.4}] · K=[{k_min:.4}, {k_max:.4}]"
+            );
+        } else {
+            self.sketch_dof_label = format!("B-Rep Curvature Combs: {count} segments");
+        }
+        self.toast = Some((false, self.sketch_dof_label.clone()));
         self.bump_sketch_revision();
         true
     }

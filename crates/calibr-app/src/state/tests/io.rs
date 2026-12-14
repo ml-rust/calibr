@@ -170,12 +170,46 @@ fn stl_import_scale_convert_to_brep_and_export_step_and_iges_non_aabb() -> Resul
     Ok(())
 }
 
+fn stage_loft_test_sketches(state: &mut StudioState) -> Result<(), AppError> {
+    use calibr::model::{CstPatch, FeatureDecl, PatchOp};
+    use calibr::sketch::{Sketch2d, SketchPlane};
+    use std::collections::BTreeMap;
+
+    for (idx, z) in [0.0_f64, 20.0_f64].into_iter().enumerate() {
+        let mut sk = Sketch2d::new(
+            SketchPlane::from_origin_axes([0.0, 0.0, z], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+                .map_err(|e| AppError::Render(e.to_string()))?,
+        );
+        sk.add_line([0.0, 0.0], [20.0, 0.0], false, false)
+            .map_err(|e| AppError::Render(e.to_string()))?;
+        sk.add_line([20.0, 0.0], [25.0, 10.0], false, false)
+            .map_err(|e| AppError::Render(e.to_string()))?;
+        let json = serde_json::to_string(&sk).map_err(|e| AppError::Render(e.to_string()))?;
+        let fid = state.next_feature_id();
+        let mut params = BTreeMap::new();
+        params.insert(
+            "sketch_json".to_owned(),
+            crate::state::evaluate::quote_cst_string(&json),
+        );
+        let decl = FeatureDecl::new(fid, "sketch", format!("LoftSec_{idx}")).with_params(params);
+        state.apply_cst_patch(
+            CstPatch::new(vec![PatchOp::InsertFeature {
+                before: state.insert_before_feature(),
+                feature: Box::new(decl),
+            }]),
+            "Stage surface loft section sketch",
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn surface_workspace_open_shell_badge_and_thicken_to_solid() -> Result<(), AppError> {
     let mut state = StudioState::default();
     state.set_workspace(WorkspaceMode::Surface);
     assert_eq!(state.workspace, WorkspaceMode::Surface);
 
+    stage_loft_test_sketches(&mut state)?;
     let _ = state.surface_loft()?;
     let open_row = state
         .bodies

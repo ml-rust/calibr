@@ -620,6 +620,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: false,
                 },
                 ToolSpec {
+                    icon: CadIcon::OffsetFace,
+                    label: "Offset",
+                    flyout: false,
+                },
+                ToolSpec {
                     icon: CadIcon::Heal,
                     label: "Knit to Solid",
                     flyout: false,
@@ -801,9 +806,24 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: false,
                 },
                 ToolSpec {
+                    icon: CadIcon::Spline,
+                    label: "Contour Flange",
+                    flyout: false,
+                },
+                ToolSpec {
                     icon: CadIcon::Fillet,
                     label: "Edge Flange",
                     flyout: true,
+                },
+                ToolSpec {
+                    icon: CadIcon::Fillet2d,
+                    label: "Hem",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::OffsetFace,
+                    label: "Jog",
+                    flyout: false,
                 },
                 ToolSpec {
                     icon: CadIcon::CutExtrude,
@@ -1171,7 +1191,9 @@ pub fn execute_toolbar_action(
             }
         }
         "Offset" => {
-            if app.active_profile == WorkspaceProfile::Direct && !is_2d {
+            if app.workspace == WorkspaceMode::Surface {
+                app.open_tool_setup(crate::state::ToolSetupKind::SurfaceOffset);
+            } else if app.active_profile == WorkspaceProfile::Direct && !is_2d {
                 app.start_direct_edit_op("OffsetFace", "+2.00 mm (Normal)");
             } else {
                 app.open_tool_setup(crate::state::ToolSetupKind::SketchOffset);
@@ -1240,8 +1262,17 @@ pub fn execute_toolbar_action(
         "Base Flange" => {
             app.open_tool_setup(crate::state::ToolSetupKind::SheetBaseFlange);
         }
+        "Contour Flange" => {
+            app.open_tool_setup(crate::state::ToolSetupKind::SheetContourFlange);
+        }
         "Edge Flange" => {
             app.open_tool_setup(crate::state::ToolSetupKind::SheetEdgeFlange);
+        }
+        "Hem" => {
+            app.open_tool_setup(crate::state::ToolSetupKind::SheetHem);
+        }
+        "Jog" => {
+            app.open_tool_setup(crate::state::ToolSetupKind::SheetJog);
         }
         "Unfold" | "Flat Pattern" => {
             app.open_tool_setup(crate::state::ToolSetupKind::SheetUnfold);
@@ -1287,7 +1318,16 @@ pub fn execute_toolbar_action(
                     app.export_path = "calibr_export.3mf".to_string();
                 } else if label.contains("DXF") {
                     *active_format = "DXF".to_string();
-                    app.export_path = "calibr_export.dxf".to_string();
+                    if app.workspace == WorkspaceMode::SheetMetal
+                        && app
+                            .last_eval
+                            .as_ref()
+                            .is_some_and(|ev| !ev.flat_patterns.is_empty())
+                    {
+                        app.export_path = "flat_pattern.dxf".to_string();
+                    } else {
+                        app.export_path = "calibr_export.dxf".to_string();
+                    }
                 } else if label.contains("GLB") {
                     *active_format = "GLB".to_string();
                     app.export_path = "calibr_export.glb".to_string();

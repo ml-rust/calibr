@@ -382,8 +382,18 @@ pub enum PartCollectorTarget {
     ToolAxis2,
     /// Symmetry plane picked from a planar B-Rep face (`Mirror`).
     ToolPlane,
-    /// Entry face collector in `ToolSetupKind::Hole`.
+    /// Entry face collector in `ToolSetupKind::Hole` or `SurfaceExtend`/`SurfaceOffset`.
     ToolFace,
+    /// Second face collector (e.g. tool surface in `ToolSetupKind::SurfaceTrim`).
+    ToolFace2,
+    /// Multi-edge collector in `ToolSetup` (`SurfaceLoft`, `SurfaceBoundaryFill`).
+    ToolEdges,
+    /// Primary single-edge collector in `ToolSetup` (`SurfaceSweep` profile, Sheet Metal flange/hem/jog edge).
+    ToolEdge,
+    /// Secondary single-edge collector in `ToolSetup` (`SurfaceSweep` rail).
+    ToolEdge2,
+    /// Secondary body collector in `ToolSetup` (`SurfaceTrim` tool body).
+    ToolBody2,
     /// First face/edge/axis collector in `ToolSetupKind::AssemblyMate`.
     MateFrameA,
     /// Second face/edge/axis collector in `ToolSetupKind::AssemblyMate`.
@@ -677,6 +687,8 @@ pub enum InspectorPanel {
         free_edges: usize,
         /// Auto-heal sewing tolerance in millimetres.
         tolerance_mm: f64,
+        /// Thicken wall thickness in millimetres controlled by user `UnitExprInput`.
+        thicken_mm: f64,
         /// Number of open surface bodies currently in the document.
         open_body_count: usize,
     },

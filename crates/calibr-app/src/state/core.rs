@@ -576,7 +576,7 @@ impl StudioState {
         )
     }
 
-    pub(super) fn active_body_id(&self) -> BodyId {
+    pub(crate) fn active_body_id(&self) -> BodyId {
         self.scene
             .selection
             .selected_bodies

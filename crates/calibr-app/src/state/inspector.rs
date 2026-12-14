@@ -84,21 +84,33 @@ impl StudioState {
         };
     }
 
-    /// Toggles a boolean feature flag (`Symmetric`, `Cut`, `Merge`) on the selected/active feature
-    /// via `PatchOp::UpdateFeatureParam` and re-evaluates live.
+    /// Toggles a boolean feature flag (`Symmetric`, `Cut`, `Merge`, or `3D Bend Overlay`) on the
+    /// selected/active feature or sheet-metal flat-pattern inspector and re-evaluates live.
     ///
     /// # Errors
     ///
     /// Returns [`AppError`] if no target feature exists or CST patching/evaluation fails.
     pub fn toggle_feature_edit_flag(&mut self, flag_label: &str) -> Result<bool, AppError> {
         self.ensure_history_seeded();
+        if flag_label.trim().eq_ignore_ascii_case("3d bend overlay") {
+            let currently_on = match &self.inspector {
+                InspectorPanel::FeatureEdit { mode_chips, .. } => mode_chips
+                    .iter()
+                    .find(|(lbl, _)| lbl.eq_ignore_ascii_case("3d bend overlay"))
+                    .map_or(!self.overlay_3d_lines.is_empty(), |(_, active)| *active),
+                _ => !self.overlay_3d_lines.is_empty(),
+            };
+            let next = !currently_on;
+            let _ = self.sheet_unfold_flat_pattern_with(None, next)?;
+            return Ok(next);
+        }
         let key = match flag_label.trim().to_ascii_lowercase().as_str() {
             "symmetric" => "symmetric",
             "cut" => "cut",
             "merge" => "merge",
             other => {
                 return Err(AppError::Cli(format!(
-                    "unsupported feature flag '{other}' (expected Symmetric, Cut, or Merge)"
+                    "unsupported feature flag '{other}' (expected Symmetric, Cut, Merge, or 3D Bend Overlay)"
                 )));
             }
         };

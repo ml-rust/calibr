@@ -22,6 +22,39 @@ use crate::state::{
     FeatureBuilderKind, InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile,
 };
 
+fn stage_surface_loft_test_sketches(state: &mut StudioState) -> Result<(), AppError> {
+    use calibr::model::{CstPatch, FeatureDecl, PatchOp};
+    use calibr::sketch::{Sketch2d, SketchPlane};
+    use std::collections::BTreeMap;
+
+    for (idx, z) in [0.0_f64, 20.0_f64].into_iter().enumerate() {
+        let mut sk = Sketch2d::new(
+            SketchPlane::from_origin_axes([0.0, 0.0, z], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+                .map_err(|e| AppError::Render(e.to_string()))?,
+        );
+        sk.add_line([0.0, 0.0], [20.0, 0.0], false, false)
+            .map_err(|e| AppError::Render(e.to_string()))?;
+        sk.add_line([20.0, 0.0], [25.0, 10.0], false, false)
+            .map_err(|e| AppError::Render(e.to_string()))?;
+        let json = serde_json::to_string(&sk).map_err(|e| AppError::Render(e.to_string()))?;
+        let fid = state.next_feature_id();
+        let mut params = BTreeMap::new();
+        params.insert(
+            "sketch_json".to_owned(),
+            crate::state::evaluate::quote_cst_string(&json),
+        );
+        let decl = FeatureDecl::new(fid, "sketch", format!("LoftSec_{idx}")).with_params(params);
+        state.apply_cst_patch(
+            CstPatch::new(vec![PatchOp::InsertFeature {
+                before: state.insert_before_feature(),
+                feature: Box::new(decl),
+            }]),
+            "Stage surface loft section sketch",
+        )?;
+    }
+    Ok(())
+}
+
 fn profile_action_name(profile: WorkspaceProfile) -> &'static str {
     match profile {
         WorkspaceProfile::Mcad => "mcad",
@@ -173,6 +206,7 @@ fn every_workspace_profile_and_toolbar_button_dispatches_via_unified_action_bus(
     surface_base.dispatch_action(&StudioAction::WorkspaceSet {
         workspace: "surface".to_owned(),
     })?;
+    stage_surface_loft_test_sketches(&mut surface_base)?;
     let _ = surface_base.surface_loft()?;
     assert!(surface_base.bodies.iter().any(|b| b.is_open_surface));
 
@@ -1030,6 +1064,7 @@ fn closing_unit2_specialized_inspector_panel_actions_execute_real_computations()
     surf_state.dispatch_action(&StudioAction::WorkspaceSet {
         workspace: "surface".to_owned(),
     })?;
+    stage_surface_loft_test_sketches(&mut surf_state)?;
     let _ = surf_state.surface_loft()?;
     let knit_res = surf_state.dispatch_action(&StudioAction::SurfaceKnitApply {
         tolerance_mm: Some(0.05),

@@ -408,11 +408,22 @@ impl StudioState {
         {
             return cache.summary.clone();
         }
-        let (vol_cm3, area_cm2, mass_g) = compute_scene_mass_props(&self.scene);
-        let summary = if vol_cm3 > 1e-6 {
-            format!("Vol {vol_cm3:.2} cm³ · {mass_g:.1} g · {area_cm2:.1} cm²")
+        let summary = if let Some(mp) = self.active_measure_mass_properties() {
+            let vol_cm3 = mp.volume / 1000.0;
+            let area_cm2 = mp.surface_area / 100.0;
+            let mass_g = mp.mass * 1000.0;
+            if vol_cm3 > 1e-6 {
+                format!("Vol {vol_cm3:.2} cm³ · {mass_g:.1} g · {area_cm2:.1} cm²")
+            } else {
+                format!("Area {area_cm2:.1} cm² · Open Shell")
+            }
         } else {
-            "0.00 cm³ · 0.0 g".to_string()
+            let (vol_cm3, area_cm2, mass_g) = compute_scene_mass_props(&self.scene);
+            if vol_cm3 > 1e-6 {
+                format!("Vol {vol_cm3:.2} cm³ · {mass_g:.1} g · {area_cm2:.1} cm²")
+            } else {
+                "0.00 cm³ · 0.0 g".to_string()
+            }
         };
         self.mass_props_cache = Some(MassPropsCache {
             geometry_revision: self.geometry_revision,
@@ -647,6 +658,7 @@ impl StudioState {
                 }
                 if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
                     setup.source_body_id = Some(first.body_id.0);
+                    setup.source_body_label = format!("Body {}", first.body_id.0);
                     return true;
                 }
                 false
@@ -768,6 +780,113 @@ impl StudioState {
                     setup.face_anchor = Some(anchor);
                     setup.face_label = label;
                     setup.point_mm = Some(fh.point);
+                    if matches!(
+                        setup.kind,
+                        super::ToolSetupKind::SurfaceExtend
+                            | super::ToolSetupKind::SurfaceThicken
+                            | super::ToolSetupKind::SurfaceOffset
+                            | super::ToolSetupKind::SurfaceTrim
+                    ) {
+                        setup.source_body_id = Some(fh.body_id.0);
+                        setup.source_body_label = format!("Body {}", fh.body_id.0);
+                    }
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolFace2 => {
+                let Some(fh) = face_hit else {
+                    return false;
+                };
+                let PickEntity::Face(fid) = fh.entity else {
+                    return false;
+                };
+                let (anchor, label) = self.resolve_face_collector_pair(fh.body_id, fid, fh.point);
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.face2_anchor = Some(anchor);
+                    setup.face2_label = label;
+                    setup.tool_body2_id = Some(fh.body_id.0);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolBody2 => {
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.tool_body2_id = Some(first.body_id.0);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolEdges => {
+                let Some(eh) = edge_hit else {
+                    return false;
+                };
+                let PickEntity::Edge(eid) = eh.entity else {
+                    return false;
+                };
+                let anchor = self.resolve_edge_ptn_anchor(eh.body_id, eid, eh.point);
+                let label = format!("Body {} Edge #{}", eh.body_id.0, eid.index());
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    if !setup
+                        .surface_edges
+                        .iter()
+                        .any(|(bid, a, _)| *bid == eh.body_id.0 && a == &anchor)
+                    {
+                        setup.surface_edges.push((eh.body_id.0, anchor, label));
+                    }
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolEdge => {
+                let Some(eh) = edge_hit else {
+                    return false;
+                };
+                let PickEntity::Edge(eid) = eh.entity else {
+                    return false;
+                };
+                let mid_pt = self
+                    .body_solid_and_history(eh.body_id)
+                    .and_then(|(solid, _)| {
+                        let edge = solid.model.edges.get(eid)?;
+                        let (t0, t1) = edge.t_range;
+                        edge.curve.try_eval(0.5 * (t0 + t1)).ok()
+                    })
+                    .unwrap_or(eh.point);
+                let anchor = self.resolve_edge_ptn_anchor(eh.body_id, eid, mid_pt);
+                let resolved_side = self.resolve_sheet_edge_from_point(eh.body_id, mid_pt);
+                let label = format!(
+                    "Body {} Edge #{} ({resolved_side})",
+                    eh.body_id.0,
+                    eid.index()
+                );
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.tool_edge = Some((eh.body_id.0, anchor, label, mid_pt));
+                    if matches!(
+                        setup.kind,
+                        super::ToolSetupKind::SheetEdgeFlange
+                            | super::ToolSetupKind::SheetHem
+                            | super::ToolSetupKind::SheetJog
+                    ) {
+                        setup.source_body_id = Some(eh.body_id.0);
+                        setup.source_body_label = format!("Body {}", eh.body_id.0);
+                        setup.mode = resolved_side.to_string();
+                    }
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolEdge2 => {
+                let Some(eh) = edge_hit else {
+                    return false;
+                };
+                let PickEntity::Edge(eid) = eh.entity else {
+                    return false;
+                };
+                let anchor = self.resolve_edge_ptn_anchor(eh.body_id, eid, eh.point);
+                let label = format!("Body {} Edge #{}", eh.body_id.0, eid.index());
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.tool_edge2 = Some((eh.body_id.0, anchor, label));
                     return true;
                 }
                 false

@@ -1,3 +1,4 @@
+use calibr::model::BodyId;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
@@ -6,13 +7,15 @@ use super::assembly_drawing::{
     render_mold_tooling, render_surface_knit,
 };
 use super::diagnostics::render_diagnostics;
-use super::part::{render_feature_builder, render_feature_edit};
+use super::part::{
+    render_body_inspector, render_feature_builder, render_feature_edit, render_sketch_inspector,
+};
 use super::sim::{render_sim_setup_inspector, sim_inspector_header};
 use super::tool_setup::render_tool_setup;
 use crate::components::cam_panel::CamPanel;
 use crate::components::design_study_panel::DesignStudyPanel;
 use crate::components::ergo_panel::ErgoPanel;
-use crate::components::icons::CadIconSvg;
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::motion_panel::MotionPanel;
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
@@ -28,6 +31,9 @@ pub fn Inspector() -> Element {
     let mounted_nodes = use_context::<LiveMountedNodes>();
     let (
         panel,
+        has_docked,
+        contextual_sketch,
+        contextual_body,
         sim_setup,
         active_sim_collector,
         active_part_collector,
@@ -97,8 +103,29 @@ pub fn Inspector() -> Element {
                     fp.total_cut_length_mm,
                 )
             });
+        let has_docked = app.has_docked_inspector();
+        let contextual_sketch = app
+            .is_contextual_sketch_inspector_active()
+            .then(|| (app.active_sketch_title(), app.active_sketch.is_some()));
+        let contextual_body = if contextual_sketch.is_none() {
+            app.is_contextual_body_inspector_active().map(|bid| {
+                let title = app
+                    .bodies
+                    .iter()
+                    .find(|b| b.id == bid)
+                    .map(|b| b.label.clone())
+                    .or_else(|| app.scene.bodies.get(&BodyId(bid)).map(|b| b.name.clone()))
+                    .unwrap_or_else(|| format!("Body {bid}"));
+                (bid, title)
+            })
+        } else {
+            None
+        };
         (
             app.inspector.clone(),
+            has_docked,
+            contextual_sketch,
+            contextual_body,
             app.sim_setup.clone(),
             app.active_sim_collector,
             app.active_part_collector,
@@ -125,38 +152,44 @@ pub fn Inspector() -> Element {
         )
     };
 
-    if !panel.is_docked() {
+    if !has_docked {
         return rsx! {};
     }
 
     let is_sim_setup = matches!(panel, InspectorPanel::SimSetup);
-    let (header_icon, header_title) = match &panel {
-        InspectorPanel::FeatureEdit { title, .. }
-        | InspectorPanel::DirectEdit { title, .. }
-        | InspectorPanel::ErrorDetail { title, .. } => (None, title.clone()),
-        InspectorPanel::FeatureBuilder(fb) => (None, fb.kind.title().to_string()),
-        InspectorPanel::HealReport(_) => (None, "STEP Healing Report".to_string()),
-        InspectorPanel::Measure(_) => (None, "Measurement Probe".to_string()),
-        InspectorPanel::CstDiff { .. } => (None, "CST Revision Diff".to_string()),
-        InspectorPanel::ModelStoreDrawer { .. } => (None, "Topology & Store".to_string()),
-        InspectorPanel::SimSetup => {
-            let (icon, title) = sim_inspector_header(&sim_setup, &sim_body_rows);
-            (Some(icon), title)
+    let (header_icon, header_title) = if let Some((ref sk_title, _)) = contextual_sketch {
+        (Some(CadIcon::Sketch), sk_title.clone())
+    } else if let Some((_, ref body_title)) = contextual_body {
+        (Some(CadIcon::Part), body_title.clone())
+    } else {
+        match &panel {
+            InspectorPanel::FeatureEdit { title, .. }
+            | InspectorPanel::DirectEdit { title, .. }
+            | InspectorPanel::ErrorDetail { title, .. } => (None, title.clone()),
+            InspectorPanel::FeatureBuilder(fb) => (None, fb.kind.title().to_string()),
+            InspectorPanel::HealReport(_) => (None, "STEP Healing Report".to_string()),
+            InspectorPanel::Measure(_) => (None, "Measurement Probe".to_string()),
+            InspectorPanel::CstDiff { .. } => (None, "CST Revision Diff".to_string()),
+            InspectorPanel::ModelStoreDrawer { .. } => (None, "Topology & Store".to_string()),
+            InspectorPanel::SimSetup => {
+                let (icon, title) = sim_inspector_header(&sim_setup, &sim_body_rows);
+                (Some(icon), title)
+            }
+            InspectorPanel::DesignStudy => (None, "Design Study & Optimization".to_string()),
+            InspectorPanel::SurfaceKnit { .. } => (None, "Surface Knit & Thicken".to_string()),
+            InspectorPanel::MoldTooling(_) => (None, "Mold Tooling & Draft".to_string()),
+            InspectorPanel::ExplodedView => (None, "Exploded View".to_string()),
+            InspectorPanel::AssemblyBom => (None, "Bill of Materials".to_string()),
+            InspectorPanel::AssemblyInterference => (None, "Interference & Clearance".to_string()),
+            InspectorPanel::DrawingSetup => (None, "Drawing Sheet Setup".to_string()),
+            InspectorPanel::RenderStudio => (None, "Render Studio".to_string()),
+            InspectorPanel::Ergonomics => (None, "Ergonomic Analysis".to_string()),
+            InspectorPanel::PrintPreflight => (None, "3D Print Pre-Flight".to_string()),
+            InspectorPanel::CamSetup => (None, "CAM Workbench".to_string()),
+            InspectorPanel::MotionSetup => (None, "Motion / MBD".to_string()),
+            InspectorPanel::ToolSetup(ts) => (None, ts.kind.title().to_string()),
+            InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => (None, String::new()),
         }
-        InspectorPanel::DesignStudy => (None, "Design Study & Optimization".to_string()),
-        InspectorPanel::SurfaceKnit { .. } => (None, "Surface Knit & Thicken".to_string()),
-        InspectorPanel::MoldTooling(_) => (None, "Mold Tooling & Draft".to_string()),
-        InspectorPanel::ExplodedView => (None, "Exploded View".to_string()),
-        InspectorPanel::AssemblyBom => (None, "Bill of Materials".to_string()),
-        InspectorPanel::AssemblyInterference => (None, "Interference & Clearance".to_string()),
-        InspectorPanel::DrawingSetup => (None, "Drawing Sheet Setup".to_string()),
-        InspectorPanel::RenderStudio => (None, "Render Studio".to_string()),
-        InspectorPanel::Ergonomics => (None, "Ergonomic Analysis".to_string()),
-        InspectorPanel::PrintPreflight => (None, "3D Print Pre-Flight".to_string()),
-        InspectorPanel::CamSetup => (None, "CAM Workbench".to_string()),
-        InspectorPanel::MotionSetup => (None, "Motion / MBD".to_string()),
-        InspectorPanel::ToolSetup(ts) => (None, ts.kind.title().to_string()),
-        InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => (None, String::new()),
     };
 
     let scroll_cls = if is_sim_setup {
@@ -195,7 +228,17 @@ pub fn Inspector() -> Element {
             }
 
             div { class: "{scroll_cls}",
-                match panel {
+                if let Some((sk_title, has_live_sketch)) = contextual_sketch {
+                    {render_sketch_inspector(
+                        state,
+                        bridge,
+                        mounted_nodes,
+                        (!has_live_sketch).then_some(sk_title),
+                    )}
+                } else if let Some((body_id, _)) = contextual_body {
+                    {render_body_inspector(state, bridge, mounted_nodes, body_id)}
+                } else {
+                    match panel {
                     InspectorPanel::FeatureEdit {
                         fields, mode_chips, ..
                     } => render_feature_edit(state, bridge, fields, mode_chips),
@@ -293,6 +336,7 @@ pub fn Inspector() -> Element {
                         drawing_setup_tab,
                     ),
                     InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => rsx! {},
+                    }
                 }
             }
         }

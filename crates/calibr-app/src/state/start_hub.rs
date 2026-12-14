@@ -578,6 +578,7 @@ impl StudioState {
             });
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
+        self.inspector_dismissed = false;
         self.pending_sketch_plane_pick = false;
         self.sketch_plane_offset_mm = 0.0;
         self.active_sim_collector = None;
@@ -673,6 +674,7 @@ impl StudioState {
         }
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
+        self.inspector_dismissed = false;
         self.pending_sketch_plane_pick = false;
         self.sketch_plane_offset_mm = 0.0;
         self.active_sim_collector = None;

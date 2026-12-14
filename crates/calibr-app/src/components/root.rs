@@ -541,7 +541,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             app.zen_mode,
             app.workspace,
             !app.zen_mode && app.left_dock_open,
-            !app.zen_mode && app.inspector.is_docked(),
+            !app.zen_mode && app.has_docked_inspector(),
             app.show_start_hub,
             app.active_tutorial.clone(),
             app.ui_zoom_percent,

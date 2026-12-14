@@ -5,19 +5,21 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use calibr::model::{BodyId, ConfigId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::view::ThemeMode;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{Key as KbKey, NamedKey};
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::{Theme as WinitTheme, Window};
 
+use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::markdown::render_markdown_blocks;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption};
 use crate::settings::ThemePreference;
 use crate::state::{
-    ConnectionStatus, CopilotMessage, CopilotPlaybookKind, CopilotTab, PopupDragMode,
-    PopupDragState, StudioState, ToolTraceEntry, format_token_count,
+    ConnectionStatus, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotTab,
+    PopupDragMode, PopupDragState, StudioState, ToolTraceEntry, format_token_count,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -174,14 +176,27 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     let active_cancel: Signal<Option<Arc<AtomicBool>>> = use_signal(|| None);
     let elapsed_secs: Signal<u64> = use_signal(|| 0);
 
-    let (copilot, selection_label, active_item_label, detached_endpoint, dragging_item) = {
+    let (
+        copilot,
+        selection_label,
+        active_item_label,
+        detached_endpoint,
+        dragging_item,
+        review_snapshot,
+    ) = {
         let app = state.read();
+        let review_snapshot = app
+            .copilot
+            .pending_patch
+            .as_ref()
+            .map(|pending| build_inline_review_snapshot(&app, pending));
         (
             app.copilot.clone(),
             app.selection_label.clone(),
             app.assistant_active_item_label(),
             app.copilot.detached_endpoint.clone(),
             app.sidebar_drag_item.clone(),
+            review_snapshot,
         )
     };
 
@@ -828,7 +843,11 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                 // Scrollable messages anchored to latest at bottom via flex-direction: column-reverse
                 div { class: "copilot-scroll-chat",
                     div { class: "copilot-thread-inner",
-                        if copilot.messages.is_empty() && copilot.active_tool_traces.is_empty() && !copilot.is_running {
+                        if copilot.messages.is_empty()
+                            && copilot.active_tool_traces.is_empty()
+                            && !copilot.is_running
+                            && review_snapshot.is_none()
+                        {
                             div { class: "copilot-empty",
                                 "Ask Calibr to build, modify, analyze, or export your part. Type @ to attach live context."
                             }
@@ -942,69 +961,137 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             }
                         }
 
-                        if let Some(pending) = copilot.pending_patch {
-                            div { class: "copilot-diff-card",
-                                div { class: "copilot-diff-title", "3D Ghost-Diff Preview: {pending.title}" }
-                                div { class: "copilot-diff-sub", "{pending.summary}" }
-                                if pending.revision_conflict {
-                                    div { class: "assistant-conn-badge is-err",
-                                        "Document changed since preview. Re-preview or Discard."
-                                    }
-                                }
-                                div { class: "readout-row",
-                                    span { class: "field-label", "Volume Δ" }
-                                    span { class: "field-value mono", "{pending.volume_delta_mm3:+.1} mm³" }
-                                }
-                                div { class: "readout-row",
-                                    span { class: "field-label", "Mass Δ" }
-                                    span { class: "field-value mono", "{pending.mass_delta_g:+.2} g" }
-                                }
-                                div { class: "readout-row",
-                                    span { class: "field-label", "DFM" }
-                                    span { class: "field-value", "{pending.dfm_delta}" }
-                                }
-                                div { class: "readout-row",
-                                    span { class: "field-label", "Safety SF" }
-                                    span { class: "field-value", "{pending.sf_delta}" }
-                                }
-                                div { class: "assistant-diff-actions",
-                                    button {
-                                        class: "secondary-btn",
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            let _ = app.dispatch_human_action(
-                                                &StudioAction::AssistantDiscardPendingPatch,
-                                            );
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "Discard"
-                                    }
-                                    button {
-                                        class: "secondary-btn",
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let Err(err) = app.dispatch_human_action(
-                                                &StudioAction::AssistantRepreviewPendingPatch,
-                                            ) {
-                                                app.toast = Some((true, format!("{err}")));
+                        if let Some(ref review) = review_snapshot {
+                            {
+                                let revision_conflict = review.revision_conflict;
+                                rsx! {
+                                    div { class: "assistant-review-card",
+                                        div { class: "assistant-review-header",
+                                            span { class: "assistant-review-header-icon",
+                                                CadIconSvg { icon: CadIcon::Assistant, size: 15 }
                                             }
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "Re-preview"
-                                    }
-                                    if !pending.revision_conflict {
-                                        button {
-                                            class: "primary-btn",
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                if let Err(err) = app.dispatch_human_action(
-                                                    &StudioAction::AssistantApprovePendingPatch,
-                                                ) {
-                                                    app.toast = Some((true, format!("{err}")));
+                                            span { class: "assistant-review-title", "Review proposed change" }
+                                        }
+                                        div { class: "assistant-review-body",
+                                            if !review.target_label.is_empty() {
+                                                div { class: "assistant-review-target", "{review.target_label}" }
+                                            }
+                                            if !review.summary.is_empty() {
+                                                div { class: "assistant-review-summary", "{review.summary}" }
+                                            }
+                                            if revision_conflict {
+                                                div { class: "assistant-review-conflict",
+                                                    "Document changed since preview. Re-preview or Discard."
                                                 }
-                                                sync_bridge(&bridge.read(), &app);
-                                            },
-                                            "Approve & Apply"
+                                            }
+                                            for (row_idx, row) in review.rows.iter().enumerate() {
+                                                div {
+                                                    key: "rdiff-{row_idx}",
+                                                    class: "assistant-diff-row",
+                                                    span { class: "assistant-diff-label", "{row.label}" }
+                                                    span {
+                                                        class: if row.is_delta {
+                                                            "assistant-diff-delta"
+                                                        } else {
+                                                            "assistant-diff-value"
+                                                        },
+                                                        "{row.value}"
+                                                    }
+                                                }
+                                            }
+                                            if let Some(ref legend) = review.geometry_legend {
+                                                div { class: "assistant-diff-legend",
+                                                    span { class: "assistant-diff-swatch" }
+                                                    span { "{legend}" }
+                                                }
+                                            }
+                                        }
+                                        div { class: "assistant-affected-outputs",
+                                            div { class: "assistant-affected-title", "Affected outputs" }
+                                            div { class: "assistant-affected-desc", "{review.affected_outputs}" }
+                                        }
+                                        div { class: "assistant-review-actions",
+                                            button {
+                                                id: "assistant.review.discard",
+                                                class: "secondary-btn",
+                                                onmounted: move |evt| {
+                                                    if let Some(mounted) = mounted_nodes {
+                                                        register_mounted_node(
+                                                            mounted,
+                                                            state,
+                                                            "assistant.review.discard",
+                                                            evt.data(),
+                                                        );
+                                                    }
+                                                },
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    let _ = app.dispatch_human_action(
+                                                        &StudioAction::AssistantDiscardPendingPatch,
+                                                    );
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
+                                                "Discard"
+                                            }
+                                            if revision_conflict {
+                                                button {
+                                                    id: "assistant.review.repreview",
+                                                    class: "secondary-btn",
+                                                    onmounted: move |evt| {
+                                                        if let Some(mounted) = mounted_nodes {
+                                                            register_mounted_node(
+                                                                mounted,
+                                                                state,
+                                                                "assistant.review.repreview",
+                                                                evt.data(),
+                                                            );
+                                                        }
+                                                    },
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        if let Err(err) = app.dispatch_human_action(
+                                                            &StudioAction::AssistantRepreviewPendingPatch,
+                                                        ) {
+                                                            app.toast = Some((true, format!("{err}")));
+                                                        }
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    "Re-preview"
+                                                }
+                                            }
+                                            button {
+                                                id: "assistant.review.approve",
+                                                class: "primary-btn",
+                                                disabled: revision_conflict,
+                                                title: if revision_conflict {
+                                                    "Document changed since preview. Click Re-preview or Discard."
+                                                } else {
+                                                    "Approve and apply proposed change (1 Ctrl+Z step)"
+                                                },
+                                                onmounted: move |evt| {
+                                                    if let Some(mounted) = mounted_nodes {
+                                                        register_mounted_node(
+                                                            mounted,
+                                                            state,
+                                                            "assistant.review.approve",
+                                                            evt.data(),
+                                                        );
+                                                    }
+                                                },
+                                                onclick: move |_| {
+                                                    if revision_conflict {
+                                                        return;
+                                                    }
+                                                    let mut app = state.write();
+                                                    if let Err(err) = app.dispatch_human_action(
+                                                        &StudioAction::AssistantApprovePendingPatch,
+                                                    ) {
+                                                        app.toast = Some((true, format!("{err}")));
+                                                    }
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
+                                                "Approve"
+                                            }
                                         }
                                     }
                                 }
@@ -1080,10 +1167,21 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                 div { class: "assistant-composer-wrap",
                     div { class: "assistant-composer",
                         textarea {
+                            id: "assistant.input",
                             class: "assistant-composer-textarea",
                             rows: "3",
                             placeholder: "Ask Calibr to build, modify, analyze, or export...",
                             value: "{copilot.prompt_input}",
+                            onmounted: move |evt| {
+                                if let Some(mounted) = mounted_nodes {
+                                    register_mounted_node(
+                                        mounted,
+                                        state,
+                                        "assistant.input",
+                                        evt.data(),
+                                    );
+                                }
+                            },
                             onfocus: move |_| {
                                 state.write().text_input_focused = true;
                             },
@@ -1169,8 +1267,19 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                     }
                                 } else {
                                     button {
+                                        id: "assistant.send",
                                         class: "assistant-send-btn",
                                         title: "Send prompt (Enter)",
+                                        onmounted: move |evt| {
+                                            if let Some(mounted) = mounted_nodes {
+                                                register_mounted_node(
+                                                    mounted,
+                                                    state,
+                                                    "assistant.send",
+                                                    evt.data(),
+                                                );
+                                            }
+                                        },
                                         onclick: move |_| {
                                             submit_current_prompt();
                                         },
@@ -1979,9 +2088,654 @@ pub(crate) fn mask_api_key_write_only(key: &str, key_from_env: bool) -> String {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewDiffRow {
+    label: String,
+    value: String,
+    is_delta: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InlineReviewSnapshot {
+    target_label: String,
+    summary: String,
+    rows: Vec<ReviewDiffRow>,
+    geometry_legend: Option<String>,
+    affected_outputs: String,
+    revision_conflict: bool,
+}
+
+fn is_unit_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic() || matches!(ch, '°' | '%'))
+}
+
+fn split_value_and_unit(expr: &str) -> Option<(&str, &str)> {
+    let trimmed = expr.trim();
+    let (val, unit) = trimmed.rsplit_once(char::is_whitespace)?;
+    let val_trimmed = val.trim_end();
+    if val_trimmed.is_empty() || !is_unit_token(unit) {
+        return None;
+    }
+    Some((val_trimmed, unit))
+}
+
+pub(crate) fn format_value_delta(old: Option<&str>, new: &str) -> String {
+    let new_trimmed = new.trim();
+    match old.map(str::trim).filter(|s| !s.is_empty()) {
+        None => format!("+ {new_trimmed}"),
+        Some(old_trimmed) if old_trimmed == new_trimmed => new_trimmed.to_owned(),
+        Some(old_trimmed) => {
+            if let (Some((old_num, old_unit)), Some((new_num, new_unit))) = (
+                split_value_and_unit(old_trimmed),
+                split_value_and_unit(new_trimmed),
+            ) && old_unit == new_unit
+            {
+                return format!("{old_num} → {new_num} {new_unit}");
+            }
+            if let Some((new_num, new_unit)) = split_value_and_unit(new_trimmed)
+                && old_trimmed.parse::<f64>().is_ok()
+            {
+                return format!("{old_trimmed} → {new_num} {new_unit}");
+            }
+            format!("{old_trimmed} → {new_trimmed}")
+        }
+    }
+}
+
+fn expr_mentions_ident(expr: &str, ident: &str) -> bool {
+    expr.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .any(|tok| tok == ident)
+}
+
+fn feature_target_label(doc: &CstDocument, feat: &FeatureDecl) -> String {
+    if feat.deps.len() == 1 {
+        let dep_id = feat.deps[0];
+        if let Some(dep) = doc.features().into_iter().find(|f| f.id == dep_id)
+            && dep.kind.eq_ignore_ascii_case("sketch")
+        {
+            return format!("{} / {}", feat.name, dep.name);
+        }
+    }
+    feat.name.clone()
+}
+
+fn push_unique_label(labels: &mut Vec<String>, label: String) {
+    if !label.is_empty() && !labels.contains(&label) {
+        labels.push(label);
+    }
+}
+
+fn is_subtractive_feature_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "cut" | "cut_extrude" | "hole" | "chamfer" | "shell"
+    )
+}
+
+fn feature_display_name(doc: &CstDocument, fid: FeatureId) -> String {
+    doc.features()
+        .into_iter()
+        .find(|f| f.id == fid)
+        .map_or_else(|| format!("Feature #{}", fid.0), |f| f.name.clone())
+}
+
+fn body_display_name(doc: &CstDocument, bid: BodyId) -> String {
+    doc.bodies()
+        .into_iter()
+        .find(|b| b.id == bid)
+        .map_or_else(|| format!("Body #{}", bid.0), |b| b.name.clone())
+}
+
+fn config_display_name(doc: &CstDocument, cid: ConfigId) -> String {
+    doc.configs()
+        .into_iter()
+        .find(|c| c.id == cid)
+        .map_or_else(|| format!("Config #{}", cid.0), |c| c.name.clone())
+}
+
+fn capitalize_first(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+struct PatchDiffAccumulator {
+    target_labels: Vec<String>,
+    rows: Vec<ReviewDiffRow>,
+    touches_geometry: bool,
+    touches_material: bool,
+    hints_removal: bool,
+}
+
+fn collect_patch_op_diffs(
+    doc: &CstDocument,
+    op: &PatchOp,
+    multi_feature_param_edits: bool,
+    acc: &mut PatchDiffAccumulator,
+) {
+    match op {
+        PatchOp::UpsertParam { name, expr } => {
+            acc.touches_geometry = true;
+            let old = doc
+                .params()
+                .into_iter()
+                .find(|p| p.name == *name)
+                .map(|p| p.expr.as_str());
+            let is_delta = old != Some(expr.as_str());
+            acc.rows.push(ReviewDiffRow {
+                label: name.clone(),
+                value: format_value_delta(old, expr),
+                is_delta,
+            });
+            let refs: Vec<String> = doc
+                .features()
+                .into_iter()
+                .filter(|f| f.params.values().any(|v| expr_mentions_ident(v, name)))
+                .map(|f| feature_target_label(doc, f))
+                .collect();
+            if refs.len() <= 2 {
+                for label in refs {
+                    push_unique_label(&mut acc.target_labels, label);
+                }
+            }
+        }
+        PatchOp::RemoveParam(name) => {
+            acc.touches_geometry = true;
+            let old = doc
+                .params()
+                .into_iter()
+                .find(|p| p.name == *name)
+                .map(|p| p.expr.as_str());
+            let value = old.map_or_else(|| "− Removed".to_owned(), |v| format!("− {v}"));
+            acc.rows.push(ReviewDiffRow {
+                label: name.clone(),
+                value,
+                is_delta: true,
+            });
+        }
+        PatchOp::UpdateFeatureParam {
+            feature_id,
+            key,
+            value,
+        } => {
+            acc.touches_geometry = true;
+            let feat = doc.features().into_iter().find(|f| f.id == *feature_id);
+            if let Some(f) = feat {
+                push_unique_label(&mut acc.target_labels, feature_target_label(doc, f));
+            }
+            let old = feat.and_then(|f| f.params.get(key).map(String::as_str));
+            let (val_str, is_delta) = match value {
+                Some(new_val) => (
+                    format_value_delta(old, new_val),
+                    old != Some(new_val.as_str()),
+                ),
+                None => (
+                    old.map_or_else(|| "− Removed".to_owned(), |o| format!("− {o}")),
+                    true,
+                ),
+            };
+            let label = if multi_feature_param_edits {
+                format!("{} · {key}", feature_display_name(doc, *feature_id))
+            } else {
+                key.clone()
+            };
+            acc.rows.push(ReviewDiffRow {
+                label,
+                value: val_str,
+                is_delta,
+            });
+        }
+        PatchOp::InsertFeature { before: _, feature } => {
+            acc.touches_geometry = true;
+            if is_subtractive_feature_kind(&feature.kind) {
+                acc.hints_removal = true;
+            }
+            push_unique_label(&mut acc.target_labels, feature.name.clone());
+            acc.rows.push(ReviewDiffRow {
+                label: feature.name.clone(),
+                value: format!("+ {}", feature.kind),
+                is_delta: true,
+            });
+            for (k, v) in feature
+                .params
+                .iter()
+                .filter(|(_, v)| v.chars().count() <= 48)
+                .take(4)
+            {
+                acc.rows.push(ReviewDiffRow {
+                    label: k.clone(),
+                    value: format!("+ {v}"),
+                    is_delta: true,
+                });
+            }
+        }
+        PatchOp::RemoveFeature(fid) => {
+            acc.touches_geometry = true;
+            acc.hints_removal = true;
+            let name = feature_display_name(doc, *fid);
+            push_unique_label(&mut acc.target_labels, name.clone());
+            acc.rows.push(ReviewDiffRow {
+                label: name,
+                value: "− Removed".to_owned(),
+                is_delta: true,
+            });
+        }
+        PatchOp::RenameFeature { feature_id, name } => {
+            let old = doc
+                .features()
+                .into_iter()
+                .find(|f| f.id == *feature_id)
+                .map(|f| f.name.as_str());
+            acc.rows.push(ReviewDiffRow {
+                label: "Feature name".to_owned(),
+                value: format_value_delta(old, name),
+                is_delta: old != Some(name.as_str()),
+            });
+        }
+        PatchOp::SetFeatureSuppressed {
+            feature_id,
+            suppressed,
+        } => {
+            acc.touches_geometry = true;
+            if *suppressed {
+                acc.hints_removal = true;
+            }
+            if let Some(f) = doc.features().into_iter().find(|f| f.id == *feature_id) {
+                push_unique_label(&mut acc.target_labels, feature_target_label(doc, f));
+            }
+            acc.rows.push(ReviewDiffRow {
+                label: feature_display_name(doc, *feature_id),
+                value: if *suppressed {
+                    "Active → Suppressed".to_owned()
+                } else {
+                    "Suppressed → Active".to_owned()
+                },
+                is_delta: true,
+            });
+        }
+        PatchOp::SetFeatureBody { feature_id, body } => {
+            acc.touches_geometry = true;
+            let old_body = doc
+                .features()
+                .into_iter()
+                .find(|f| f.id == *feature_id)
+                .and_then(|f| f.body)
+                .map_or_else(
+                    || "Unassigned".to_owned(),
+                    |bid| body_display_name(doc, bid),
+                );
+            let new_body = body.map_or_else(
+                || "Unassigned".to_owned(),
+                |bid| body_display_name(doc, bid),
+            );
+            acc.rows.push(ReviewDiffRow {
+                label: format!("{} body", feature_display_name(doc, *feature_id)),
+                value: format_value_delta(Some(&old_body), &new_body),
+                is_delta: old_body != new_body,
+            });
+        }
+        PatchOp::MoveFeatureBefore { feature_id, before } => {
+            acc.touches_geometry = true;
+            let target = before.map_or_else(
+                || "End of history".to_owned(),
+                |bid| format!("Before {}", feature_display_name(doc, bid)),
+            );
+            acc.rows.push(ReviewDiffRow {
+                label: feature_display_name(doc, *feature_id),
+                value: target,
+                is_delta: true,
+            });
+        }
+        PatchOp::SetHeaderUnits(unit) => {
+            acc.touches_geometry = true;
+            let old = doc.header().units.to_string();
+            let new = unit.to_string();
+            acc.rows.push(ReviewDiffRow {
+                label: "Document units".to_owned(),
+                value: format_value_delta(Some(&old), &new),
+                is_delta: old != new,
+            });
+        }
+        PatchOp::SetLifecycle(lc) => {
+            let old = doc.header().lifecycle.to_string();
+            let new = lc.to_string();
+            acc.rows.push(ReviewDiffRow {
+                label: "Lifecycle".to_owned(),
+                value: format_value_delta(Some(&old), &new),
+                is_delta: old != new,
+            });
+        }
+        PatchOp::SetActiveConfig(cid_opt) => {
+            acc.touches_geometry = true;
+            let old_cfg = doc
+                .header()
+                .active_config
+                .map(|cid| config_display_name(doc, cid));
+            let new_cfg =
+                cid_opt.map_or_else(|| "Default".to_owned(), |cid| config_display_name(doc, cid));
+            acc.rows.push(ReviewDiffRow {
+                label: "Configuration".to_owned(),
+                value: format_value_delta(old_cfg.as_deref(), &new_cfg),
+                is_delta: old_cfg.as_deref() != Some(new_cfg.as_str()),
+            });
+        }
+        PatchOp::UpsertConfig(cfg) => {
+            let old_cfg = doc.configs().into_iter().find(|c| c.id == cfg.id);
+            let mut added_detail = false;
+            let old_mat = old_cfg.and_then(|c| c.material.as_deref());
+            if old_mat != cfg.material.as_deref() {
+                acc.touches_material = true;
+                let new_mat = cfg.material.as_deref().unwrap_or("None");
+                acc.rows.push(ReviewDiffRow {
+                    label: "Material".to_owned(),
+                    value: format_value_delta(old_mat, new_mat),
+                    is_delta: true,
+                });
+                added_detail = true;
+            }
+            for (k, v) in &cfg.param_overrides {
+                let old_v = old_cfg.and_then(|c| c.param_overrides.get(k).map(String::as_str));
+                if old_v != Some(v.as_str()) {
+                    acc.touches_geometry = true;
+                    acc.rows.push(ReviewDiffRow {
+                        label: format!("{} · {k}", cfg.name),
+                        value: format_value_delta(old_v, v),
+                        is_delta: true,
+                    });
+                    added_detail = true;
+                }
+            }
+            for (fid, sup) in &cfg.suppress_overrides {
+                let old_s = old_cfg.and_then(|c| c.suppress_overrides.get(fid).copied());
+                if old_s != Some(*sup) {
+                    acc.touches_geometry = true;
+                    acc.rows.push(ReviewDiffRow {
+                        label: format!("{} · {}", cfg.name, feature_display_name(doc, *fid)),
+                        value: if *sup {
+                            "Active → Suppressed".to_owned()
+                        } else {
+                            "Suppressed → Active".to_owned()
+                        },
+                        is_delta: true,
+                    });
+                    added_detail = true;
+                }
+            }
+            if !added_detail {
+                acc.touches_geometry = true;
+                acc.rows.push(ReviewDiffRow {
+                    label: "Configuration".to_owned(),
+                    value: format_value_delta(old_cfg.map(|c| c.name.as_str()), &cfg.name),
+                    is_delta: true,
+                });
+            }
+        }
+        PatchOp::RemoveConfig(cid) => {
+            acc.touches_geometry = true;
+            acc.rows.push(ReviewDiffRow {
+                label: "Configuration".to_owned(),
+                value: format!("− {}", config_display_name(doc, *cid)),
+                is_delta: true,
+            });
+        }
+        PatchOp::UpsertBody { id, name } => {
+            let old = doc
+                .bodies()
+                .into_iter()
+                .find(|b| b.id == *id)
+                .map(|b| b.name.as_str());
+            acc.rows.push(ReviewDiffRow {
+                label: format!("Body #{}", id.0),
+                value: format_value_delta(old, name),
+                is_delta: old != Some(name.as_str()),
+            });
+        }
+        PatchOp::RemoveBody(id) => {
+            acc.touches_geometry = true;
+            acc.hints_removal = true;
+            acc.rows.push(ReviewDiffRow {
+                label: body_display_name(doc, *id),
+                value: "− Removed".to_owned(),
+                is_delta: true,
+            });
+        }
+        PatchOp::SetRollbackCursor(fid_opt) => {
+            acc.touches_geometry = true;
+            let old_rb = doc
+                .header()
+                .rollback
+                .map(|fid| feature_display_name(doc, fid));
+            let new_rb = fid_opt.map_or_else(
+                || "End of history".to_owned(),
+                |fid| feature_display_name(doc, fid),
+            );
+            acc.rows.push(ReviewDiffRow {
+                label: "Rollback cursor".to_owned(),
+                value: format_value_delta(old_rb.as_deref(), &new_rb),
+                is_delta: true,
+            });
+        }
+    }
+}
+
+fn build_inline_review_snapshot(
+    app: &StudioState,
+    pending: &CopilotPendingPatch,
+) -> InlineReviewSnapshot {
+    let doc = &app.history.doc;
+    let current_doc_hash = doc.content_hash().to_hex();
+    let revision_conflict = pending.revision_conflict
+        || (!pending.expected_doc_hash.is_empty() && current_doc_hash != pending.expected_doc_hash);
+
+    let mut touched_feature_ids: Vec<FeatureId> = Vec::new();
+    for op in &pending.patch.ops {
+        if let PatchOp::UpdateFeatureParam { feature_id, .. } = op
+            && !touched_feature_ids.contains(feature_id)
+        {
+            touched_feature_ids.push(*feature_id);
+        }
+    }
+    let multi_feature_param_edits = touched_feature_ids.len() > 1;
+
+    let mut acc = PatchDiffAccumulator {
+        target_labels: Vec::new(),
+        rows: Vec::new(),
+        touches_geometry: false,
+        touches_material: false,
+        hints_removal: false,
+    };
+
+    for op in &pending.patch.ops {
+        collect_patch_op_diffs(doc, op, multi_feature_param_edits, &mut acc);
+    }
+
+    if pending.volume_delta_mm3.is_finite() && pending.volume_delta_mm3.abs() > 1e-4 {
+        acc.rows.push(ReviewDiffRow {
+            label: "Volume Δ".to_owned(),
+            value: format!("{:+.1} mm³", pending.volume_delta_mm3),
+            is_delta: false,
+        });
+    }
+    if pending.mass_delta_g.is_finite() && pending.mass_delta_g.abs() > 1e-4 {
+        acc.rows.push(ReviewDiffRow {
+            label: "Mass Δ".to_owned(),
+            value: format!("{:+.2} g", pending.mass_delta_g),
+            is_delta: false,
+        });
+    }
+    let dfm = pending.dfm_delta.trim();
+    if !dfm.is_empty() {
+        acc.rows.push(ReviewDiffRow {
+            label: "DFM".to_owned(),
+            value: dfm.to_owned(),
+            is_delta: false,
+        });
+    }
+    let sf = pending.sf_delta.trim();
+    if !sf.is_empty() {
+        acc.rows.push(ReviewDiffRow {
+            label: "Safety SF".to_owned(),
+            value: sf.to_owned(),
+            is_delta: sf.contains('→') || sf.contains("->"),
+        });
+    }
+
+    let title_trimmed = pending.title.trim();
+    let target_label = if acc.target_labels.is_empty() {
+        title_trimmed.to_owned()
+    } else {
+        let joined = acc.target_labels.join(", ");
+        if title_trimmed.is_empty() || title_trimmed.eq_ignore_ascii_case("Review proposed change")
+        {
+            joined
+        } else if acc
+            .target_labels
+            .iter()
+            .any(|label| title_trimmed.contains(label.as_str()))
+        {
+            title_trimmed.to_owned()
+        } else {
+            format!("{joined} · {title_trimmed}")
+        }
+    };
+
+    let summary_trimmed = pending.summary.trim();
+    let summary = if summary_trimmed.is_empty() || summary_trimmed == target_label {
+        String::new()
+    } else {
+        summary_trimmed.to_owned()
+    };
+
+    let geometry_legend = if acc.touches_material {
+        Some(if acc.touches_geometry {
+            "Material and geometry updated".to_owned()
+        } else {
+            "Material assignment updated".to_owned()
+        })
+    } else if pending.volume_delta_mm3 < -1e-4 {
+        Some("Additional material removed".to_owned())
+    } else if pending.volume_delta_mm3 > 1e-4 {
+        Some("Additional material added".to_owned())
+    } else if acc.touches_geometry {
+        Some(if acc.hints_removal {
+            "Material removal previewed in viewport".to_owned()
+        } else {
+            "Geometry changes highlighted in viewport".to_owned()
+        })
+    } else {
+        None
+    };
+
+    let affected_outputs = build_affected_outputs_summary(app, &pending.patch);
+
+    InlineReviewSnapshot {
+        target_label,
+        summary,
+        rows: acc.rows,
+        geometry_legend,
+        affected_outputs,
+        revision_conflict,
+    }
+}
+
+fn format_affected_outputs_sentence(items: &[&str]) -> String {
+    match items {
+        [] => "No generated mesh or drawing outputs yet.".to_owned(),
+        [only] => format!("{} requires an update.", capitalize_first(only)),
+        [first, second] => format!(
+            "{} and {second} require an update.",
+            capitalize_first(first)
+        ),
+        [first, middle @ .., last] => {
+            let head = capitalize_first(first);
+            if middle.is_empty() {
+                format!("{head} and {last} require an update.")
+            } else {
+                format!(
+                    "{head}, {}, and {last} require an update.",
+                    middle.join(", ")
+                )
+            }
+        }
+    }
+}
+
+pub(crate) fn build_affected_outputs_summary(app: &StudioState, patch: &CstPatch) -> String {
+    let has_mesh =
+        app.sim_setup.last_fea_mesh.is_some() || !app.sim_mesh_wireframe_lines.is_empty();
+    let has_sim_result = app.sim_setup.last_fea_result.is_some()
+        || app.sim_setup.min_fos.is_some()
+        || app.sim_setup.thermal_max_temp_c.is_some()
+        || app.sim_setup.buckling_load_factor.is_some()
+        || !app.sim_setup.modal_frequencies_hz.is_empty();
+    let has_drawing = app.scene.drawing_sheet.is_some()
+        || app.paper_sheets.iter().any(|s| s.cached_render.is_some());
+    let has_cam = app.cam.program.is_some();
+    let has_motion = app.motion.result.is_some();
+    let has_print = app.print_preflight.report.is_some();
+
+    if !patch.ops.is_empty() {
+        let only_lifecycle = patch
+            .ops
+            .iter()
+            .all(|op| matches!(op, PatchOp::SetLifecycle(_)));
+        if only_lifecycle {
+            return "No geometry or simulation outputs affected.".to_owned();
+        }
+        let only_renames = patch
+            .ops
+            .iter()
+            .all(|op| matches!(op, PatchOp::RenameFeature { .. }));
+        if only_renames {
+            return if has_drawing {
+                "Drawing requires an update.".to_owned()
+            } else {
+                "No geometry or mesh outputs affected.".to_owned()
+            };
+        }
+    }
+
+    let mut items: Vec<&'static str> = Vec::new();
+    if has_mesh {
+        items.push("mesh");
+    }
+    if has_sim_result {
+        items.push("simulation");
+    }
+    if has_drawing {
+        items.push("drawing");
+    }
+    if has_cam {
+        items.push("toolpath");
+    }
+    if has_motion {
+        items.push("motion");
+    }
+    if has_print {
+        items.push("print check");
+    }
+    format_affected_outputs_sentence(&items)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{friendly_tool_label, mask_api_key_write_only};
+    use calibr::model::{
+        ConfigId, Configuration, CstDocument, CstPatch, FeatureDecl, FeatureId, LifecycleState,
+        PatchOp,
+    };
+
+    use super::{
+        build_affected_outputs_summary, build_inline_review_snapshot, format_value_delta,
+        friendly_tool_label, mask_api_key_write_only,
+    };
+    use crate::document::upsert_param_patch;
+    use crate::error::AppError;
+    use crate::state::{CopilotPendingPatch, StudioState};
 
     #[test]
     fn mask_api_key_write_only_reveals_only_last_four_chars() {
@@ -2041,5 +2795,152 @@ mod tests {
             friendly_tool_label("Worker: Analyst & Mfg · Single objective only..."),
             "Working on task"
         );
+    }
+
+    #[test]
+    fn format_value_delta_shares_matching_units_and_marks_additions() {
+        assert_eq!(format_value_delta(Some("20 mm"), "24 mm"), "20 → 24 mm");
+        assert_eq!(format_value_delta(Some("16"), "18 mm"), "16 → 18 mm");
+        assert_eq!(format_value_delta(Some("20 mm"), "2 cm"), "20 mm → 2 cm");
+        assert_eq!(format_value_delta(Some("40 mm"), "40 mm"), "40 mm");
+        assert_eq!(format_value_delta(None, "18 mm"), "+ 18 mm");
+    }
+
+    #[test]
+    fn inline_review_snapshot_extracts_feature_diff_legend_and_conflict() -> Result<(), AppError> {
+        let mut state = StudioState::blank();
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Bracket\"\n",
+            "feature 1 sketch \"Sketch 3\" body=1\n",
+            "feature 2 cut \"Cut 1\" body=1 deps=1 {\n",
+            "    slot_width = 20 mm\n",
+            "    centre_x = 40 mm\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        state.history.replace_document_undoable(doc, "Load test");
+        let expected_hash = state.history.doc.content_hash().to_hex();
+
+        let pending = CopilotPendingPatch {
+            title: "Widen slot".to_owned(),
+            summary: "Widen the slot to 24 mm".to_owned(),
+            patch: CstPatch::single(PatchOp::UpdateFeatureParam {
+                feature_id: FeatureId(2),
+                key: "slot_width".to_owned(),
+                value: Some("24 mm".to_owned()),
+            }),
+            volume_delta_mm3: -420.0,
+            mass_delta_g: -1.13,
+            dfm_delta: String::new(),
+            sf_delta: String::new(),
+            doc_revision: state.scene_revision,
+            expected_doc_hash: expected_hash,
+            revision_conflict: false,
+        };
+
+        let snap = build_inline_review_snapshot(&state, &pending);
+        assert!(snap.target_label.contains("Cut 1 / Sketch 3"));
+        assert!(!snap.revision_conflict);
+        assert_eq!(
+            snap.geometry_legend.as_deref(),
+            Some("Additional material removed")
+        );
+        assert!(
+            snap.rows
+                .iter()
+                .any(|r| r.label == "slot_width" && r.value == "20 → 24 mm" && r.is_delta)
+        );
+
+        // Mutating the document invalidates expected_doc_hash immediately.
+        state
+            .history
+            .apply_patch(upsert_param_patch("extra", "5 mm"), "Edit")?;
+        let stale_snap = build_inline_review_snapshot(&state, &pending);
+        assert!(stale_snap.revision_conflict);
+
+        // Material configuration override emits material legend and row.
+        let mut cfg = Configuration::new(ConfigId(1), "Standard");
+        cfg.material = Some("Titanium 6Al-4V".to_owned());
+        let mat_pending = CopilotPendingPatch {
+            title: "Assign Titanium".to_owned(),
+            summary: String::new(),
+            patch: CstPatch::single(PatchOp::UpsertConfig(Box::new(cfg))),
+            volume_delta_mm3: 0.0,
+            mass_delta_g: 0.0,
+            dfm_delta: String::new(),
+            sf_delta: String::new(),
+            doc_revision: state.scene_revision,
+            expected_doc_hash: String::new(),
+            revision_conflict: false,
+        };
+        let mat_snap = build_inline_review_snapshot(&state, &mat_pending);
+        assert_eq!(
+            mat_snap.geometry_legend.as_deref(),
+            Some("Material assignment updated")
+        );
+        assert!(
+            mat_snap
+                .rows
+                .iter()
+                .any(|r| r.label == "Material" && r.value == "+ Titanium 6Al-4V" && r.is_delta)
+        );
+
+        // InsertFeature negative-kind hint sets removal legend even with zero volume delta.
+        let cut_decl = FeatureDecl::new(FeatureId(9), "hole", "Vent Hole");
+        let insert_pending = CopilotPendingPatch {
+            title: "Add vent hole".to_owned(),
+            summary: String::new(),
+            patch: CstPatch::single(PatchOp::InsertFeature {
+                before: None,
+                feature: Box::new(cut_decl),
+            }),
+            volume_delta_mm3: 0.0,
+            mass_delta_g: 0.0,
+            dfm_delta: String::new(),
+            sf_delta: String::new(),
+            doc_revision: state.scene_revision,
+            expected_doc_hash: String::new(),
+            revision_conflict: false,
+        };
+        let insert_snap = build_inline_review_snapshot(&state, &insert_pending);
+        assert_eq!(
+            insert_snap.geometry_legend.as_deref(),
+            Some("Material removal previewed in viewport")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn affected_outputs_summary_tracks_mesh_and_drawing_presence() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        let geom_patch = upsert_param_patch("height", "20 mm");
+
+        assert_eq!(
+            build_affected_outputs_summary(&state, &geom_patch),
+            "No generated mesh or drawing outputs yet."
+        );
+
+        state.sim_mesh_wireframe_lines.push(([0.0; 3], [1.0; 3]));
+        assert_eq!(
+            build_affected_outputs_summary(&state, &geom_patch),
+            "Mesh requires an update."
+        );
+
+        let _ = state.rebuild_drawing_sheet(false, true, true)?;
+        assert_eq!(
+            build_affected_outputs_summary(&state, &geom_patch),
+            "Mesh and drawing require an update."
+        );
+
+        let lifecycle_patch = CstPatch::single(PatchOp::SetLifecycle(LifecycleState::InReview));
+        assert_eq!(
+            build_affected_outputs_summary(&state, &lifecycle_patch),
+            "No geometry or simulation outputs affected."
+        );
+        Ok(())
     }
 }

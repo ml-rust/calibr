@@ -379,6 +379,7 @@ impl StudioState {
         self.sketch_session = Some(SketchSessionState {
             return_workspace: return_ws,
         });
+        self.inspector_dismissed = false;
         self.set_workspace(WorkspaceMode::Sketch);
     }
 
@@ -467,6 +468,7 @@ impl StudioState {
             }
         }
         if prev_workspace != mode {
+            self.inspector_dismissed = false;
             self.toast = None;
             self.focused_semantic_id = None;
             self.bump_layout_revision();
@@ -478,17 +480,8 @@ impl StudioState {
     pub fn set_profile(&mut self, profile: WorkspaceProfile) {
         self.active_profile = profile;
         self.active_tool = None;
-        if let Some((ref query, ref mut items)) = self.command_palette {
-            let ranked = palette_items_for_profile(profile);
-            if query.is_empty() {
-                *items = ranked;
-            } else {
-                let q = query.to_ascii_lowercase();
-                *items = ranked
-                    .into_iter()
-                    .filter(|(label, _, _)| label.to_ascii_lowercase().contains(&q))
-                    .collect();
-            }
+        if let Some((query, _)) = self.command_palette.take() {
+            self.filter_command_palette(&query);
         }
         self.toast = Some((
             false,
@@ -939,6 +932,7 @@ impl StudioState {
         self.params = snap.params;
         self.collapsed_bodies = snap.collapsed_bodies;
         self.inspector = snap.inspector;
+        self.inspector_dismissed = false;
         self.sketch_dof_label = snap.sketch_dof_label;
         self.selection_label = snap.selection_label;
         self.unit_label = snap.unit_label;

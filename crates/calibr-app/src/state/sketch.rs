@@ -946,6 +946,7 @@ impl StudioState {
         };
 
         self.pending_sketch_plane_pick = false;
+        self.inspector_dismissed = false;
         self.active_sketch = Some((sketch, IconCullConfig::default()));
         self.workspace = WorkspaceMode::Sketch;
         self.sketch_draw_anchor = None;
@@ -2209,6 +2210,7 @@ impl StudioState {
             }
         };
         self.pending_sketch_plane_pick = false;
+        self.inspector_dismissed = false;
         self.sketch_plane_offset_mm = offset;
         self.active_sketch = Some((Sketch2d::new(sketch_plane), IconCullConfig::default()));
         self.workspace = WorkspaceMode::Sketch;
@@ -2484,6 +2486,7 @@ impl StudioState {
     /// Returns [`AppError`] if `discard` is `false` and no active sketch exists or solving fails.
     pub fn sketch_finish(&mut self, discard: bool) -> Result<usize, AppError> {
         self.pending_sketch_plane_pick = false;
+        self.inspector_dismissed = false;
         let return_ws = self
             .sketch_session
             .take()

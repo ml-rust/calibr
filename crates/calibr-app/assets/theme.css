@@ -6330,3 +6330,212 @@
   align-items: center;
   gap: 6px;
 }
+
+/* Studio UI v0.2: Inline Assistant Change-Review Card inside Live Chat Stream */
+.assistant-review-card {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.assistant-review-header {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 12px 6px 12px;
+}
+
+.assistant-review-header-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.assistant-review-title {
+  font-size: 1.35rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.assistant-review-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 12px 10px 12px;
+}
+
+.assistant-review-target {
+  font-size: 1.25rem;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.assistant-review-summary {
+  font-size: 1.2rem;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.assistant-review-conflict {
+  padding: 6px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--warning);
+  background-color: var(--warning-soft);
+  color: var(--warning);
+  font-size: 1.2rem;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.assistant-diff-row {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 22px;
+  min-width: 0;
+}
+
+.assistant-diff-label {
+  font-size: 1.25rem;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant-diff-delta {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--accent);
+  text-align: right;
+  max-width: 64%;
+  word-break: break-word;
+}
+
+.assistant-diff-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-align: right;
+  max-width: 64%;
+  word-break: break-word;
+}
+
+.assistant-diff-legend {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+  font-size: 1.2rem;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.assistant-diff-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  background-color: var(--cut-coral);
+  flex-shrink: 0;
+}
+
+.assistant-affected-outputs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.assistant-affected-title {
+  font-size: 1.3rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.assistant-affected-desc {
+  font-size: 1.2rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.assistant-review-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+}
+
+.assistant-review-actions .secondary-btn,
+.assistant-review-actions .primary-btn {
+  flex: 1;
+  min-width: 0;
+  height: 3.2rem;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font-size: 1.25rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.assistant-review-actions .secondary-btn {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+[data-theme="light"] .assistant-review-actions .secondary-btn {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+.assistant-review-actions .secondary-btn:hover,
+[data-theme="light"] .assistant-review-actions .secondary-btn:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.assistant-review-actions .primary-btn {
+  background-color: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--text-inverse);
+}
+
+.assistant-review-actions .primary-btn:hover {
+  background-color: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.assistant-review-actions .primary-btn:disabled,
+.assistant-review-actions .primary-btn:disabled:hover {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  opacity: 0.45;
+  cursor: not-allowed;
+}

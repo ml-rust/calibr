@@ -73,6 +73,16 @@ pub(super) fn state_render_digests(
         | (u16::from(state.scene.drawing_sheet.is_some()) << 14)
         | (u16::from(state.active_sketch.is_some()) << 15);
     dom_h.update(&dom_flags.to_le_bytes());
+    dom_h.update(&[
+        u8::from(state.in_sketch_session()),
+        u8::from(state.inspector_dismissed),
+    ]);
+    dom_h.update(&(state.scene.selection.selected_bodies.len() as u64).to_le_bytes());
+    for bid in &state.scene.selection.selected_bodies {
+        dom_h.update(&bid.0.to_le_bytes());
+    }
+    dom_h.update(&(state.scene.selection.selected_faces.len() as u64).to_le_bytes());
+    dom_h.update(&(state.scene.selection.selected_edges.len() as u64).to_le_bytes());
     dom_h.update(&state.sketch_plane_offset_mm.to_bits().to_le_bytes());
     dom_h.update(&state.explode_factor.to_bits().to_le_bytes());
     if let Some(step_id) = state.explode_selected_step {

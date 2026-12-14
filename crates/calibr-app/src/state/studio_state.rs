@@ -88,6 +88,8 @@ pub struct StudioState {
     pub left_dock_open: bool,
     /// Contextual right inspector state (`Hidden` when idle = `0 px`).
     pub inspector: InspectorPanel,
+    /// `true` after explicitly closing the contextual Body/Sketch inspector until selection or mode changes.
+    pub(crate) inspector_dismissed: bool,
     /// Active `Ctrl+K` fuzzy command palette `(query, results)` overlay.
     pub command_palette: Option<CommandPaletteState>,
     /// Active hover tooltip `(icon, title, shortcut, description)` overlay.
@@ -410,6 +412,7 @@ impl Default for StudioState {
             zen_mode: false,
             left_dock_open: true,
             inspector: InspectorPanel::Hidden,
+            inspector_dismissed: false,
             command_palette: None,
             tooltip: None,
             startup_modal: false,

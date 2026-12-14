@@ -196,7 +196,6 @@ fn valid_bounds(bounds: ([f64; 3], [f64; 3])) -> Option<([f64; 3], [f64; 3])> {
 }
 
 /// Renders the flat single-object Body inspector (`Body properties`, `Bounding box`, `Physical properties`).
-#[allow(dead_code)]
 pub(super) fn render_body_inspector(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
@@ -368,7 +367,6 @@ pub(super) fn render_body_inspector(
 }
 
 /// Renders the flat single-object Sketch inspector (`Sketch plane`, `Geometry`).
-#[allow(dead_code)]
 pub(super) fn render_sketch_inspector(
     state: Signal<StudioState>,
     _bridge: CopyValue<SharedViewportBridge>,

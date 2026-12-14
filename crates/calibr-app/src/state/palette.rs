@@ -1,10 +1,55 @@
 //! `StudioState` command palette actions and palette item tables.
 
 use cadr::brep::{Profile2d, ProfileSegment2d};
+use calibr::view::FeaPlotMode;
 
-use super::{CommandPaletteItem, FeatureBuilderKind, StudioState, ToolSetupKind, WorkspaceProfile};
+use super::{
+    CommandPaletteItem, FeatureBuilderKind, InspectorPanel, SimBrowserSelection, SimSetupTab,
+    StudioState, ToolSetupKind, WorkspaceMode, WorkspaceProfile,
+};
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
+
+fn palette_aliases_for_label(label: &str) -> &'static [&'static str] {
+    match label {
+        "Simulation Supports" => &["fixture", "apply fixture", "supports", "fixed support"],
+        "Simulation Run Study" => &["solve", "run study", "run fea", "fea"],
+        "Simulation Results" => &[
+            "von mises",
+            "von mises stress",
+            "results",
+            "factor of safety",
+        ],
+        "Simulation Design Study" => &["design study", "optimization", "doe"],
+        "Inspect Ergonomics" => &[
+            "ergonomics",
+            "ergonomic analysis",
+            "manikin",
+            "rula",
+            "reba",
+        ],
+        "Manufacturing Additive Preflight" => {
+            &["print check", "3d print", "additive preflight", "preflight"]
+        }
+        "Motion Sync Mates" => &["sync mates", "mates", "mbd"],
+        "Manufacturing NC Program" => &[
+            "g-code",
+            "gcode",
+            "nc program",
+            "post g-code",
+            "post processor",
+        ],
+        _ => &[],
+    }
+}
+
+fn palette_item_matches_query(label: &str, shortcut: &str, query_lower: &str) -> bool {
+    label.to_ascii_lowercase().contains(query_lower)
+        || shortcut.to_ascii_lowercase().contains(query_lower)
+        || palette_aliases_for_label(label)
+            .iter()
+            .any(|alias| alias.contains(query_lower))
+}
 
 impl StudioState {
     // -------------------------------------------------------------------------
@@ -20,10 +65,7 @@ impl StudioState {
         } else {
             ranked
                 .into_iter()
-                .filter(|(label, shortcut, _)| {
-                    label.to_ascii_lowercase().contains(&q)
-                        || shortcut.to_ascii_lowercase().contains(&q)
-                })
+                .filter(|(label, shortcut, _)| palette_item_matches_query(label, shortcut, &q))
                 .collect()
         };
         self.command_palette = Some((query.to_string(), filtered));
@@ -134,17 +176,63 @@ impl StudioState {
                 let _ = self.sim_generate_mesh()?;
                 Ok("Generate FEA Mesh".to_string())
             }
-            "apply fixture" | "fixture" => {
+            "simulation supports" | "supports" | "apply fixture" | "fixture" => {
+                self.set_workspace(WorkspaceMode::Sim);
                 self.sim_assign_fixed_support();
-                Ok("Apply Fixture".to_string())
+                self.sim_setup.selected_node = SimBrowserSelection::Support(0);
+                Ok("Simulation Supports".to_string())
             }
             "apply structural load" | "load" => {
                 self.sim_assign_load(None);
                 Ok("Apply Structural Load".to_string())
             }
-            "von mises stress" | "fea" | "run fea" => {
+            "simulation run study" | "run study" | "solve" | "fea" | "run fea" => {
+                self.set_workspace(WorkspaceMode::Sim);
+                self.open_sim_setup_inspector();
                 let _ = self.run_live_fea()?;
-                Ok("Von Mises Stress".to_string())
+                Ok("Simulation Run Study".to_string())
+            }
+            "simulation results" | "von mises stress" | "von mises" | "results" => {
+                self.set_workspace(WorkspaceMode::Sim);
+                self.sim_setup.plot_mode = FeaPlotMode::VonMises;
+                self.sim_setup.selected_node = SimBrowserSelection::Results;
+                self.sim_setup.active_tab = SimSetupTab::Results;
+                self.inspector = InspectorPanel::SimSetup;
+                if self.sim_setup.last_fea_result.is_some() {
+                    self.apply_fea_post_settings();
+                }
+                self.bump_sketch_revision();
+                Ok("Simulation Results".to_string())
+            }
+            "simulation design study" | "design study" => {
+                self.set_workspace(WorkspaceMode::Sim);
+                self.open_design_study();
+                Ok("Simulation Design Study".to_string())
+            }
+            "inspect ergonomics" | "ergonomics" => {
+                self.set_workspace(WorkspaceMode::Inspect);
+                self.open_ergonomic_analysis();
+                Ok("Inspect Ergonomics".to_string())
+            }
+            "manufacturing additive preflight" | "additive preflight" | "print check" => {
+                self.set_workspace(WorkspaceMode::Cam);
+                self.open_print_preflight();
+                Ok("Manufacturing Additive Preflight".to_string())
+            }
+            "motion sync mates" | "sync mates" => {
+                self.set_workspace(WorkspaceMode::Motion);
+                self.open_motion_setup();
+                self.sync_motion_from_assembly(true);
+                Ok("Motion Sync Mates".to_string())
+            }
+            "manufacturing nc program" | "nc program" | "g-code" | "gcode" | "post g-code" => {
+                self.set_workspace(WorkspaceMode::Cam);
+                self.open_cam_setup();
+                self.cam.tab = "Post".to_owned();
+                if self.cam.program.is_some() {
+                    let _ = self.post_process_cam_dialect(self.cam.dialect);
+                }
+                Ok("Manufacturing NC Program".to_string())
             }
             "zebra stripes" | "zebra" => {
                 self.toggle_zebra_shading();
@@ -376,16 +464,30 @@ pub fn palette_items_for_profile(profile: WorkspaceProfile) -> Vec<CommandPalett
                 "".to_string(),
                 CadIcon::Sim,
             ),
-            ("Apply Fixture".to_string(), "".to_string(), CadIcon::Lock),
+            (
+                "Simulation Supports".to_string(),
+                "".to_string(),
+                CadIcon::Support,
+            ),
             (
                 "Apply Structural Load".to_string(),
                 "".to_string(),
-                CadIcon::MoveFace,
+                CadIcon::Load,
             ),
             (
-                "Von Mises Stress".to_string(),
+                "Simulation Run Study".to_string(),
                 "".to_string(),
-                CadIcon::Inspect,
+                CadIcon::Play,
+            ),
+            (
+                "Simulation Results".to_string(),
+                "".to_string(),
+                CadIcon::Chart,
+            ),
+            (
+                "Simulation Design Study".to_string(),
+                "".to_string(),
+                CadIcon::Sim,
             ),
         ],
         WorkspaceProfile::Viz => vec![
@@ -421,5 +523,112 @@ pub fn palette_items_for_profile(profile: WorkspaceProfile) -> Vec<CommandPalett
             CadIcon::Zen,
         ));
     }
+    for (label, icon) in [
+        ("Simulation Supports", CadIcon::Support),
+        ("Simulation Run Study", CadIcon::Play),
+        ("Simulation Results", CadIcon::Chart),
+        ("Simulation Design Study", CadIcon::Sim),
+        ("Inspect Ergonomics", CadIcon::Inspect),
+        ("Manufacturing Additive Preflight", CadIcon::Manufacturing),
+        ("Motion Sync Mates", CadIcon::Motion),
+        ("Manufacturing NC Program", CadIcon::Code),
+    ] {
+        if !items.iter().any(|(existing, _, _)| existing == label) {
+            items.push((label.to_string(), String::new(), icon));
+        }
+    }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_palette_legacy_aliases_resolve_to_v02_owners() -> Result<(), AppError> {
+        let cases = [
+            ("fixture", "Simulation Supports"),
+            ("solve", "Simulation Run Study"),
+            ("von mises", "Simulation Results"),
+            ("design study", "Simulation Design Study"),
+            ("ergonomics", "Inspect Ergonomics"),
+            ("print check", "Manufacturing Additive Preflight"),
+            ("sync mates", "Motion Sync Mates"),
+            ("g-code", "Manufacturing NC Program"),
+            ("nc program", "Manufacturing NC Program"),
+        ];
+
+        for profile in [WorkspaceProfile::Mcad, WorkspaceProfile::SimCam] {
+            let mut state = StudioState::default();
+            state.set_profile(profile);
+            state.toggle_command_palette();
+            for (query, expected_owner) in cases {
+                state.filter_command_palette(query);
+                let results = &state
+                    .command_palette
+                    .as_ref()
+                    .ok_or_else(|| AppError::Cli("missing open command palette".to_owned()))?
+                    .1;
+                assert!(
+                    results.iter().any(|(label, _, _)| label == expected_owner),
+                    "query '{query}' in {profile:?} must match '{expected_owner}', got: {results:?}"
+                );
+            }
+        }
+
+        let mut exec_state = StudioState::default();
+        assert_eq!(
+            exec_state.execute_palette_command("Simulation Supports")?,
+            "Simulation Supports"
+        );
+        assert_eq!(exec_state.workspace, WorkspaceMode::Sim);
+        assert_eq!(exec_state.inspector, InspectorPanel::SimSetup);
+        assert_eq!(
+            exec_state.sim_setup.selected_node,
+            SimBrowserSelection::Support(0)
+        );
+
+        assert_eq!(
+            exec_state.execute_palette_command("Simulation Results")?,
+            "Simulation Results"
+        );
+        assert_eq!(exec_state.workspace, WorkspaceMode::Sim);
+        assert_eq!(exec_state.sim_setup.active_tab, SimSetupTab::Results);
+
+        assert_eq!(
+            exec_state.execute_palette_command("Simulation Design Study")?,
+            "Simulation Design Study"
+        );
+        assert_eq!(exec_state.inspector, InspectorPanel::DesignStudy);
+
+        assert_eq!(
+            exec_state.execute_palette_command("Inspect Ergonomics")?,
+            "Inspect Ergonomics"
+        );
+        assert_eq!(exec_state.workspace, WorkspaceMode::Inspect);
+        assert_eq!(exec_state.inspector, InspectorPanel::Ergonomics);
+
+        assert_eq!(
+            exec_state.execute_palette_command("Manufacturing Additive Preflight")?,
+            "Manufacturing Additive Preflight"
+        );
+        assert_eq!(exec_state.workspace, WorkspaceMode::Cam);
+        assert_eq!(exec_state.inspector, InspectorPanel::PrintPreflight);
+
+        assert_eq!(
+            exec_state.execute_palette_command("Motion Sync Mates")?,
+            "Motion Sync Mates"
+        );
+        assert_eq!(exec_state.workspace, WorkspaceMode::Motion);
+        assert_eq!(exec_state.inspector, InspectorPanel::MotionSetup);
+
+        assert_eq!(
+            exec_state.execute_palette_command("Manufacturing NC Program")?,
+            "Manufacturing NC Program"
+        );
+        assert_eq!(exec_state.workspace, WorkspaceMode::Cam);
+        assert_eq!(exec_state.inspector, InspectorPanel::CamSetup);
+        assert_eq!(exec_state.cam.tab, "Post");
+        Ok(())
+    }
 }

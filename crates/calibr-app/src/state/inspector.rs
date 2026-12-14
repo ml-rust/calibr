@@ -73,6 +73,7 @@ impl StudioState {
         let cut_default = target_decl
             .as_ref()
             .is_some_and(|d| d.kind.eq_ignore_ascii_case("cut"));
+        self.inspector_dismissed = false;
         self.inspector = InspectorPanel::FeatureEdit {
             title,
             fields,
@@ -321,6 +322,7 @@ impl StudioState {
             .first()
             .cloned()
             .map_or((None, String::new()), |(a, l)| (Some(a), l));
+        self.inspector_dismissed = false;
         self.inspector = InspectorPanel::FeatureBuilder(Box::new(FeatureBuilderState {
             kind,
             primary_value,

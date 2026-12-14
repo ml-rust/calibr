@@ -347,7 +347,7 @@ pub fn compute_layout(state: &StudioState, width: u32, height: u32) -> LayoutMet
         scale_chrome_px(browser_base_px, state.ui_zoom_percent)
     };
     let left_dock_px = rail_px + sidebar_px;
-    let right_inspector_px = if state.zen_mode || !state.inspector.is_docked() {
+    let right_inspector_px = if state.zen_mode || !state.has_docked_inspector() {
         0
     } else {
         scale_chrome_px(inspector_base_px, state.ui_zoom_percent)
@@ -789,6 +789,91 @@ impl InspectorPanel {
     #[must_use]
     pub const fn is_docked(&self) -> bool {
         !matches!(self, Self::Hidden | Self::ExportModal { .. })
+    }
+}
+
+impl StudioState {
+    /// Returns the single selected body ID when in `Part` mode without face/edge sub-selections.
+    #[must_use]
+    pub(crate) fn selected_single_part_body_id(&self) -> Option<u64> {
+        if self.workspace != WorkspaceMode::Part || self.in_sketch_session() {
+            return None;
+        }
+        if self.scene.selection.selected_bodies.len() == 1
+            && self.scene.selection.selected_faces.is_empty()
+            && self.scene.selection.selected_edges.is_empty()
+        {
+            return self
+                .scene
+                .selection
+                .selected_bodies
+                .iter()
+                .next()
+                .map(|b| b.0);
+        }
+        None
+    }
+
+    /// Computes the active contextual sketch header title (`"Sketch N"` or selected sketch label).
+    #[must_use]
+    pub(crate) fn active_sketch_title(&self) -> String {
+        let mut sketch_count = 0usize;
+        let mut selected_sketch_label: Option<String> = None;
+        let mut sketch_fids = BTreeSet::new();
+        for f in self.history.doc.features() {
+            if f.kind == "sketch" {
+                sketch_count += 1;
+                sketch_fids.insert(f.id.0);
+            }
+        }
+        for feat in &self.features {
+            if feat.is_selected && (sketch_fids.contains(&feat.id) || feat.icon == CadIcon::Sketch)
+            {
+                selected_sketch_label = Some(feat.label.clone());
+                break;
+            }
+        }
+        selected_sketch_label.unwrap_or_else(|| format!("Sketch {}", sketch_count + 1))
+    }
+
+    #[must_use]
+    fn has_no_specialized_inspector(&self) -> bool {
+        match &self.inspector {
+            InspectorPanel::Hidden => !self.inspector_dismissed,
+            InspectorPanel::FeatureEdit {
+                fields, mode_chips, ..
+            } => {
+                fields.is_empty()
+                    && mode_chips.is_empty()
+                    && !self.features.iter().any(|f| f.is_selected)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when the contextual v0.2 flat Sketch inspector should render.
+    #[must_use]
+    pub(crate) fn is_contextual_sketch_inspector_active(&self) -> bool {
+        self.has_no_specialized_inspector()
+            && self.in_sketch_session()
+            && (!self.pending_sketch_plane_pick || self.active_sketch.is_some())
+    }
+
+    /// Returns `Some(body_id)` when the contextual v0.2 flat Body inspector should render.
+    #[must_use]
+    pub(crate) fn is_contextual_body_inspector_active(&self) -> Option<u64> {
+        if !self.has_no_specialized_inspector() {
+            return None;
+        }
+        self.selected_single_part_body_id()
+    }
+
+    /// Returns `true` when the right inspector column is docked (explicit panel or contextual Body/Sketch).
+    #[must_use]
+    pub fn has_docked_inspector(&self) -> bool {
+        self.inspector.is_docked()
+            || self.is_contextual_sketch_inspector_active()
+            || self.is_contextual_body_inspector_active().is_some()
     }
 }
 

@@ -827,9 +827,10 @@ impl StudioState {
                     self.inspector = InspectorPanel::Hidden;
                     self.text_input_focused = false;
                 }
+                self.inspector_dismissed = true;
                 (
                     "Closed inspector panel".to_owned(),
-                    json!({ "inspector_open": self.inspector.is_docked() }),
+                    json!({ "inspector_open": self.has_docked_inspector() }),
                 )
             }
             StudioAction::DraftingCommand { command } => {

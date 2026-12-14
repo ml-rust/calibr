@@ -205,6 +205,7 @@ impl StudioState {
             self.scene.selection.selected_bodies.clear();
             self.scene.selection.selected_faces.clear();
             self.scene.selection.selected_edges.clear();
+            self.inspector_dismissed = false;
             self.selection_label = "0 selected".to_string();
         }
         self.refresh_gizmo_handles();
@@ -330,7 +331,11 @@ impl StudioState {
             self.scene.selection.selected_bodies.clear();
             self.scene.selection.selected_faces.clear();
             self.scene.selection.selected_edges.clear();
+            if matches!(self.inspector, InspectorPanel::FeatureEdit { .. }) {
+                self.inspector = InspectorPanel::Hidden;
+            }
         }
+        self.inspector_dismissed = false;
         self.scene.selection.selected_bodies.insert(bid);
         self.selection_label = self.format_selection_summary_label();
         self.refresh_gizmo_handles();
@@ -403,6 +408,7 @@ impl StudioState {
         self.scene.selection.selected_bodies.clear();
         self.scene.selection.selected_faces.clear();
         self.scene.selection.selected_edges.clear();
+        self.inspector_dismissed = false;
         self.last_pick_hits.clear();
         self.last_pick_index = 0;
         self.selection_label = "0 selected".to_owned();

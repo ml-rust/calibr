@@ -1,9 +1,12 @@
 //! Evaluator trait, memoized CAD+FEA evaluator, and atomic winning-design patch generation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use calibr_features::{EvaluatorConfig, evaluate_document};
-use calibr_model::{ConfigId, CstDocument, CstPatch, PatchOp};
+use cadr::brep::FaceId;
+use calibr_features::{BodyState, EvaluatorConfig, evaluate_document};
+use calibr_model::{
+    ConfigId, CstDocument, CstPatch, EntityAnchor, PatchOp, PtnResolution, PtnResolver,
+};
 use calibr_sim::{
     DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad, SimError, StaticSolverConfig,
     SurfaceTraction, TetMesh, compute_nodal_fos, generate_tet_mesh_from_solid,
@@ -27,9 +30,60 @@ pub trait StudyEvaluator {
     fn evaluate(&mut self, params: &BTreeMap<String, f64>) -> Result<CandidateMetrics, String>;
 }
 
-/// Callback type building boundary conditions, nodal loads, and surface tractions for a regenerated mesh.
-pub type FeaLoadBuilder<'a> = dyn Fn(&TetMesh) -> Result<(Vec<DirichletBc>, Vec<NodalLoad>, Vec<SurfaceTraction>), SimError>
+/// Callback type building boundary conditions, nodal loads, and surface tractions for a
+/// regenerated candidate [`BodyState`] and its [`TetMesh`].
+pub type FeaLoadBuilder<'a> = dyn Fn(
+        &BodyState,
+        &TetMesh,
+    ) -> Result<(Vec<DirichletBc>, Vec<NodalLoad>, Vec<SurfaceTraction>), SimError>
     + 'a;
+
+/// Resolves a persistent [`EntityAnchor`] on a regenerated candidate [`BodyState`] into its live [`FaceId`].
+///
+/// # Errors
+///
+/// Returns [`SimError::InvalidParameter`] when the anchor fails topological resolution on `body`.
+pub fn resolve_face_anchor_on_body(
+    body: &BodyState,
+    anchor: &EntityAnchor,
+) -> Result<FaceId, SimError> {
+    let resolution = PtnResolver::new()
+        .resolve_face_anchor_in_model(&body.solid.model, &body.history, anchor)
+        .map_err(|e| SimError::InvalidParameter(format!("PTN anchor resolution failed: {e}")))?;
+    match resolution {
+        PtnResolution::Resolved { id, .. } => Ok(id),
+        PtnResolution::Deleted { at_step } => Err(SimError::InvalidParameter(format!(
+            "target face anchor was deleted at modeling step {at_step}"
+        ))),
+        PtnResolution::MissingHistory => Err(SimError::InvalidParameter(
+            "candidate body has no modeling history for persistent face anchor resolution"
+                .to_string(),
+        )),
+        PtnResolution::IncompatibleGeometry => Err(SimError::InvalidParameter(
+            "candidate face geometry is incompatible with persistent face anchor".to_string(),
+        )),
+    }
+}
+
+/// Collects all boundary node indices and corner triangles belonging to `face_id` on `mesh`.
+#[must_use]
+pub fn collect_face_nodes_and_tris_on_mesh(
+    mesh: &TetMesh,
+    face_id: FaceId,
+) -> (BTreeSet<usize>, Vec<[usize; 3]>) {
+    let mut nodes = BTreeSet::new();
+    let mut tris = Vec::new();
+    if let Some(ft) = mesh.boundary_face_tris.get(&face_id) {
+        for tri in ft {
+            tris.push(*tri);
+            nodes.extend(tri.iter().copied());
+        }
+    }
+    if let Some(fnodes) = mesh.boundary_face_nodes.get(&face_id) {
+        nodes.extend(fnodes.iter().copied());
+    }
+    (nodes, tris)
+}
 
 /// Optional static finite-element configuration attached to [`CadFeaEvaluator`].
 pub struct FeaEvalConfig<'a> {
@@ -175,7 +229,7 @@ impl<'a> CadFeaEvaluator<'a> {
             )
             .map_err(|e| format!("tet meshing failed: {e}"))?;
 
-            let (bcs, loads, tractions) = (fea.build_bcs_and_loads)(&mesh)
+            let (bcs, loads, tractions) = (fea.build_bcs_and_loads)(primary_body, &mesh)
                 .map_err(|e| format!("FEA boundary condition setup failed: {e}"))?;
 
             let fea_result = solve_tet_static_with_config::<CpuRuntime>(

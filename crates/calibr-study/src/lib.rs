@@ -10,6 +10,7 @@ pub mod spec;
 
 pub use evaluator::{
     CadFeaEvaluator, FeaEvalConfig, FeaLoadBuilder, StudyEvaluator, apply_candidate_to_document,
+    collect_face_nodes_and_tris_on_mesh, resolve_face_anchor_on_body,
 };
 pub use runner::run_study;
 pub use spec::{

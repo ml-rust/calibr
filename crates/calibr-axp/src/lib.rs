@@ -97,4 +97,7 @@ pub use trajectory::{
     TrajectoryCamera, TrajectoryStep, TutorialPredicate, TutorialStep, is_tutorial_control_action,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use workflows::{compute_cam_for_eval, compute_cfd_for_eval, compute_mbd_for_eval};
+pub use workflows::{
+    brep_inertia_kg_m2, compute_cam_for_eval, compute_cfd_for_eval, compute_mbd_for_eval,
+    compute_mbd_for_eval_with_joints, compute_toolpath_metrics, mates_to_mbd_joints,
+};

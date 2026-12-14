@@ -32,7 +32,7 @@ pub struct SketchPointRef {
 #[serde(deny_unknown_fields)]
 pub enum StudioAction {
     /// Switches the active workbench tab
-    /// (`"part"|"surface"|"sketch"|"assembly"|"drawing"|"sheetmetal"|"sim"|"inspect"|"render"`).
+    /// (`"part"|"surface"|"sketch"|"assembly"|"drawing"|"sheetmetal"|"sim"|"cam"|"motion"|"inspect"|"render"`).
     WorkspaceSet {
         /// Target workspace identifier.
         workspace: String,
@@ -886,6 +886,72 @@ pub enum StudioAction {
         #[serde(default)]
         clear: Option<bool>,
     },
+    /// Opens the CAM Workbench Setup inspector panel and syncs stock/features from active B-Rep bodies.
+    CamOpenSetup,
+    /// Runs dexel stock removal simulation, gouge check, and holder collision check on the active CAM program.
+    CamSimulateStock,
+    /// Sets the CNC G-code post-processor dialect (`"fanuc"|"haas"|"siemens"|"grbl"|"linuxcnc"`) and regenerates G-code.
+    CamSetDialect {
+        /// Target controller dialect slug.
+        dialect: String,
+    },
+    /// Toggles 3D toolpath backplot and/or dexel stock preview overlays in the CAM viewport.
+    CamToggleOverlay {
+        /// Optional explicit toolpath backplot visibility.
+        #[serde(default)]
+        backplot: Option<bool>,
+        /// Optional explicit dexel stock preview visibility.
+        #[serde(default)]
+        stock: Option<bool>,
+    },
+    /// Opens the Motion / MBD Workbench Setup inspector panel and syncs bodies/mates.
+    MotionOpenSetup,
+    /// Adds a rigid-body joint/actuator (`"revolute"|"slider"|"spring_damper"`) to the Motion workbench.
+    MotionAddJoint {
+        /// Optional human-readable joint name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Joint kind (`"revolute"`, `"slider"`, or `"spring_damper"`).
+        kind: String,
+        /// Optional parent body ID (`None` attaches to inertial ground).
+        #[serde(default)]
+        parent_body: Option<u64>,
+        /// Child body ID driven by this joint.
+        child_body: u64,
+        /// Optional joint axis direction `[ax, ay, az]` (defaults to `[0, 0, 1]`).
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        /// Applied motor torque in `N*m` for `"revolute"` joints.
+        #[serde(default)]
+        torque_nm: Option<f64>,
+        /// Applied axial force in `N` for `"slider"` joints.
+        #[serde(default)]
+        force_n: Option<f64>,
+        /// Spring stiffness in `N/m` for `"spring_damper"` joints.
+        #[serde(default)]
+        stiffness_n_per_m: Option<f64>,
+    },
+    /// Runs rigid-body multi-body dynamics simulation in the Motion workbench using exact B-Rep inertia tensors.
+    MotionSimulate {
+        /// Optional simulation duration in seconds (`(0, 60]`).
+        #[serde(default)]
+        duration_s: Option<f64>,
+        /// Optional integration time step in seconds (`(0, 1]`).
+        #[serde(default)]
+        time_step_s: Option<f64>,
+        /// Optional downward gravitational acceleration magnitude in `m/s^2`.
+        #[serde(default)]
+        gravity_m_s2: Option<f64>,
+    },
+    /// Scrubs the Motion simulation timeline to zero-based `step` and updates scene body transforms.
+    MotionScrub {
+        /// Zero-based trajectory time step index.
+        step: usize,
+    },
+    /// Resets Motion playback to step `0` and restores baseline body transforms without drift.
+    MotionReset,
+    /// Toggles Motion simulation playback (`playing` state).
+    MotionTogglePlay,
 }
 
 impl StudioAction {
@@ -1024,6 +1090,16 @@ impl StudioAction {
             Self::SimRemoveLoad { .. } => "sim_remove_load",
             Self::SimSelectLoad { .. } => "sim_select_load",
             Self::SimSetMeshControl { .. } => "sim_set_mesh_control",
+            Self::CamOpenSetup => "cam_open_setup",
+            Self::CamSimulateStock => "cam_simulate_stock",
+            Self::CamSetDialect { .. } => "cam_set_dialect",
+            Self::CamToggleOverlay { .. } => "cam_toggle_overlay",
+            Self::MotionOpenSetup => "motion_open_setup",
+            Self::MotionAddJoint { .. } => "motion_add_joint",
+            Self::MotionSimulate { .. } => "motion_simulate",
+            Self::MotionScrub { .. } => "motion_scrub",
+            Self::MotionReset => "motion_reset",
+            Self::MotionTogglePlay => "motion_toggle_play",
         }
     }
 }

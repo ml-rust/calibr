@@ -106,7 +106,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 "workspace",
                 json!({
                     "type": "string",
-                    "enum": ["part", "surface", "sketch", "assembly", "drawing", "sheetmetal", "sim", "inspect", "render"]
+                    "enum": ["part", "surface", "sketch", "assembly", "drawing", "sheetmetal", "sim", "cam", "motion", "inspect", "render"]
                 }),
             )]),
             &["workspace"],
@@ -237,7 +237,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 "workspace",
                 json!({
                     "type": "string",
-                    "enum": ["part", "surface", "sketch", "assembly", "drawing", "sheetmetal", "sim", "inspect", "render"]
+                    "enum": ["part", "surface", "sketch", "assembly", "drawing", "sheetmetal", "sim", "cam", "motion", "inspect", "render"]
                 }),
             )]),
             &["workspace"],
@@ -1382,6 +1382,106 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 ("activate", json!({ "type": "boolean" })),
             ]),
             &["name"],
+        ),
+        branch(
+            "cam_open_setup",
+            "Open the CAM Workbench Setup inspector panel.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "cam_simulate_stock",
+            "Run dexel stock removal simulation and gouge/collision checks on the active CAM program.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "cam_set_dialect",
+            "Set the CNC G-code post-processor dialect and regenerate G-code.",
+            props(&[(
+                "dialect",
+                json!({
+                    "type": "string",
+                    "enum": ["fanuc", "haas", "siemens", "grbl", "linuxcnc"]
+                }),
+            )]),
+            &["dialect"],
+        ),
+        branch(
+            "cam_toggle_overlay",
+            "Toggle 3D toolpath backplot and/or dexel stock preview overlays.",
+            props(&[
+                ("backplot", json!({ "type": ["boolean", "null"] })),
+                ("stock", json!({ "type": ["boolean", "null"] })),
+            ]),
+            &[],
+        ),
+        branch(
+            "motion_open_setup",
+            "Open the Motion / MBD Workbench Setup inspector panel.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "motion_add_joint",
+            "Add a rigid-body joint or actuator to the Motion workbench.",
+            props(&[
+                ("name", json!({ "type": ["string", "null"] })),
+                (
+                    "kind",
+                    json!({
+                        "type": "string",
+                        "enum": ["revolute", "slider", "spring_damper"]
+                    }),
+                ),
+                (
+                    "parent_body",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                ("child_body", json!({ "type": "integer", "minimum": 1 })),
+                ("axis", nullable_vec3_schema()),
+                ("torque_nm", json!({ "type": ["number", "null"] })),
+                ("force_n", json!({ "type": ["number", "null"] })),
+                (
+                    "stiffness_n_per_m",
+                    json!({ "type": ["number", "null"], "minimum": 0 }),
+                ),
+            ]),
+            &["kind", "child_body"],
+        ),
+        branch(
+            "motion_simulate",
+            "Run rigid-body multi-body dynamics simulation in the Motion workbench.",
+            props(&[
+                (
+                    "duration_s",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "time_step_s",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                ("gravity_m_s2", json!({ "type": ["number", "null"] })),
+            ]),
+            &[],
+        ),
+        branch(
+            "motion_scrub",
+            "Scrub the Motion simulation timeline to step index.",
+            props(&[("step", json!({ "type": "integer", "minimum": 0 }))]),
+            &["step"],
+        ),
+        branch(
+            "motion_reset",
+            "Reset Motion playback and restore baseline body transforms.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "motion_toggle_play",
+            "Toggle Motion simulation playback.",
+            props(&[]),
+            &[],
         ),
     ];
 

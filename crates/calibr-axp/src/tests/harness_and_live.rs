@@ -1517,6 +1517,16 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::SimRemoveLoad { .. } => "sim_remove_load",
             StudioAction::SimSelectLoad { .. } => "sim_select_load",
             StudioAction::SimSetMeshControl { .. } => "sim_set_mesh_control",
+            StudioAction::CamOpenSetup => "cam_open_setup",
+            StudioAction::CamSimulateStock => "cam_simulate_stock",
+            StudioAction::CamSetDialect { .. } => "cam_set_dialect",
+            StudioAction::CamToggleOverlay { .. } => "cam_toggle_overlay",
+            StudioAction::MotionOpenSetup => "motion_open_setup",
+            StudioAction::MotionAddJoint { .. } => "motion_add_joint",
+            StudioAction::MotionSimulate { .. } => "motion_simulate",
+            StudioAction::MotionScrub { .. } => "motion_scrub",
+            StudioAction::MotionReset => "motion_reset",
+            StudioAction::MotionTogglePlay => "motion_toggle_play",
         }
     }
 
@@ -1913,8 +1923,36 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             name: Some("Patch Refine".to_owned()),
             clear: Some(false),
         },
+        StudioAction::CamOpenSetup,
+        StudioAction::CamSimulateStock,
+        StudioAction::CamSetDialect {
+            dialect: "fanuc".to_owned(),
+        },
+        StudioAction::CamToggleOverlay {
+            backplot: Some(true),
+            stock: Some(true),
+        },
+        StudioAction::MotionOpenSetup,
+        StudioAction::MotionAddJoint {
+            name: Some("Hinge 1".to_owned()),
+            kind: "revolute".to_owned(),
+            parent_body: None,
+            child_body: 1,
+            axis: Some([0.0, 0.0, 1.0]),
+            torque_nm: Some(1.5),
+            force_n: None,
+            stiffness_n_per_m: None,
+        },
+        StudioAction::MotionSimulate {
+            duration_s: Some(0.5),
+            time_step_s: Some(0.02),
+            gravity_m_s2: Some(9.806_65),
+        },
+        StudioAction::MotionScrub { step: 0 },
+        StudioAction::MotionReset,
+        StudioAction::MotionTogglePlay,
     ];
-    assert_eq!(samples.len(), 131);
+    assert_eq!(samples.len(), 141);
 
     let schema = studio_action_input_schema();
     let branches = schema

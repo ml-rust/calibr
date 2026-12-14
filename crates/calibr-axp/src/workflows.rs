@@ -15,9 +15,11 @@ use calibr::assembly::{
     Se3, check_interference_and_clearance, solve_assembly,
 };
 use calibr::cam::{
-    CamProgram, Contour2dConfig, ContourSide, ParallelFinishConfig, PostDialect, StockSpec,
-    ToolMove, ToolSpec, TriangleSurface, WorkCoordinateSystem, generate_contour_2d,
-    generate_parallel_surface_finish, post_process_gcode, validate_gcode,
+    AdaptivePocketConfig, CamProgram, Contour2dConfig, ContourSide, DrillCycleConfig, DrillHole,
+    ParallelFinishConfig, PostDialect, StockSpec, ToolMove, ToolSpec, TriangleSurface,
+    WorkCoordinateSystem, extract_brep_machining_features, generate_adaptive_pocket,
+    generate_contour_2d, generate_drill_cycles, generate_parallel_surface_finish,
+    post_process_gcode, validate_gcode,
 };
 use calibr::draw::{
     DrawingSheet, HlrFilter, OrthoDirection, PartMetadata as DrawPartMetadata, ProjectionStandard,
@@ -28,7 +30,7 @@ use calibr::io::{
     f3d_to_brep, fcstd_to_brep, import_3dm_bytes, import_3mf, import_f3d_bytes, import_fcstd_bytes,
     import_obj, import_stl,
 };
-use calibr::mbd::{MbdSystem, RigidBodySpec, simulate_mbd};
+use calibr::mbd::{JointMotorKind, JointMotorSpec, MbdSystem, RigidBodySpec, simulate_mbd};
 use calibr::model::{BodyId, CstDocument, CstPatch};
 use calibr::step::{StepImportConfig, import_step};
 use cfdr::{
@@ -252,7 +254,9 @@ fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-fn compute_toolpath_metrics(program: &CamProgram) -> (f64, f64) {
+/// Computes total toolpath length in millimeters and estimated cycle time in minutes.
+#[must_use]
+pub fn compute_toolpath_metrics(program: &CamProgram) -> (f64, f64) {
     let rapid_feed_mm_min = 6000.0_f64;
     let mut total_len_mm = 0.0_f64;
     let mut total_time_min = 0.0_f64;
@@ -437,7 +441,222 @@ pub fn compute_cfd_for_eval(
     }
 }
 
-/// Runs synchronous `calibr-mbd` rigid-body dynamics simulation on evaluated 3D bodies.
+const KG_MM2_TO_KG_M2: f64 = 1.0e-6;
+
+/// Converts `BodyState::mass.inertia_centroid` (`kg*mm^2`) into symmetric positive-definite
+/// body-frame inertia in `kg*m^2` (`1e-6` scale).
+#[must_use]
+pub fn brep_inertia_kg_m2(inertia_centroid_kg_mm2: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [
+        [
+            inertia_centroid_kg_mm2[0][0] * KG_MM2_TO_KG_M2,
+            0.5 * (inertia_centroid_kg_mm2[0][1] + inertia_centroid_kg_mm2[1][0]) * KG_MM2_TO_KG_M2,
+            0.5 * (inertia_centroid_kg_mm2[0][2] + inertia_centroid_kg_mm2[2][0]) * KG_MM2_TO_KG_M2,
+        ],
+        [
+            0.5 * (inertia_centroid_kg_mm2[1][0] + inertia_centroid_kg_mm2[0][1]) * KG_MM2_TO_KG_M2,
+            inertia_centroid_kg_mm2[1][1] * KG_MM2_TO_KG_M2,
+            0.5 * (inertia_centroid_kg_mm2[1][2] + inertia_centroid_kg_mm2[2][1]) * KG_MM2_TO_KG_M2,
+        ],
+        [
+            0.5 * (inertia_centroid_kg_mm2[2][0] + inertia_centroid_kg_mm2[0][2]) * KG_MM2_TO_KG_M2,
+            0.5 * (inertia_centroid_kg_mm2[2][1] + inertia_centroid_kg_mm2[1][2]) * KG_MM2_TO_KG_M2,
+            inertia_centroid_kg_mm2[2][2] * KG_MM2_TO_KG_M2,
+        ],
+    ];
+    for (i, row) in out.iter_mut().enumerate() {
+        for val in row.iter_mut() {
+            if !val.is_finite() {
+                *val = 0.0;
+            }
+        }
+        if row[i] <= 1.0e-12 {
+            row[i] = 1.0e-9;
+        }
+    }
+    out
+}
+
+/// Converts evaluated assembly [`MateSpec`] entries into `calibr-mbd` [`JointMotorSpec`] constraints.
+#[must_use]
+pub fn mates_to_mbd_joints(
+    eval: &calibr::features::PartEvaluation,
+    mates: &[MateSpec],
+) -> Vec<JointMotorSpec> {
+    let mut body_index: BTreeMap<BodyId, (usize, [f64; 3])> = BTreeMap::new();
+    for (idx, (&bid, body)) in eval.bodies.iter().enumerate() {
+        body_index.insert(bid, (idx, body.mass.centroid));
+    }
+
+    let mut out = Vec::new();
+    for mate in mates {
+        if !mate.enabled {
+            continue;
+        }
+        let Some(&(idx_a, centroid_a)) = body_index.get(&BodyId(mate.instance_a.0)) else {
+            continue;
+        };
+        let Some(&(idx_b, centroid_b)) = body_index.get(&BodyId(mate.instance_b.0)) else {
+            continue;
+        };
+        if idx_a == idx_b {
+            continue;
+        }
+        let anchor_parent = [
+            (mate.frame_a.origin[0] - centroid_a[0]) * 1.0e-3,
+            (mate.frame_a.origin[1] - centroid_a[1]) * 1.0e-3,
+            (mate.frame_a.origin[2] - centroid_a[2]) * 1.0e-3,
+        ];
+        let anchor_child = [
+            (mate.frame_b.origin[0] - centroid_b[0]) * 1.0e-3,
+            (mate.frame_b.origin[1] - centroid_b[1]) * 1.0e-3,
+            (mate.frame_b.origin[2] - centroid_b[2]) * 1.0e-3,
+        ];
+        let kind = match mate.kind {
+            MateKind::Revolute | MateKind::Concentric { .. } | MateKind::Cylindrical => {
+                JointMotorKind::RevoluteMotor {
+                    parent_body: Some(idx_a),
+                    child_body: idx_b,
+                    anchor_parent,
+                    anchor_child,
+                    axis_parent: mate.frame_a.axis,
+                    axis_child: mate.frame_b.axis,
+                    motor_torque_nm: 0.0,
+                    target_omega_rad_s: None,
+                    motor_gain_nm_s_per_rad: 0.0,
+                    damping_nm_s_per_rad: 0.0,
+                }
+            }
+            MateKind::Slider => JointMotorKind::SliderForce {
+                parent_body: Some(idx_a),
+                child_body: idx_b,
+                anchor_parent,
+                anchor_child,
+                axis_parent: mate.frame_a.axis,
+                force_n: 0.0,
+                damping_n_s_per_m: 0.0,
+            },
+            MateKind::Distance { distance_mm, .. } => JointMotorKind::SpringDamper {
+                body_a: Some(idx_a),
+                body_b: idx_b,
+                anchor_a: anchor_parent,
+                anchor_b: anchor_child,
+                stiffness_n_per_m: 50.0,
+                damping_n_s_per_m: 0.1,
+                rest_length_m: distance_mm.abs() * 1.0e-3,
+            },
+            _ => continue,
+        };
+        out.push(JointMotorSpec {
+            name: mate.name.clone(),
+            kind,
+        });
+    }
+    out
+}
+
+fn stored_mates_to_mbd_joints(
+    eval: &calibr::features::PartEvaluation,
+    mates: &[StoredMate],
+) -> Vec<JointMotorSpec> {
+    let mut lookup: BTreeMap<String, (usize, [f64; 3])> = BTreeMap::new();
+    for (idx, (&bid, body)) in eval.bodies.iter().enumerate() {
+        lookup.insert(body.name.to_ascii_lowercase(), (idx, body.mass.centroid));
+        lookup.insert(bid.0.to_string(), (idx, body.mass.centroid));
+    }
+
+    let mut out = Vec::new();
+    for (i, mate) in mates.iter().enumerate() {
+        let Some(&(idx_b, centroid_b)) = lookup.get(&mate.part_b.trim().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let parent = if mate.part_a.trim().eq_ignore_ascii_case("ground") {
+            None
+        } else if let Some(&(idx_a, centroid_a)) =
+            lookup.get(&mate.part_a.trim().to_ascii_lowercase())
+        {
+            if idx_a == idx_b {
+                continue;
+            }
+            Some((idx_a, centroid_a))
+        } else {
+            continue;
+        };
+        let kind_lower = mate.mate_kind.trim().to_ascii_lowercase();
+        let (parent_body, anchor_parent, anchor_child) = match parent {
+            Some((idx_a, centroid_a)) => {
+                let mid = [
+                    0.5 * (centroid_a[0] + centroid_b[0]),
+                    0.5 * (centroid_a[1] + centroid_b[1]),
+                    0.5 * (centroid_a[2] + centroid_b[2]),
+                ];
+                (
+                    Some(idx_a),
+                    [
+                        (mid[0] - centroid_a[0]) * 1.0e-3,
+                        (mid[1] - centroid_a[1]) * 1.0e-3,
+                        (mid[2] - centroid_a[2]) * 1.0e-3,
+                    ],
+                    [
+                        (mid[0] - centroid_b[0]) * 1.0e-3,
+                        (mid[1] - centroid_b[1]) * 1.0e-3,
+                        (mid[2] - centroid_b[2]) * 1.0e-3,
+                    ],
+                )
+            }
+            None => (
+                None,
+                [
+                    centroid_b[0] * 1.0e-3,
+                    centroid_b[1] * 1.0e-3,
+                    centroid_b[2] * 1.0e-3,
+                ],
+                [0.0, 0.0, 0.0],
+            ),
+        };
+        let kind = match kind_lower.as_str() {
+            "distance" => JointMotorKind::SpringDamper {
+                body_a: parent_body,
+                body_b: idx_b,
+                anchor_a: anchor_parent,
+                anchor_b: anchor_child,
+                stiffness_n_per_m: 50.0,
+                damping_n_s_per_m: 0.1,
+                rest_length_m: mate.offset_mm.abs() * 1.0e-3,
+            },
+            "parallel" | "perpendicular" => JointMotorKind::SliderForce {
+                parent_body,
+                child_body: idx_b,
+                anchor_parent,
+                anchor_child,
+                axis_parent: [0.0, 0.0, 1.0],
+                force_n: 0.0,
+                damping_n_s_per_m: 0.0,
+            },
+            _ => JointMotorKind::RevoluteMotor {
+                parent_body,
+                child_body: idx_b,
+                anchor_parent,
+                anchor_child,
+                axis_parent: [0.0, 0.0, 1.0],
+                axis_child: [0.0, 0.0, 1.0],
+                motor_torque_nm: 0.0,
+                target_omega_rad_s: None,
+                motor_gain_nm_s_per_rad: 0.0,
+                damping_nm_s_per_rad: 0.0,
+            },
+        };
+        out.push(JointMotorSpec {
+            name: format!("mate_{}_{}", i + 1, kind_lower),
+            kind,
+        });
+    }
+    out
+}
+
+/// Runs synchronous `calibr-mbd` rigid-body dynamics simulation on evaluated 3D bodies using
+/// exact B-Rep inertia tensors (`kg*mm^2 -> kg*m^2`) and no external joints.
 ///
 /// # Errors
 ///
@@ -445,6 +664,22 @@ pub fn compute_cfd_for_eval(
 /// or solver errors from `calibr-mbd`.
 pub fn compute_mbd_for_eval(
     eval: &calibr::features::PartEvaluation,
+    duration_s: Option<f64>,
+    gravity_m_s2: Option<f64>,
+) -> Result<Value, CalibrAxpError> {
+    compute_mbd_for_eval_with_joints(eval, &[], duration_s, gravity_m_s2)
+}
+
+/// Runs synchronous `calibr-mbd` rigid-body dynamics simulation on evaluated 3D bodies using
+/// exact B-Rep inertia tensors (`kg*mm^2 -> kg*m^2`) and explicit [`JointMotorSpec`] joints/drivers.
+///
+/// # Errors
+///
+/// Returns [`CalibrAxpError::InvalidInput`] if `eval` has no bodies or parameters are invalid,
+/// or solver errors from `calibr-mbd`.
+pub fn compute_mbd_for_eval_with_joints(
+    eval: &calibr::features::PartEvaluation,
+    joints: &[JointMotorSpec],
     duration_s: Option<f64>,
     gravity_m_s2: Option<f64>,
 ) -> Result<Value, CalibrAxpError> {
@@ -468,33 +703,31 @@ pub fn compute_mbd_for_eval(
 
     let mut bodies = Vec::with_capacity(eval.bodies.len());
     let mut body_names = Vec::with_capacity(eval.bodies.len());
+    let mut inertia_tensors_kg_m2 = Vec::with_capacity(eval.bodies.len());
     for body in eval.bodies.values() {
-        let mass_kg = body.mass.mass.max(1e-3);
-        let (bmin, bmax) = body.mass.bounding_box;
-        let lx = ((bmax[0] - bmin[0]).abs() / 1000.0).max(1e-3);
-        let ly = ((bmax[1] - bmin[1]).abs() / 1000.0).max(1e-3);
-        let lz = ((bmax[2] - bmin[2]).abs() / 1000.0).max(1e-3);
-        let ixx = (mass_kg / 12.0) * (ly * ly + lz * lz);
-        let iyy = (mass_kg / 12.0) * (lx * lx + lz * lz);
-        let izz = (mass_kg / 12.0) * (lx * lx + ly * ly);
+        let mass_kg = body.mass.mass.max(1e-6);
+        let inertia_body_kg_m2 = brep_inertia_kg_m2(body.mass.inertia_centroid);
         let com_m = [
-            body.mass.centroid[0] / 1000.0,
-            body.mass.centroid[1] / 1000.0,
-            body.mass.centroid[2] / 1000.0,
+            body.mass.centroid[0] * 1.0e-3,
+            body.mass.centroid[1] * 1.0e-3,
+            body.mass.centroid[2] * 1.0e-3,
         ];
-        let pose = Se3::translation(com_m);
-        bodies.push(RigidBodySpec::new_diagonal(
-            body.name.clone(),
+        bodies.push(RigidBodySpec {
+            name: body.name.clone(),
             mass_kg,
-            [ixx.max(1e-6), iyy.max(1e-6), izz.max(1e-6)],
-            pose,
-        ));
+            inertia_body_kg_m2,
+            initial_pose: Se3::translation(com_m),
+            initial_linear_vel_m_s: [0.0; 3],
+            initial_angular_vel_rad_s: [0.0; 3],
+            is_fixed: false,
+        });
+        inertia_tensors_kg_m2.push(inertia_body_kg_m2);
         body_names.push(body.name.clone());
     }
 
     let system = MbdSystem {
         bodies,
-        joints: Vec::new(),
+        joints: joints.to_vec(),
         gravity_m_s2: [0.0, 0.0, -gravity.abs()],
     };
     let steps = 50_usize;
@@ -536,6 +769,8 @@ pub fn compute_mbd_for_eval(
 
     Ok(json!({
         "body_count": body_names.len(),
+        "joint_count": system.joints.len(),
+        "inertia_tensors_kg_m2": inertia_tensors_kg_m2,
         "duration_s": duration,
         "gravity_m_s2": gravity,
         "steps": steps,
@@ -546,7 +781,8 @@ pub fn compute_mbd_for_eval(
     }))
 }
 
-/// Generates synchronous 2.5D contour roughing and 3-axis parallel surface finishing toolpaths
+/// Generates synchronous 2.5D contour roughing, adaptive pocketing, drill cycles, and 3-axis
+/// parallel surface finishing toolpaths directly from extracted B-Rep faces/loops/holes
 /// on the first evaluated body, optionally writing Fanuc G-code to `output_path`.
 ///
 /// # Errors
@@ -585,16 +821,14 @@ pub fn compute_cam_for_eval(
         )
     })?;
 
+    let features =
+        extract_brep_machining_features(&body_state.solid.model, body_state.solid.solid)?;
     let (bmin, bmax) = body_state.mass.bounding_box;
-    let z_top = bmax[2];
-    let z_bottom = bmin[2].min(z_top - 0.5);
+    let z_top = features.z_top_mm;
+    let z_bottom = features.z_bottom_mm;
     let safe_z = z_top + 10.0;
-    let profile_xy = vec![
-        [bmin[0], bmin[1]],
-        [bmax[0], bmin[1]],
-        [bmax[0], bmax[1]],
-        [bmin[0], bmax[1]],
-    ];
+    let profile_xy = features.outer_profile_xy.clone();
+    let outer_profile_vertex_count = profile_xy.len();
 
     let flat_tool = ToolSpec::flat_endmill(
         1,
@@ -618,6 +852,68 @@ pub fn compute_cam_for_eval(
             stock_to_leave_mm: 0.2,
         },
     )?;
+
+    let mut operations = vec![contour_op];
+
+    for (idx, pocket) in features.pockets.iter().enumerate() {
+        if pocket.bottom_z_mm >= pocket.top_z_mm - 1.0e-3 {
+            continue;
+        }
+        let pocket_cfg = AdaptivePocketConfig {
+            name: format!("2.5D Adaptive Pocket {}", idx + 1),
+            boundary_xy: pocket.boundary_xy.clone(),
+            top_z_mm: pocket.top_z_mm,
+            bottom_z_mm: pocket.bottom_z_mm,
+            safe_z_mm: safe_z,
+            stepover_mm: (tool_d * 0.45).max(0.25).min(tool_d),
+            stepdown_mm: stepdown,
+            stock_to_leave_mm: 0.1,
+            trochoidal_pitch_mm: None,
+        };
+        if let Ok(op) = generate_adaptive_pocket(&flat_tool, &pocket_cfg) {
+            operations.push(op);
+        }
+    }
+
+    if !features.holes.is_empty() {
+        let mut hole_groups: BTreeMap<i64, Vec<DrillHole>> = BTreeMap::new();
+        let mut group_diams: BTreeMap<i64, f64> = BTreeMap::new();
+        for hole in &features.holes {
+            if hole.diameter_mm <= 0.2 {
+                continue;
+            }
+            let key = (hole.diameter_mm * 10.0).round() as i64;
+            group_diams.entry(key).or_insert(hole.diameter_mm);
+            hole_groups.entry(key).or_default().push(DrillHole {
+                center_xy: hole.center_xy,
+                top_z_mm: hole.top_z_mm,
+                depth_mm: hole.depth_mm,
+            });
+        }
+        for (group_idx, (key, holes)) in hole_groups.into_iter().enumerate() {
+            let hole_d = group_diams.get(&key).copied().unwrap_or(tool_d);
+            let max_depth = holes
+                .iter()
+                .fold(hole_d * 2.0, |acc, h| acc.max(h.depth_mm));
+            let drill_tool = ToolSpec::twist_drill(
+                3 + group_idx as u32,
+                hole_d,
+                max_depth.max(hole_d * 2.0),
+                6_000.0,
+                (feed * 0.3).max(80.0),
+            );
+            let drill_cfg = DrillCycleConfig {
+                name: format!("Drill D{hole_d:.1}mm"),
+                holes,
+                safe_z_mm: safe_z,
+                retract_clearance_mm: 2.0,
+                peck_depth_mm: Some((hole_d * 1.5).max(2.0)),
+            };
+            if let Ok(op) = generate_drill_cycles(&drill_tool, &drill_cfg) {
+                operations.push(op);
+            }
+        }
+    }
 
     let surface = TriangleSurface::from_brep_solid(
         &body_state.solid.model,
@@ -653,6 +949,7 @@ pub fn compute_cam_for_eval(
             min_z_mm: Some(z_bottom),
         },
     )?;
+    operations.push(finish_op);
 
     let stock = StockSpec::BoxStock {
         min_mm: [bmin[0] - 2.0, bmin[1] - 2.0, z_bottom - 1.0],
@@ -663,7 +960,7 @@ pub fn compute_cam_for_eval(
         name: format!("CALIBR_{}", body_state.name),
         wcs: WorkCoordinateSystem::default(),
         stock,
-        operations: vec![contour_op, finish_op],
+        operations,
     };
 
     let (toolpath_length_mm, estimated_cycle_time_min) = compute_toolpath_metrics(&program);
@@ -693,6 +990,9 @@ pub fn compute_cam_for_eval(
     Ok(json!({
         "operation_count": program.operations.len(),
         "move_count": move_count,
+        "outer_profile_vertex_count": outer_profile_vertex_count,
+        "hole_count": features.holes.len(),
+        "pocket_count": features.pockets.len(),
         "toolpath_length_mm": toolpath_length_mm,
         "estimated_cycle_time_min": estimated_cycle_time_min,
         "gcode_line_count": summary.line_count,
@@ -1114,17 +1414,21 @@ impl CadSessionEngine {
         duration_s: Option<f64>,
         gravity_m_s2: Option<f64>,
     ) -> Result<Value, CalibrAxpError> {
-        let eval = {
+        let (eval, mates) = {
             let guard = self.read_inner();
-            guard.evaluation.clone().ok_or_else(|| {
+            let eval = guard.evaluation.clone().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available for MBD simulation".to_owned(),
                 )
-            })?
+            })?;
+            (eval, guard.assembly_mates.clone())
         };
-        tokio::task::spawn_blocking(move || compute_mbd_for_eval(&eval, duration_s, gravity_m_s2))
-            .await
-            .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            let joints = stored_mates_to_mbd_joints(&eval, &mates);
+            compute_mbd_for_eval_with_joints(&eval, &joints, duration_s, gravity_m_s2)
+        })
+        .await
+        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
     }
 
     /// Projects orthographic + isometric views using `calibr-draw`, attaches the

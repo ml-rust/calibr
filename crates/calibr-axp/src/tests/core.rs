@@ -2505,3 +2505,112 @@ async fn state_model_topology_reports_faces_edges_ptn_and_caps() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn cam_for_eval_extracts_non_aabb_brep_contour_and_cylindrical_holes() -> TestResult {
+    use calibr::features::{EvaluatorConfig, evaluate_document};
+
+    let cyl_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Cylinder\"\n",
+        "feature 1 cylinder \"Cyl\" body=1 {\n",
+        "    radius = 15 mm\n",
+        "    height = 12 mm\n",
+        "}\n",
+    );
+    let cyl_doc = CstDocument::parse(cyl_cst)?;
+    let cyl_eval = evaluate_document(
+        &cyl_doc,
+        None,
+        &BTreeMap::new(),
+        &EvaluatorConfig::default(),
+    )?;
+    let cyl_cam = crate::compute_cam_for_eval(&cyl_eval, Some(4.0), Some(3.0), Some(800.0), None)?;
+    let outer_verts = cyl_cam["outer_profile_vertex_count"]
+        .as_u64()
+        .ok_or("missing outer_profile_vertex_count")?;
+    assert!(
+        outer_verts > 4,
+        "expected non-AABB circular B-Rep outer contour (> 4 vertices), got {outer_verts}"
+    );
+
+    let hole_doc = CstDocument::parse(SAMPLE_HOLE_DOC)?;
+    let hole_eval = evaluate_document(
+        &hole_doc,
+        None,
+        &BTreeMap::new(),
+        &EvaluatorConfig::default(),
+    )?;
+    let hole_cam =
+        crate::compute_cam_for_eval(&hole_eval, Some(6.0), Some(3.0), Some(800.0), None)?;
+    let hole_count = hole_cam["hole_count"]
+        .as_u64()
+        .ok_or("missing hole_count")?;
+    let op_count = hole_cam["operation_count"]
+        .as_u64()
+        .ok_or("missing operation_count")?;
+    assert!(
+        hole_count >= 1,
+        "expected cylindrical hole extraction on SAMPLE_HOLE_DOC, got {hole_count}"
+    );
+    assert!(
+        op_count >= 3,
+        "expected Contour + Drill + Parallel Finish ops, got {op_count}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mbd_for_eval_uses_exact_brep_inertia_tensor_and_assembly_joints() -> TestResult {
+    use calibr::assembly::{InstanceId, MateFrame, MateId, MateKind, MateSpec};
+    use calibr::features::{EvaluatorConfig, evaluate_document};
+
+    let two_body_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Rotor\"\n",
+        "feature 1 cylinder \"RotorCyl\" body=1 {\n",
+        "    radius = 15 mm\n",
+        "    height = 12 mm\n",
+        "}\n",
+        "body 2 \"Arm\"\n",
+        "feature 2 box \"ArmBar\" body=2 {\n",
+        "    width = 40 mm\n",
+        "    depth = 10 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(two_body_cst)?;
+    let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+    let first_body = eval.bodies.values().next().ok_or("missing body 1")?;
+
+    let mate = MateSpec {
+        id: MateId(1),
+        name: "Pivot".to_owned(),
+        instance_a: InstanceId(1),
+        frame_a: MateFrame::new([0.0, 0.0, 6.0], [0.0, 0.0, 1.0])?,
+        instance_b: InstanceId(2),
+        frame_b: MateFrame::new([0.0, 5.0, 5.0], [0.0, 0.0, 1.0])?,
+        kind: MateKind::Revolute,
+        enabled: true,
+    };
+    let joints = crate::mates_to_mbd_joints(&eval, &[mate]);
+    assert_eq!(joints.len(), 1);
+
+    let mbd = crate::compute_mbd_for_eval_with_joints(&eval, &joints, Some(0.2), Some(9.806_65))?;
+    assert_eq!(mbd["joint_count"], json!(1));
+    assert!(mbd["contact_count"].as_u64().unwrap_or(0) >= 1);
+
+    let expected_izz_kg_m2 = first_body.mass.inertia_centroid[2][2] * 1.0e-6;
+    let actual_izz_kg_m2 = mbd["inertia_tensors_kg_m2"][0][2][2]
+        .as_f64()
+        .ok_or("missing inertia_tensors_kg_m2[0][2][2]")?;
+    assert!(
+        (actual_izz_kg_m2 - expected_izz_kg_m2).abs() < 1.0e-12,
+        "expected exact B-Rep inertia {expected_izz_kg_m2}, got {actual_izz_kg_m2}"
+    );
+    Ok(())
+}

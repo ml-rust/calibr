@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use calibr::features::EvaluatorConfig;
 use calibr::model::{
-    ConfigId, CstDocument, CstItem, Dimension, ParameterTable, Quantity, Unit, parse_unit, to_unit,
+    ConfigId, CstDocument, CstItem, Dimension, EntityAnchor, ParameterTable, Quantity, Unit,
+    parse_unit, to_unit,
 };
 use calibr::sim::{IsotropicMaterial, StaticSolverConfig};
 use calibr::sketch::Sketch2d;
@@ -18,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::state::{
-    ComputeRevisionStamp, InspectorPanel, SimSetupState, StudioState, build_bcs_and_loads_for_mesh,
-    extract_face_boundary_box,
+    ComputeRevisionStamp, InspectorPanel, SimSetupState, StudioState,
+    build_bcs_and_loads_for_candidate, extract_face_anchor_for_set, extract_face_boundary_box,
 };
 
 /// Default deterministic PRNG seed for LHS and NSGA-II design studies.
@@ -147,9 +148,13 @@ pub struct DesignStudyInput {
     pub sim_setup: Option<SimSetupState>,
     /// Baseline scene bounding box used to compute tetrahedral mesh target edge length.
     pub scene_bbox: ([f64; 3], [f64; 3]),
-    /// Optional picked-face AABB for `sim_setup.fixed_set`.
+    /// Persistent topological reference for `sim_setup.fixed_set` when resolved from a CAD face.
+    pub fixed_face_anchor: Option<EntityAnchor>,
+    /// Persistent topological reference for `sim_setup.load_set` when resolved from a CAD face.
+    pub load_face_anchor: Option<EntityAnchor>,
+    /// Optional picked-face AABB fallback for `sim_setup.fixed_set` when no persistent ref exists.
     pub fixed_face_box: Option<([f64; 3], [f64; 3])>,
-    /// Optional picked-face AABB for `sim_setup.load_set`.
+    /// Optional picked-face AABB fallback for `sim_setup.load_set` when no persistent ref exists.
     pub load_face_box: Option<([f64; 3], [f64; 3])>,
     /// Optional cooperative cancellation token checked between evaluations and inside FEA.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -218,6 +223,8 @@ pub fn execute_design_study(input: DesignStudyInput) -> Result<StudyResult, Stri
             cancel: input.cancel.clone(),
             ..StaticSolverConfig::default()
         };
+        let fixed_anchor = input.fixed_face_anchor.clone();
+        let load_anchor = input.load_face_anchor.clone();
         let fixed_box = input.fixed_face_box;
         let load_box = input.load_face_box;
 
@@ -227,10 +234,16 @@ pub fn execute_design_study(input: DesignStudyInput) -> Result<StudyResult, Stri
             element_order,
             yield_strength_mpa,
             solver_config,
-            build_bcs_and_loads: Box::new(move |mesh| {
-                let (_, _, bc, loads) =
-                    build_bcs_and_loads_for_mesh(&mesh.nodes, &setup, fixed_box, load_box);
-                Ok((vec![bc], loads, Vec::new()))
+            build_bcs_and_loads: Box::new(move |body, mesh| {
+                build_bcs_and_loads_for_candidate(
+                    body,
+                    mesh,
+                    &setup,
+                    fixed_anchor.as_ref(),
+                    load_anchor.as_ref(),
+                    fixed_box,
+                    load_box,
+                )
             }),
         };
         evaluator = evaluator.with_fea(fea_cfg);
@@ -467,6 +480,9 @@ impl StudioState {
         let sketches = self.active_sketches_map();
 
         let sim_setup = if self.design_study.include_fea && has_configured_fea(&self.sim_setup) {
+            if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+                let _ = self.evaluate_and_sync_scene();
+            }
             Some(self.sim_setup.clone())
         } else {
             None
@@ -475,8 +491,20 @@ impl StudioState {
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-        let fixed_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.fixed_set);
-        let load_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.load_set);
+        let fixed_face_anchor =
+            extract_face_anchor_for_set(self.last_eval.as_deref(), &self.sim_setup.fixed_set);
+        let load_face_anchor =
+            extract_face_anchor_for_set(self.last_eval.as_deref(), &self.sim_setup.load_set);
+        let fixed_face_box = if fixed_face_anchor.is_none() {
+            extract_face_boundary_box(&self.scene, &self.sim_setup.fixed_set)
+        } else {
+            None
+        };
+        let load_face_box = if load_face_anchor.is_none() {
+            extract_face_boundary_box(&self.scene, &self.sim_setup.load_set)
+        } else {
+            None
+        };
 
         let stamp = self.next_compute_stamp();
         let method_label = self.design_study.method.label();
@@ -501,6 +529,8 @@ impl StudioState {
                 sketches,
                 sim_setup,
                 scene_bbox,
+                fixed_face_anchor,
+                load_face_anchor,
                 fixed_face_box,
                 load_face_box,
                 cancel,
@@ -757,5 +787,88 @@ mod tests {
         let undo_res = state.undo();
         assert!(undo_res.is_ok());
         assert_eq!(state.history.doc.to_text(), before_src);
+    }
+
+    #[test]
+    fn design_study_persistent_face_anchor_tracks_moving_face_across_dimension_changes()
+    -> Result<(), String> {
+        use super::{execute_design_study, extract_face_anchor_for_set};
+        use crate::state::face_geometry_metrics;
+
+        let mut state = StudioState::default();
+        let _ = state
+            .evaluate_and_sync_scene()
+            .map_err(|e| format!("eval failed: {e}"))?;
+
+        let (fixed_lbl, load_lbl) = {
+            let eval = state
+                .last_eval
+                .as_ref()
+                .ok_or_else(|| "missing last_eval".to_string())?;
+            let body = eval
+                .bodies
+                .values()
+                .next()
+                .ok_or_else(|| "missing body".to_string())?;
+            let mut x_min_face = None;
+            let mut x_max_face = None;
+            for fid in body.solid.face_ids() {
+                let label = format!("Face {} (Body {})", fid.index(), body.id.0);
+                if let Some(geom) = face_geometry_metrics(&state.scene, &label) {
+                    if geom.normal[0] < -0.9 {
+                        x_min_face = Some(label);
+                    } else if geom.normal[0] > 0.9 {
+                        x_max_face = Some(label);
+                    }
+                }
+            }
+            let fixed_lbl = x_min_face.ok_or_else(|| "missing X-min face".to_string())?;
+            let load_lbl = x_max_face.ok_or_else(|| "missing X-max face".to_string())?;
+            (fixed_lbl, load_lbl)
+        };
+
+        state
+            .sim_set_fixed_support(Some(&fixed_lbl), None)
+            .map_err(|e| format!("{e}"))?;
+        state
+            .sim_set_load(Some([0.0, 0.0, -1000.0]), Some(&load_lbl), None)
+            .map_err(|e| format!("{e}"))?;
+
+        state.seed_design_study_variables();
+        state.design_study.variables.retain(|v| v.name == "width");
+        if let Some(w) = state.design_study.variables.first_mut() {
+            w.lower = 60.0;
+            w.upper = 140.0;
+        }
+        state.design_study.method = StudyMethodKind::LatinHypercube;
+        state.design_study.sample_count = 3;
+        state.design_study.include_fea = true;
+
+        let input = state.prepare_design_study_input(None)?;
+        assert!(
+            input.fixed_face_anchor.is_some(),
+            "fixed_face_anchor must be extracted from baseline B-Rep"
+        );
+        assert!(
+            input.load_face_anchor.is_some(),
+            "load_face_anchor must be extracted from baseline B-Rep"
+        );
+        assert!(
+            input.fixed_face_box.is_none() && input.load_face_box.is_none(),
+            "static face boxes must not be used when persistent anchors exist"
+        );
+        assert!(extract_face_anchor_for_set(state.last_eval.as_deref(), &load_lbl).is_some());
+
+        let result = execute_design_study(input)?;
+        assert_eq!(result.total_evaluations, 3);
+        assert_eq!(result.infeasible_geometry_count, 0);
+        assert!(
+            result
+                .candidates
+                .iter()
+                .all(|c| c.metrics.is_some_and(|m| m.max_displacement_mm > 0.0)),
+            "all candidates with varied width must resolve persistent BC faces and solve FEA"
+        );
+        Ok(())
     }
 }

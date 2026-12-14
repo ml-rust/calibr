@@ -923,8 +923,9 @@ mod tests {
             }
             if mode == WorkspaceMode::Sim {
                 ws_state.open_sim_setup_inspector();
-                wanted.push("sim.tab.setup".to_owned());
-                wanted.push("sim.mesh".to_owned());
+                wanted.push("sim.browser".to_owned());
+                wanted.push("sim.browser.mesh.more".to_owned());
+                wanted.push("sim.browser.global-mesh".to_owned());
                 wanted.push("sim.run_study".to_owned());
             } else if mode == WorkspaceMode::Sketch && ws_state.pending_sketch_plane_pick {
                 wanted.push("tool.sketch-pick-prompt".to_owned());

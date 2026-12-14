@@ -11,11 +11,12 @@ use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::sim_browser::SimBrowser;
 use crate::components::widgets::{
     GridCellEdit, GridColumnSpec, GridRowData, PopoverSelect, SelectOption, VirtualDataGrid,
     VirtualTree, VirtualTreeNode,
 };
-use crate::state::{MakerShapeKind, SidebarDragItem, StudioState, WorkspaceProfile};
+use crate::state::{MakerShapeKind, SidebarDragItem, StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 fn render_active_rollback_bar(
@@ -95,6 +96,12 @@ pub fn Sidebar() -> Element {
     let mut show_add_param = use_signal(|| false);
     let mut new_param_name = use_signal(String::new);
     let mut new_param_expr = use_signal(String::new);
+
+    if state.read().workspace == WorkspaceMode::Sim {
+        return rsx! {
+            SimBrowser {}
+        };
+    }
 
     let (
         features,

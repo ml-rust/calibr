@@ -1289,6 +1289,28 @@ impl SimBodyMaterial {
     }
 }
 
+/// Selected node in the Simulation left browser tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SimBrowserSelection {
+    /// Study settings node (`Study Settings`).
+    #[default]
+    StudySettings,
+    /// Geometry body row identified by raw `BodyId`.
+    GeometryBody(u64),
+    /// Material row indexed by active body row.
+    Material(usize),
+    /// Support item indexed into `SimSetupState::supports`.
+    Support(usize),
+    /// Load item indexed into `SimSetupState::loads`.
+    Load(usize),
+    /// Global tetrahedral mesh settings node (`Global Mesh`).
+    GlobalMesh,
+    /// Local mesh control indexed into `SimSetupState::mesh_controls`.
+    MeshControl(usize),
+    /// Post-processing results node (`Results (N)`).
+    Results,
+}
+
 /// Configurable structural simulation setup parameters and live post-processing state for FEA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimSetupState {
@@ -1518,6 +1540,15 @@ pub struct SimSetupState {
     /// Newton-Raphson convergence flag from the most recent `Elastoplastic` solve.
     #[serde(default)]
     pub elastoplastic_converged: Option<bool>,
+    /// Selected node in the Simulation left browser tree.
+    #[serde(default)]
+    pub selected_node: SimBrowserSelection,
+    /// Case-insensitive filter string for the Simulation left browser tree.
+    #[serde(default)]
+    pub browser_filter: String,
+    /// Visibility toggle for 3D load glyphs in the Simulation viewport.
+    #[serde(default = "default_true")]
+    pub load_glyphs_visible: bool,
 }
 
 impl PartialEq for SimSetupState {
@@ -1594,6 +1625,9 @@ impl PartialEq for SimSetupState {
             && self.plastic_config == other.plastic_config
             && self.max_plastic_strain == other.max_plastic_strain
             && self.elastoplastic_converged == other.elastoplastic_converged
+            && self.selected_node == other.selected_node
+            && self.browser_filter == other.browser_filter
+            && self.load_glyphs_visible == other.load_glyphs_visible
     }
 }
 
@@ -1982,6 +2016,9 @@ impl SimSetupState {
             max_plastic_strain: None,
             nodal_plastic_strain: Vec::new(),
             elastoplastic_converged: None,
+            selected_node: SimBrowserSelection::StudySettings,
+            browser_filter: String::new(),
+            load_glyphs_visible: true,
         }
     }
 

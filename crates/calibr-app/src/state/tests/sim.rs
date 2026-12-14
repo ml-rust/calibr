@@ -364,8 +364,8 @@ fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wirefra
         state
             .colored_callouts
             .iter()
-            .any(|((_, _, _, lbl), _)| lbl.starts_with("-1000 N") && lbl.contains("Distributed")),
-        "expected '-1000 N ... (Distributed)' callout in {:?}",
+            .any(|((_, _, _, lbl), _)| lbl == "1000 N · Global −Z · Total"),
+        "expected '1000 N · Global −Z · Total' callout in {:?}",
         state.colored_callouts
     );
 
@@ -514,8 +514,8 @@ fn sim_load_kind_assemblies_and_3d_fbd_glyphs_verify_physics() -> Result<(), App
         state
             .colored_callouts
             .first()
-            .is_some_and(|((_, _, _, lbl), _)| lbl.contains("Distributed") && lbl.contains("-Z")),
-        "expected Distributed callout, got {:?}",
+            .is_some_and(|((_, _, _, lbl), _)| lbl == "1000 N · Global −Z · Total"),
+        "expected '1000 N · Global −Z · Total' callout, got {:?}",
         state.colored_callouts
     );
 

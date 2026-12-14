@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use calibr::sim::{ContactStatus, LoadCsys, TetMesh};
+use calibr::sim::{ContactStatus, ForceDistribution, LoadCsys, TetMesh};
 use calibr::view::{OverlayMesh3d, ThemeMode};
 
 use super::super::fea_solve::{FaceLoadGeometry, face_geometry_metrics};
@@ -51,25 +51,27 @@ impl StudioState {
             );
         }
 
-        let loads = self.sim_setup.loads.clone();
-        for load in &loads {
-            if !load.enabled {
-                continue;
-            }
-            let is_body = matches!(load.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal);
-            if !is_body && load.target.is_empty() {
-                continue;
-            }
-            let target = resolve_glyph_target(&self.scene, &load.target, (bmin, bmax), false);
-            if let Some(callout) = emit_load_glyphs(
-                &mut self.scene.overlay_meshes,
-                load,
-                &target,
-                (bmin, bmax),
-                arrow_len,
-                max_span,
-            ) {
-                self.colored_callouts.push((callout, callout_col));
+        if self.sim_setup.load_glyphs_visible {
+            let loads = self.sim_setup.loads.clone();
+            for load in &loads {
+                if !load.enabled {
+                    continue;
+                }
+                let is_body = matches!(load.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal);
+                if !is_body && load.target.is_empty() {
+                    continue;
+                }
+                let target = resolve_glyph_target(&self.scene, &load.target, (bmin, bmax), false);
+                if let Some(callout) = emit_load_glyphs(
+                    &mut self.scene.overlay_meshes,
+                    load,
+                    &target,
+                    (bmin, bmax),
+                    arrow_len,
+                    max_span,
+                ) {
+                    self.colored_callouts.push((callout, callout_col));
+                }
             }
         }
 
@@ -941,7 +943,8 @@ fn emit_load_glyphs(
         load_pt[2] + load_normal[2] * surface_pad,
     ];
     let f = load.force_n;
-    let f_mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt().max(1e-6);
+    let raw_f_mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    let f_mag = raw_f_mag.max(1e-6);
     let dir = match load.kind {
         SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
             let sign = if load.pressure_mpa >= 0.0 { -1.0 } else { 1.0 };
@@ -956,7 +959,13 @@ fn emit_load_glyphs(
             _ => [f[0] / f_mag, f[1] / f_mag, f[2] / f_mag],
         },
     };
-    let dir_tag = load.direction.short_tag();
+    let mag_lbl = format_force_magnitude_label(raw_f_mag, load.distribution);
+    let frame_tag = load_frame_tag(load.csys);
+    let axis_tag = load_axis_tag(load.direction, dir);
+    let basis_tag = match load.distribution {
+        ForceDistribution::Total => "Total",
+        ForceDistribution::TractionMpa => "Traction",
+    };
     let normal_dot = dir[0] * load_normal[0] + dir[1] * load_normal[1] + dir[2] * load_normal[2];
     let is_tangential_force = normal_dot.abs() < 0.7
         && matches!(
@@ -1006,7 +1015,7 @@ fn emit_load_glyphs(
                 SimLoadKind::Pressure => {
                     format!("{:.2} MPa · Normal (Pressure)", load.pressure_mpa)
                 }
-                _ => format!("{} · {dir_tag} (Distributed)", format_force_label(f, f_mag)),
+                _ => format!("{mag_lbl} · {frame_tag} {axis_tag} · {basis_tag}"),
             };
             let lbl_pos = unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
             (center_tail, center_tail, lbl_pos, label)
@@ -1081,7 +1090,7 @@ fn emit_load_glyphs(
                 tail,
                 tail,
                 lbl_pos,
-                format!("{} · {dir_tag} (Point)", format_force_label(f, f_mag)),
+                format!("{mag_lbl} · {frame_tag} {axis_tag} · Point"),
             )
         }
         SimLoadKind::Bearing => {
@@ -1197,7 +1206,7 @@ fn emit_load_glyphs(
                 pilot,
                 pilot,
                 lbl_pos,
-                format!("{} (Remote)", format_force_label(f, f_mag)),
+                format!("{mag_lbl} · {frame_tag} {axis_tag} · Remote"),
             )
         }
         SimLoadKind::Gravity => {
@@ -1922,11 +1931,46 @@ fn offset2(origin: [f64; 3], a: [f64; 3], sa: f64, b: [f64; 3], sb: f64) -> [f64
     ]
 }
 
-fn format_force_label(f: [f64; 3], f_mag: f64) -> String {
-    let nz: Vec<f64> = f.into_iter().filter(|&v| v.abs() > 1e-3).collect();
-    if nz.len() == 1 {
-        format!("{:.0} N", nz[0])
-    } else {
-        format!("{f_mag:.0} N")
+fn format_force_magnitude_label(f_mag: f64, distribution: ForceDistribution) -> String {
+    let mag = f_mag.abs();
+    match distribution {
+        ForceDistribution::Total => {
+            if (mag - mag.round()).abs() < 0.05 {
+                format!("{:.0} N", mag.round())
+            } else {
+                format!("{mag:.1} N")
+            }
+        }
+        ForceDistribution::TractionMpa => {
+            if (mag - mag.round()).abs() < 0.05 {
+                format!("{:.0} MPa", mag.round())
+            } else {
+                format!("{mag:.2} MPa")
+            }
+        }
+    }
+}
+
+const fn load_frame_tag(csys: LoadCsys) -> &'static str {
+    match csys {
+        LoadCsys::Global => "Global",
+        LoadCsys::LocalCartesian { .. } => "Local",
+        LoadCsys::Cylindrical { .. } => "Cylindrical",
+    }
+}
+
+fn load_axis_tag(direction: SimLoadDirection, dir: [f64; 3]) -> &'static str {
+    if direction == SimLoadDirection::NormalToFace {
+        return "Normal";
+    }
+    match SimLoadDirection::from_force_vector(dir) {
+        SimLoadDirection::GlobalNegZ => "−Z",
+        SimLoadDirection::GlobalPosZ => "+Z",
+        SimLoadDirection::GlobalNegX => "−X",
+        SimLoadDirection::GlobalPosX => "+X",
+        SimLoadDirection::GlobalNegY => "−Y",
+        SimLoadDirection::GlobalPosY => "+Y",
+        SimLoadDirection::NormalToFace => "Normal",
+        SimLoadDirection::CustomVector => "Custom",
     }
 }

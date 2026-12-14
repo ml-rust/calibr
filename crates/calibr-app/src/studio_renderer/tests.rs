@@ -311,50 +311,105 @@ fn inspector_and_toolbar_semantic_ids_resolve_physical_rects() -> Result<(), Str
         );
     }
 
-    // 2. SimSetup semantic IDs + WorkspaceRail rail.sim (Sim workspace omits Row 2 ToolStrip).
+    // 2. SimBrowser + single-object Sim Inspector semantic IDs + WorkspaceRail rail.sim
+    // (Sim workspace omits Row 2 ToolStrip).
+    use crate::state::{SimBrowserSelection, SimSetupTab};
+
     let mut sim_state = StudioState::default();
     sim_state.set_workspace(WorkspaceMode::Sim);
     sim_state.open_sim_setup_inspector();
-    let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+    let sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
     assert!(
         sim_renderer.element_rect_physical("tool.fea").is_none(),
         "Sim workspace must omit Row 2 tool.fea in v0.2 shell"
     );
     for id in [
         "rail.sim",
-        "sim.tab.setup",
-        "sim.tab.results",
+        "sim.browser",
+        "sim.browser.study-settings",
+        "sim.browser.materials.add",
+        "sim.browser.supports.add",
+        "sim.browser.loads.add",
+        "sim.browser.mesh.more",
+        "sim.browser.global-mesh",
+        "sim.browser.results",
         "sim.study_kind",
-        "sim.material",
-        "sim.order.tet4",
-        "sim.order.tet10",
-        "sim.fixed_set",
-        "sim.load_set",
-        "sim.load_kind",
-        "sim.load_direction",
-        "sim.force_fz",
-        "sim.mesh",
         "sim.run_study",
     ] {
         assert!(
             sim_renderer.element_rect_physical(id).is_some(),
-            "missing SimSetup Setup-tab semantic element '{id}'"
+            "missing SimBrowser/StudySettings semantic element '{id}'"
         );
     }
-    sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Results;
-    let _ = sim_renderer.render_frame(&sim_state, false, None)?;
+
+    sim_state.sim_setup.selected_node = SimBrowserSelection::Material(0);
+    let mat_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
     for id in [
-        "sim.mesh",
+        "sim.material",
+        "sim.material.e",
+        "sim.material.nu",
+        "sim.material.yield",
+    ] {
+        assert!(
+            mat_renderer.element_rect_physical(id).is_some(),
+            "missing Sim Material inspector semantic element '{id}'"
+        );
+    }
+
+    sim_state.sim_setup.selected_node = SimBrowserSelection::Support(0);
+    let sup_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+    for id in [
+        "sim.support.entity_type",
+        "sim.fixed_set",
+        "sim.support.kind",
+    ] {
+        assert!(
+            sup_renderer.element_rect_physical(id).is_some(),
+            "missing Sim Support inspector semantic element '{id}'"
+        );
+    }
+
+    sim_state.sim_setup.selected_node = SimBrowserSelection::Load(0);
+    let load_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+    for id in [
+        "sim.load_target_kind",
+        "sim.load_set",
+        "sim.load_kind",
+        "sim.load_direction",
+        "sim.force_fz",
+    ] {
+        assert!(
+            load_renderer.element_rect_physical(id).is_some(),
+            "missing Sim Load inspector semantic element '{id}'"
+        );
+    }
+
+    sim_state.sim_setup.selected_node = SimBrowserSelection::GlobalMesh;
+    let mesh_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+    for id in ["sim.element_order", "sim.mesh.method", "sim.mesh.generate"] {
+        assert!(
+            mesh_renderer.element_rect_physical(id).is_some(),
+            "missing Sim GlobalMesh inspector semantic element '{id}'"
+        );
+    }
+
+    sim_state.sim_setup.active_tab = SimSetupTab::Results;
+    sim_state.sim_setup.selected_node = SimBrowserSelection::Results;
+    let res_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+    for id in [
+        "sim.browser",
+        "sim.browser.mesh.more",
         "sim.run_study",
         "sim.plot.von_mises",
         "sim.plot.displacement",
         "sim.plot.fos",
         "sim.iso_clip",
         "sim.probe",
+        "sim.return_to_setup",
     ] {
         assert!(
-            sim_renderer.element_rect_physical(id).is_some(),
-            "missing SimSetup Results-tab semantic element '{id}'"
+            res_renderer.element_rect_physical(id).is_some(),
+            "missing Sim Results inspector semantic element '{id}'"
         );
     }
 
@@ -590,10 +645,17 @@ fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_h
     sim_state
         .run_live_fea()
         .map_err(|e| format!("run_live_fea failed: {e}"))?;
+    use crate::state::{SimBrowserSelection, SimSetupTab};
+
     let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 2560, 1440, 2.0)?;
     let (_, sim_phys_h) = sim_renderer.physical_dimensions();
+    assert!(
+        sim_renderer.element_rect_physical("sim.browser").is_some(),
+        "missing 'sim.browser' on Results tab at 2560x1440@2.0x"
+    );
     for id in [
-        "sim.mesh",
+        "sim.browser.mesh.more",
+        "sim.browser.global-mesh",
         "sim.run_study",
         "sim.plot.von_mises",
         "sim.plot.displacement",
@@ -607,9 +669,15 @@ fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_h
             "'{id}' clipped vertically at 2560x1440@2.0x (phys_h={sim_phys_h}): {rect:?}"
         );
     }
-    sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Setup;
+    sim_state.sim_setup.active_tab = SimSetupTab::Setup;
+    sim_state.sim_setup.selected_node = SimBrowserSelection::StudySettings;
     let _ = sim_renderer.render_frame(&sim_state, false, None)?;
-    for id in ["sim.study_kind", "sim.mesh", "sim.run_study"] {
+    for id in [
+        "sim.study_kind",
+        "sim.browser.mesh.more",
+        "sim.browser.global-mesh",
+        "sim.run_study",
+    ] {
         let rect = sim_renderer
             .element_rect_physical(id)
             .ok_or_else(|| format!("missing '{id}' on Setup tab at 2560x1440@2.0x"))?;
@@ -619,11 +687,13 @@ fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_h
         );
     }
 
-    // Also verify sticky footer (`sim.mesh` & `sim.run_study`) and active Results readouts stay pinned and unclipped at 1440p physical (`1280x720@2.0x`).
-    sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Results;
+    // Also verify sticky footer (`sim.run_study`), browser mesh actions, and active Results readouts stay pinned and unclipped at 1440p physical (`1280x720@2.0x`).
+    sim_state.sim_setup.active_tab = SimSetupTab::Results;
+    sim_state.sim_setup.selected_node = SimBrowserSelection::Results;
     let mut sim_1440p_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 2.0)?;
     for id in [
-        "sim.mesh",
+        "sim.browser.mesh.more",
+        "sim.browser.global-mesh",
         "sim.run_study",
         "sim.plot.von_mises",
         "sim.plot.displacement",
@@ -637,9 +707,15 @@ fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_h
             "'{id}' clipped vertically on Results tab at 1440p@2.0x: {rect:?}"
         );
     }
-    sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Setup;
+    sim_state.sim_setup.active_tab = SimSetupTab::Setup;
+    sim_state.sim_setup.selected_node = SimBrowserSelection::StudySettings;
     let _ = sim_1440p_renderer.render_frame(&sim_state, false, None)?;
-    for id in ["sim.study_kind", "sim.mesh", "sim.run_study"] {
+    for id in [
+        "sim.study_kind",
+        "sim.browser.mesh.more",
+        "sim.browser.global-mesh",
+        "sim.run_study",
+    ] {
         let rect = sim_1440p_renderer
             .element_rect_physical(id)
             .ok_or_else(|| format!("missing '{id}' on Setup tab at 1280x720@2.0x"))?;
@@ -648,6 +724,15 @@ fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_h
             "'{id}' clipped vertically on Setup tab at 1440p@2.0x: {rect:?}"
         );
     }
+    sim_state.sim_setup.selected_node = SimBrowserSelection::GlobalMesh;
+    let mesh_1440p_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 2.0)?;
+    let mesh_gen_rect = mesh_1440p_renderer
+        .element_rect_physical("sim.mesh.generate")
+        .ok_or_else(|| "missing 'sim.mesh.generate' on GlobalMesh at 1280x720@2.0x".to_owned())?;
+    assert!(
+        mesh_gen_rect[1] >= 0.0 && mesh_gen_rect[1] + mesh_gen_rect[3] <= 1440.0 - 56.0,
+        "'sim.mesh.generate' clipped vertically on GlobalMesh at 1440p@2.0x: {mesh_gen_rect:?}"
+    );
 
     let mut draw_state = StudioState::default();
     draw_state.set_workspace(WorkspaceMode::Drawing);
@@ -1044,6 +1129,7 @@ fn open_popover_id_syncs_workspace_switcher_and_searchable_sim_material_dropdown
         "set_workspace must clear open_popover_id"
     );
     state.open_sim_setup_inspector();
+    state.sim_setup.selected_node = crate::state::SimBrowserSelection::Material(0);
     state.material_library_modal.open = true;
     state.material_library_modal.category = "all".to_owned();
     state.material_library_modal.search.clear();
@@ -1518,43 +1604,51 @@ fn sim_setup_multi_item_ui_digest_patch_and_equilibrium_coverage() -> Result<(),
         "equilibrium moment readout change must invalidate dom_h"
     );
 
-    let mut renderer = PersistentStudioRenderer::new(&state, 1600, 1200, 1.0)?;
+    state.sim_setup.selected_node = crate::state::SimBrowserSelection::Load(0);
+    let renderer_load = PersistentStudioRenderer::new(&state, 1600, 1200, 1.0)?;
     for sem_id in [
-        "sim.tab.setup",
-        "sim.tab.results",
-        "sim.materials.toggle",
-        "sim.material",
-        "sim.supports.toggle",
-        "sim.support.add",
-        "sim.support.item.0",
-        "sim.support.item.1",
-        "sim.support.toggle.0",
-        "sim.loads.toggle",
-        "sim.load.add",
-        "sim.load.item.0",
-        "sim.load.item.1",
-        "sim.load.toggle.0",
+        "sim.browser",
+        "sim.browser.study-settings",
+        "sim.browser.materials",
+        "sim.browser.materials.add",
+        "sim.browser.material.0",
+        "sim.browser.supports",
+        "sim.browser.supports.add",
+        "sim.browser.support.0",
+        "sim.browser.support.1",
+        "sim.browser.loads",
+        "sim.browser.loads.add",
+        "sim.browser.load.0",
+        "sim.browser.load.1",
+        "sim.browser.mesh",
+        "sim.browser.mesh.add",
+        "sim.browser.mesh.more",
+        "sim.browser.global-mesh",
+        "sim.browser.mesh_control.0",
+        "sim.browser.results",
         "sim.load_kind",
         "sim.load_target_kind",
         "sim.load_set",
         "sim.load_direction",
         "sim.force_fz",
-        "sim.mesh_controls.count",
-        "sim.mesh",
         "sim.run_study",
     ] {
         assert!(
-            renderer.element_rect_physical(sem_id).is_some(),
-            "missing SimSetup Setup-tab semantic id '{sem_id}'"
+            renderer_load.element_rect_physical(sem_id).is_some(),
+            "missing SimBrowser/Load semantic id '{sem_id}'"
         );
     }
     assert!(
-        renderer.element_rect_physical("sim.support.kind").is_none(),
-        "inactive support form must auto-collapse while a load row is expanded"
+        renderer_load
+            .element_rect_physical("sim.support.kind")
+            .is_none(),
+        "inactive support inspector must remain hidden while Load(0) is selected"
     );
     assert!(
-        renderer.element_rect_physical("sim.fixed_set").is_none(),
-        "inactive support collector must auto-collapse while a load row is expanded"
+        renderer_load
+            .element_rect_physical("sim.fixed_set")
+            .is_none(),
+        "inactive support collector must remain hidden while Load(0) is selected"
     );
 
     let sel_sup_0: StudioAction = serde_json::from_value(serde_json::json!({
@@ -1566,25 +1660,43 @@ fn sim_setup_multi_item_ui_digest_patch_and_equilibrium_coverage() -> Result<(),
         .dispatch_human_action(&sel_sup_0)
         .map_err(|e| format!("SimSelectSupport error: {e}"))?;
     assert!(res_sel_sup.ok);
-    let _ = renderer.render_frame(&state, false, None)?;
+    state.sim_setup.selected_node = crate::state::SimBrowserSelection::Support(0);
+    let renderer_sup = PersistentStudioRenderer::new(&state, 1600, 1200, 1.0)?;
     assert!(
-        renderer.element_rect_physical("sim.support.kind").is_some()
-            && renderer.element_rect_physical("sim.fixed_set").is_some(),
-        "selecting support must expand support form and collector"
+        renderer_sup
+            .element_rect_physical("sim.support.kind")
+            .is_some()
+            && renderer_sup
+                .element_rect_physical("sim.fixed_set")
+                .is_some(),
+        "selecting Support(0) must render support form and collector"
     );
     assert!(
-        renderer.element_rect_physical("sim.load_kind").is_none()
-            && renderer.element_rect_physical("sim.load_set").is_none(),
-        "selecting support must auto-collapse inactive load form"
+        renderer_sup
+            .element_rect_physical("sim.load_kind")
+            .is_none()
+            && renderer_sup.element_rect_physical("sim.load_set").is_none(),
+        "selecting Support(0) must hide inactive load form"
     );
 
-    let (has_mc_setup, _) = collect_sim_dom_text_and_mode_chip(&renderer);
+    let (has_mc_setup, _) = collect_sim_dom_text_and_mode_chip(&renderer_sup);
     assert!(
         !has_mc_setup,
         "SimSetup Setup tab must not render .mode-chip"
     );
 
+    state.sim_setup.selected_node = crate::state::SimBrowserSelection::GlobalMesh;
+    let renderer_mesh = PersistentStudioRenderer::new(&state, 1600, 1200, 1.0)?;
+    for sem_id in ["sim.mesh_controls.count", "sim.mesh.generate"] {
+        assert!(
+            renderer_mesh.element_rect_physical(sem_id).is_some(),
+            "missing GlobalMesh semantic id '{sem_id}'"
+        );
+    }
+
+    let mut renderer = renderer_sup;
     state.sim_setup.active_tab = crate::state::SimSetupTab::Results;
+    state.sim_setup.selected_node = crate::state::SimBrowserSelection::Results;
     let dom_h = state_render_digests(&state, vp).0;
     assert_ne!(
         prev_dom_h, dom_h,
@@ -1592,7 +1704,8 @@ fn sim_setup_multi_item_ui_digest_patch_and_equilibrium_coverage() -> Result<(),
     );
     let _ = renderer.render_frame(&state, false, None)?;
     for sem_id in [
-        "sim.mesh",
+        "sim.browser",
+        "sim.browser.mesh.more",
         "sim.run_study",
         "sim.plot.von_mises",
         "sim.plot.displacement",
@@ -1600,6 +1713,7 @@ fn sim_setup_multi_item_ui_digest_patch_and_equilibrium_coverage() -> Result<(),
         "sim.iso_clip",
         "sim.probe",
         "sim.reactions_f",
+        "sim.return_to_setup",
     ] {
         assert!(
             renderer.element_rect_physical(sem_id).is_some(),
@@ -1618,6 +1732,7 @@ fn sim_setup_multi_item_ui_digest_patch_and_equilibrium_coverage() -> Result<(),
     );
 
     state.sim_setup.active_tab = crate::state::SimSetupTab::Setup;
+    state.sim_setup.selected_node = crate::state::SimBrowserSelection::Load(0);
     let sel_load_0: StudioAction = serde_json::from_value(serde_json::json!({
         "action": "sim_select_load",
         "index": 0
@@ -1668,20 +1783,20 @@ fn sim_setup_collapsible_layer_tree_and_per_body_materials() -> Result<(), Strin
         text
     }
 
-    // 1. Single-body study still renders `MATERIALS (1)` as a collapsible layer tree.
+    // 1. Single-body study renders `Materials (1)` in SimBrowser and material props when Material(0) is selected.
     let mut single_state = StudioState::default();
     single_state.set_workspace(WorkspaceMode::Sim);
     single_state.open_sim_setup_inspector();
-    let mut renderer = PersistentStudioRenderer::new(&single_state, 1600, 1200, 1.0)?;
+    let renderer = PersistentStudioRenderer::new(&single_state, 1600, 1200, 1.0)?;
     for sem_id in [
-        "sim.materials.toggle",
-        "sim.material.row.1",
-        "sim.material.expand.1",
-        "sim.material",
+        "sim.browser",
+        "sim.browser.materials",
+        "sim.browser.materials.add",
+        "sim.browser.material.0",
     ] {
         assert!(
             renderer.element_rect_physical(sem_id).is_some(),
-            "single-body SimSetup must render layer tree id '{sem_id}'"
+            "single-body SimBrowser must render id '{sem_id}'"
         );
     }
     let text_single = collect_dom_text(&renderer);
@@ -1690,8 +1805,29 @@ fn sim_setup_collapsible_layer_tree_and_per_body_materials() -> Result<(), Strin
         "single-body header must read Materials (1); got: {text_single}"
     );
     assert!(
-        !text_single.contains("68.9 GPa"),
-        "collapsed body material row must hide E/ν/σy telemetry until chevron expanded"
+        renderer.element_rect_physical("sim.material").is_none()
+            && !text_single.contains("2700 kg/m³"),
+        "StudySettings selection must hide material inspector picker and telemetry until Material(0) is selected"
+    );
+
+    single_state.sim_setup.selected_node = crate::state::SimBrowserSelection::Material(0);
+    let mat_renderer = PersistentStudioRenderer::new(&single_state, 1600, 1200, 1.0)?;
+    for sem_id in [
+        "sim.material",
+        "sim.material.e",
+        "sim.material.nu",
+        "sim.material.yield",
+    ] {
+        assert!(
+            mat_renderer.element_rect_physical(sem_id).is_some(),
+            "selecting Material(0) must render '{sem_id}' in Sim inspector"
+        );
+    }
+    let text_expanded = collect_dom_text(&mat_renderer);
+    let expected_density = format!("{:.0} kg/m³", single_state.sim_setup.density_kg_m3);
+    assert!(
+        text_expanded.contains(&expected_density) && text_expanded.contains("Young's Modulus (E)"),
+        "Material(0) inspector must show E and density telemetry ({expected_density}); got: {text_expanded}"
     );
 
     let vp = compute_layout(&single_state, 1600, 1200).viewport_rect;
@@ -1702,27 +1838,14 @@ fn sim_setup_collapsible_layer_tree_and_per_body_materials() -> Result<(), Strin
         h_before_expand, h_after_expand,
         "expanded_material_body must invalidate dom_h"
     );
-    let _ = renderer.render_frame(&single_state, false, None)?;
-    let text_expanded = collect_dom_text(&renderer);
-    assert!(
-        text_expanded.contains("68.9 GPa"),
-        "expanded body material row must show E 68.9 GPa telemetry; got: {text_expanded}"
-    );
-
-    // Collapsing the Materials section hides its child rows and invalidates dom_h.
     single_state.sim_setup.materials_section_open = false;
     let h_after_collapse = state_render_digests(&single_state, vp).0;
     assert_ne!(
         h_after_expand, h_after_collapse,
         "materials_section_open toggle must invalidate dom_h"
     );
-    let _ = renderer.render_frame(&single_state, false, None)?;
-    assert!(
-        renderer.element_rect_physical("sim.material").is_none(),
-        "collapsing MATERIALS section must hide body material rows"
-    );
 
-    // 2. Multi-body study renders one layer row per solid body and targets Body 2 via modal.
+    // 2. Multi-body study renders one material row per solid body in SimBrowser and targets Body 2 via modal.
     let two_body_src = concat!(
         "calibr 1\nunits mm\nlifecycle in_work\n",
         "body 1 \"Bracket\"\n",
@@ -1744,16 +1867,16 @@ fn sim_setup_collapsible_layer_tree_and_per_body_materials() -> Result<(), Strin
         .map_err(|e| e.to_string())?;
     multi_state.set_workspace(WorkspaceMode::Sim);
     multi_state.open_sim_setup_inspector();
+    multi_state.sim_setup.selected_node = crate::state::SimBrowserSelection::Material(1);
     let mut multi_renderer = PersistentStudioRenderer::new(&multi_state, 1600, 1200, 1.0)?;
     for sem_id in [
+        "sim.browser.material.0",
+        "sim.browser.material.1",
         "sim.material",
-        "sim.material.row.1",
-        "sim.material.row.2",
-        "sim.material.body.2",
     ] {
         assert!(
             multi_renderer.element_rect_physical(sem_id).is_some(),
-            "two-body SimSetup must render '{sem_id}'"
+            "two-body SimBrowser/inspector must render '{sem_id}'"
         );
     }
     let text_two = collect_dom_text(&multi_renderer);

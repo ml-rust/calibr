@@ -13,6 +13,7 @@ pub mod print_preflight_panel;
 pub mod render_studio_panel;
 pub mod root;
 pub mod sidebar;
+pub mod sim_browser;
 pub mod start_hub;
 pub mod status_bar;
 pub mod tool_strip;

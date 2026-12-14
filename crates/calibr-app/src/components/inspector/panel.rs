@@ -1,4 +1,3 @@
-use calibr::model::BodyId;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
@@ -8,16 +7,17 @@ use super::assembly_drawing::{
 };
 use super::diagnostics::render_diagnostics;
 use super::part::{render_feature_builder, render_feature_edit};
-use super::sim::{dispatch_fea_study, dispatch_sim_mesh, render_sim_setup};
+use super::sim::{render_sim_setup_inspector, sim_inspector_header};
 use super::tool_setup::render_tool_setup;
 use crate::components::cam_panel::CamPanel;
 use crate::components::design_study_panel::DesignStudyPanel;
 use crate::components::ergo_panel::ErgoPanel;
+use crate::components::icons::CadIconSvg;
 use crate::components::motion_panel::MotionPanel;
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
-use crate::state::{InspectorPanel, SimSetupTab, StudioState};
+use crate::state::{InspectorPanel, StudioState};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Right contextual inspector panel (`264 px`).
@@ -26,7 +26,6 @@ pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
-    let sim_mat_editing = use_signal(|| Option::<BodyId>::None);
     let (
         panel,
         sim_setup,
@@ -130,35 +129,36 @@ pub fn Inspector() -> Element {
         return rsx! {};
     }
 
-    let header_title = match &panel {
+    let is_sim_setup = matches!(panel, InspectorPanel::SimSetup);
+    let (header_icon, header_title) = match &panel {
         InspectorPanel::FeatureEdit { title, .. }
         | InspectorPanel::DirectEdit { title, .. }
-        | InspectorPanel::ErrorDetail { title, .. } => title.clone(),
-        InspectorPanel::FeatureBuilder(fb) => fb.kind.title().to_string(),
-        InspectorPanel::HealReport(_) => "STEP Healing Report".to_string(),
-        InspectorPanel::Measure(_) => "Measurement Probe".to_string(),
-        InspectorPanel::CstDiff { .. } => "CST Revision Diff".to_string(),
-        InspectorPanel::ModelStoreDrawer { .. } => "Topology & Store".to_string(),
-        InspectorPanel::SimSetup => "FEA Simulation Setup".to_string(),
-        InspectorPanel::DesignStudy => "Design Study & Optimization".to_string(),
-        InspectorPanel::SurfaceKnit { .. } => "Surface Knit & Thicken".to_string(),
-        InspectorPanel::MoldTooling(_) => "Mold Tooling & Draft".to_string(),
-        InspectorPanel::ExplodedView => "Exploded View".to_string(),
-        InspectorPanel::AssemblyBom => "Bill of Materials".to_string(),
-        InspectorPanel::AssemblyInterference => "Interference & Clearance".to_string(),
-        InspectorPanel::DrawingSetup => "Drawing Sheet Setup".to_string(),
-        InspectorPanel::RenderStudio => "Render Studio".to_string(),
-        InspectorPanel::Ergonomics => "Ergonomic Analysis".to_string(),
-        InspectorPanel::PrintPreflight => "3D Print Pre-Flight".to_string(),
-        InspectorPanel::CamSetup => "CAM Workbench".to_string(),
-        InspectorPanel::MotionSetup => "Motion / MBD".to_string(),
-        InspectorPanel::ToolSetup(ts) => ts.kind.title().to_string(),
-        InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
+        | InspectorPanel::ErrorDetail { title, .. } => (None, title.clone()),
+        InspectorPanel::FeatureBuilder(fb) => (None, fb.kind.title().to_string()),
+        InspectorPanel::HealReport(_) => (None, "STEP Healing Report".to_string()),
+        InspectorPanel::Measure(_) => (None, "Measurement Probe".to_string()),
+        InspectorPanel::CstDiff { .. } => (None, "CST Revision Diff".to_string()),
+        InspectorPanel::ModelStoreDrawer { .. } => (None, "Topology & Store".to_string()),
+        InspectorPanel::SimSetup => {
+            let (icon, title) = sim_inspector_header(&sim_setup, &sim_body_rows);
+            (Some(icon), title)
+        }
+        InspectorPanel::DesignStudy => (None, "Design Study & Optimization".to_string()),
+        InspectorPanel::SurfaceKnit { .. } => (None, "Surface Knit & Thicken".to_string()),
+        InspectorPanel::MoldTooling(_) => (None, "Mold Tooling & Draft".to_string()),
+        InspectorPanel::ExplodedView => (None, "Exploded View".to_string()),
+        InspectorPanel::AssemblyBom => (None, "Bill of Materials".to_string()),
+        InspectorPanel::AssemblyInterference => (None, "Interference & Clearance".to_string()),
+        InspectorPanel::DrawingSetup => (None, "Drawing Sheet Setup".to_string()),
+        InspectorPanel::RenderStudio => (None, "Render Studio".to_string()),
+        InspectorPanel::Ergonomics => (None, "Ergonomic Analysis".to_string()),
+        InspectorPanel::PrintPreflight => (None, "3D Print Pre-Flight".to_string()),
+        InspectorPanel::CamSetup => (None, "CAM Workbench".to_string()),
+        InspectorPanel::MotionSetup => (None, "Motion / MBD".to_string()),
+        InspectorPanel::ToolSetup(ts) => (None, ts.kind.title().to_string()),
+        InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => (None, String::new()),
     };
 
-    let is_sim_setup = matches!(panel, InspectorPanel::SimSetup);
-    let sim_is_solving = sim_setup.is_solving;
-    let sim_active_tab = sim_setup.active_tab;
     let scroll_cls = if is_sim_setup {
         "inspector-scroll sim-inspector-scroll"
     } else {
@@ -168,7 +168,16 @@ pub fn Inspector() -> Element {
     rsx! {
         aside { class: "right-inspector",
             div { class: "inspector-header",
-                span { class: "inspector-title", "{header_title}" }
+                div {
+                    style: "display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 1;",
+                    if let Some(icon) = header_icon {
+                        span {
+                            style: "display: inline-flex; align-items: center; color: var(--accent); flex-shrink: 0;",
+                            CadIconSvg { icon, size: 16 }
+                        }
+                    }
+                    span { class: "inspector-title", "{header_title}" }
+                }
                 button {
                     id: "inspector.close",
                     class: "icon-btn",
@@ -182,54 +191,6 @@ pub fn Inspector() -> Element {
                         sync_bridge(&bridge.read(), &app);
                     },
                     "×"
-                }
-            }
-            if is_sim_setup {
-                div { class: "sim-tab-bar",
-                    div { class: "segmented-control",
-                        button {
-                            id: "sim.tab.setup",
-                            "data-semantic-id": "sim.tab.setup",
-                            class: if sim_active_tab == SimSetupTab::Setup {
-                                "seg-btn active"
-                            } else {
-                                "seg-btn"
-                            },
-                            onmounted: move |evt| {
-                                register_mounted_node(
-                                    mounted_nodes,
-                                    state,
-                                    "sim.tab.setup",
-                                    evt.data(),
-                                );
-                            },
-                            onclick: move |_| {
-                                state.write().sim_setup.active_tab = SimSetupTab::Setup;
-                            },
-                            "Setup"
-                        }
-                        button {
-                            id: "sim.tab.results",
-                            "data-semantic-id": "sim.tab.results",
-                            class: if sim_active_tab == SimSetupTab::Results {
-                                "seg-btn active"
-                            } else {
-                                "seg-btn"
-                            },
-                            onmounted: move |evt| {
-                                register_mounted_node(
-                                    mounted_nodes,
-                                    state,
-                                    "sim.tab.results",
-                                    evt.data(),
-                                );
-                            },
-                            onclick: move |_| {
-                                state.write().sim_setup.active_tab = SimSetupTab::Results;
-                            },
-                            "Results"
-                        }
-                    }
                 }
             }
 
@@ -254,11 +215,10 @@ pub fn Inspector() -> Element {
                     | InspectorPanel::ModelStoreDrawer { .. }) => {
                         render_diagnostics(state, bridge, diag, measure_mass)
                     }
-                    InspectorPanel::SimSetup => render_sim_setup(
+                    InspectorPanel::SimSetup => render_sim_setup_inspector(
                         state,
                         bridge,
                         mounted_nodes,
-                        sim_mat_editing,
                         sim_setup,
                         active_sim_collector,
                         sim_body_rows,
@@ -333,55 +293,6 @@ pub fn Inspector() -> Element {
                         drawing_setup_tab,
                     ),
                     InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => rsx! {},
-                }
-            }
-            if is_sim_setup {
-                div { class: "inspector-footer sim-footer-bar",
-                    button {
-                        id: "sim.mesh",
-                        class: "secondary-btn",
-                        disabled: sim_is_solving,
-                        onmounted: move |evt| {
-                            register_mounted_node(
-                                mounted_nodes,
-                                state,
-                                "sim.mesh",
-                                evt.data(),
-                            );
-                        },
-                        onclick: move |_| {
-                            dispatch_sim_mesh(state, bridge);
-                        },
-                        "Mesh"
-                    }
-                    if sim_is_solving {
-                        button {
-                            class: "secondary-btn",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                app.cancel_active_fea();
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            "Cancel"
-                        }
-                    } else {
-                        button {
-                            id: "sim.run_study",
-                            class: "primary-btn",
-                            onmounted: move |evt| {
-                                register_mounted_node(
-                                    mounted_nodes,
-                                    state,
-                                    "sim.run_study",
-                                    evt.data(),
-                                );
-                            },
-                            onclick: move |_| {
-                                dispatch_fea_study(state, bridge);
-                            },
-                            "Run Study"
-                        }
-                    }
                 }
             }
         }

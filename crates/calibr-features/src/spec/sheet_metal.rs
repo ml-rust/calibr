@@ -107,7 +107,7 @@ pub struct SheetContourFlangeSpec {
     /// Ordered 2D outside-mold-line polyline vertices `[x, z]` in millimeters (`>= 2` points).
     #[serde(default)]
     pub profile_points_mm: Vec<[f64; 2]>,
-    /// Optional named 2D [`Sketch2d`] profile overriding [`Self::profile_points_mm`] when present.
+    /// Optional named 2D [`calibr_sketch::Sketch2d`] profile overriding [`Self::profile_points_mm`] when present.
     #[serde(default)]
     pub profile_sketch: Option<String>,
     /// Uniform sheet thickness in millimeters (`> 0`).

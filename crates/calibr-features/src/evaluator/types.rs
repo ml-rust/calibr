@@ -156,12 +156,12 @@ pub struct PartEvaluation {
     pub digest: ContentHash,
 }
 
-/// Cache hit/miss statistics recorded during [`evaluate_document_with_store`].
+/// Cache hit/miss statistics recorded during [`super::evaluate_document_with_store`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegenCacheStats {
-    /// Number of active features satisfied directly from [`ModelStore`] checkpoints.
+    /// Number of active features satisfied directly from [`calibr_model::ModelStore`] checkpoints.
     pub cache_hits: usize,
-    /// Number of active features evaluated from scratch and written to [`ModelStore`].
+    /// Number of active features evaluated from scratch and written to [`calibr_model::ModelStore`].
     pub cache_misses: usize,
     /// Set of feature identifiers served from cached checkpoints.
     pub hit_features: BTreeSet<FeatureId>,

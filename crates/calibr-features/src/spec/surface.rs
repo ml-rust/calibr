@@ -35,7 +35,7 @@ pub struct LoftSurfaceSpec {
     /// Ordered open or closed 3D cross-section point sequences (`>= 2` sections, each `>= 2` points).
     #[serde(default)]
     pub sections: Vec<Vec<[f64; 3]>>,
-    /// Optional named 2D [`Sketch2d`] section profiles lifted into 3D cross-section curves.
+    /// Optional named 2D [`calibr_sketch::Sketch2d`] section profiles lifted into 3D cross-section curves.
     #[serde(default)]
     pub section_sketches: Vec<String>,
     /// Optional B-Rep edge selectors `(body, edge_selector)` lifted into 3D cross-section curves.
@@ -50,7 +50,7 @@ pub struct LoftSurfaceSpec {
     /// Optional 3D guide rail point sequences for Gordon surface skinning.
     #[serde(default)]
     pub guides: Vec<Vec<[f64; 3]>>,
-    /// Optional named 2D [`Sketch2d`] guide paths lifted into 3D guide rails.
+    /// Optional named 2D [`calibr_sketch::Sketch2d`] guide paths lifted into 3D guide rails.
     #[serde(default)]
     pub guide_sketches: Vec<String>,
     /// Optional B-Rep edge selectors `(body, edge_selector)` lifted into 3D guide rails.
@@ -69,7 +69,7 @@ pub struct SweepSurfaceSpec {
     /// Ordered 3D profile interpolation points (`>= 2` points).
     #[serde(default)]
     pub profile_points: Vec<[f64; 3]>,
-    /// Optional named 2D [`Sketch2d`] profile curve lifted into 3D.
+    /// Optional named 2D [`calibr_sketch::Sketch2d`] profile curve lifted into 3D.
     #[serde(default)]
     pub profile_sketch: Option<String>,
     /// Optional B-Rep edge selector `(body, edge_selector)` used as the sweep profile.
@@ -78,7 +78,7 @@ pub struct SweepSurfaceSpec {
     /// Primary 3D guide rail / spine interpolation points (`>= 2` points).
     #[serde(default)]
     pub rail_points: Vec<[f64; 3]>,
-    /// Optional named 2D [`Sketch2d`] primary rail path lifted into 3D.
+    /// Optional named 2D [`calibr_sketch::Sketch2d`] primary rail path lifted into 3D.
     #[serde(default)]
     pub rail_sketch: Option<String>,
     /// Optional B-Rep edge selector `(body, edge_selector)` used as the primary guide rail.
@@ -87,7 +87,7 @@ pub struct SweepSurfaceSpec {
     /// Optional second 3D guide rail points for two-rail surface sweep (`>= 2` points).
     #[serde(default)]
     pub rail2_points: Option<Vec<[f64; 3]>>,
-    /// Optional named 2D [`Sketch2d`] second rail path lifted into 3D.
+    /// Optional named 2D [`calibr_sketch::Sketch2d`] second rail path lifted into 3D.
     #[serde(default)]
     pub rail2_sketch: Option<String>,
     /// Optional B-Rep edge selector `(body, edge_selector)` used as the second guide rail.
@@ -126,7 +126,7 @@ pub struct BoundarySurfaceSpec {
     /// Ordered boundary curve point sequences forming a closed loop (`>= 2` curves, each `>= 2` points).
     #[serde(default)]
     pub boundary_curves: Vec<Vec<[f64; 3]>>,
-    /// Optional named 2D [`Sketch2d`] boundary curves lifted into 3D.
+    /// Optional named 2D [`calibr_sketch::Sketch2d`] boundary curves lifted into 3D.
     #[serde(default)]
     pub boundary_sketches: Vec<String>,
     /// Optional B-Rep edge selectors `(body, edge_selector)` forming the fill boundary loop.

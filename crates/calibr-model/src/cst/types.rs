@@ -21,7 +21,7 @@ pub struct RawSpan {
     pub end: usize,
 }
 
-/// Kind of non-semantic trivia line preserved in a [`CstDocument`].
+/// Kind of non-semantic trivia line preserved in a [`super::CstDocument`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TriviaKind {
     /// Whitespace-only or empty line.
@@ -41,7 +41,7 @@ pub struct Trivia {
     pub span: RawSpan,
 }
 
-/// Semantic header metadata projected from a [`CstDocument`].
+/// Semantic header metadata projected from a [`super::CstDocument`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentHeader {
     /// CST format version (currently `1`).
@@ -1116,7 +1116,7 @@ fn render_kv_block(
     out
 }
 
-/// Top-level item inside a lossless [`CstDocument`].
+/// Top-level item inside a lossless [`super::CstDocument`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CstItem {
     /// Blank or `#` comment line.

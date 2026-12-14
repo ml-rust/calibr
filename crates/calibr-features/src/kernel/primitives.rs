@@ -1537,8 +1537,8 @@ pub fn kernel_extrude_drafted(
 }
 
 /// Converts a validated closed [`Profile2d`] into a [`NurbsSectionSpec`] either in local
-/// `(u, v, 0)` coordinates (for [`NurbsSweepFeatureSpec`]) or in 3D world coordinates on the
-/// profile's supporting plane (for [`NurbsLoftFeatureSpec`]).
+/// `(u, v, 0)` coordinates (for [`crate::spec::NurbsSweepFeatureSpec`]) or in 3D world coordinates on the
+/// profile's supporting plane (for [`crate::spec::NurbsLoftFeatureSpec`]).
 pub fn profile2d_to_nurbs_section(
     profile: &Profile2d,
     in_local_frame: bool,

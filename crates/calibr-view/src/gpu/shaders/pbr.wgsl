@@ -17,6 +17,7 @@ struct FrameUniforms {
 struct GpuBodyStyle {
     base_color: vec4<f32>,
     body_meta: vec4<u32>,
+    pbr_ext: vec4<f32>,
 };
 
 struct GpuSelectedFace {
@@ -162,7 +163,7 @@ fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
             return body_styles[i];
         }
     }
-    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u));
+    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u), vec4<f32>(1.5, 0.0, 0.0, 0.1));
 }
 
 fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
@@ -323,10 +324,91 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     return clamp(num / max(den, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn dielectric_f0(ior_in: f32) -> f32 {
+    let eta = select(1.5, ior_in, ior_in > 1.0);
+    let r = (eta - 1.0) / (eta + 1.0);
+    return r * r;
+}
+
+fn orthonormal_basis_u(n: vec3<f32>) -> vec3<f32> {
+    let seed = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.x) < 0.9);
+    let c = cross(seed, n);
+    let len_sq = dot(c, c);
+    if (len_sq > 1e-12) {
+        return c * inverseSqrt(len_sq);
+    }
+    return vec3<f32>(1.0, 0.0, 0.0);
+}
+
+fn ggx_aniso_alphas(roughness: f32, anisotropy: f32) -> vec2<f32> {
+    let r = clamp(roughness, 0.04, 1.0);
+    let alpha = clamp(r * r, 0.0016, 1.0);
+    let aniso = clamp(anisotropy, -0.95, 0.95);
+    let aspect = max(sqrt(max(1.0 - 0.9 * abs(aniso), 0.01)), 0.1);
+    let a_big = clamp(alpha / aspect, 0.001, 1.0);
+    let a_small = clamp(alpha * aspect, 0.001, 1.0);
+    if (aniso >= 0.0) {
+        return vec2<f32>(a_big, a_small);
+    }
+    return vec2<f32>(a_small, a_big);
+}
+
+fn ggx_aniso_distribution(
+    n: vec3<f32>,
+    t_u: vec3<f32>,
+    t_v: vec3<f32>,
+    h: vec3<f32>,
+    ax: f32,
+    ay: f32,
+) -> f32 {
+    let ndh = max(dot(n, h), 0.0);
+    let h_u = dot(h, t_u);
+    let h_v = dot(h, t_v);
+    let d_term = (h_u * h_u) / max(ax * ax, 1e-6)
+        + (h_v * h_v) / max(ay * ay, 1e-6)
+        + ndh * ndh;
+    return 1.0 / max(PI * ax * ay * d_term * d_term, 1e-6);
+}
+
+fn smith_lambda_aniso(
+    w: vec3<f32>,
+    t_u: vec3<f32>,
+    t_v: vec3<f32>,
+    n: vec3<f32>,
+    ax: f32,
+    ay: f32,
+) -> f32 {
+    let wz = max(dot(w, n), 1e-4);
+    let wx = dot(w, t_u);
+    let wy = dot(w, t_v);
+    let rx = (ax * wx) / wz;
+    let ry = (ay * wy) / wz;
+    return 0.5 * (sqrt(1.0 + rx * rx + ry * ry) - 1.0);
+}
+
+fn smith_geometry_aniso(
+    n: vec3<f32>,
+    t_u: vec3<f32>,
+    t_v: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    ax: f32,
+    ay: f32,
+) -> f32 {
+    let lv = smith_lambda_aniso(v, t_u, t_v, n, ax, ay);
+    let ll = smith_lambda_aniso(l, t_u, t_v, n, ax, ay);
+    return clamp(1.0 / max(1.0 + lv + ll, 1e-4), 0.0, 1.0);
+}
+
 fn eval_cook_torrance_pbr(
     albedo: vec3<f32>,
     metallic: f32,
     roughness: f32,
+    ior: f32,
+    transmission: f32,
+    clearcoat: f32,
+    clearcoat_roughness: f32,
+    anisotropy: f32,
     n: vec3<f32>,
     v: vec3<f32>,
     l: vec3<f32>,
@@ -334,32 +416,58 @@ fn eval_cook_torrance_pbr(
 ) -> vec3<f32> {
     let metal = clamp(metallic, 0.0, 1.0);
     let rough = clamp(roughness, 0.04, 1.0);
+    let trans_w = (1.0 - metal) * clamp(transmission, 0.0, 1.0);
+    let cc_w = clamp(clearcoat, 0.0, 1.0);
+    let cc_r = clamp(clearcoat_roughness, 0.04, 1.0);
+    let aniso = clamp(anisotropy, -0.95, 0.95);
+
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);
     let h = normalize(v + l);
     let n_dot_h = max(dot(n, h), 0.0);
     let h_dot_v = clamp(dot(h, v), 0.0, 1.0);
 
-    let f0 = mix(vec3<f32>(0.04), albedo, metal);
+    let f0_dielectric = dielectric_f0(ior);
+    let f0 = mix(vec3<f32>(f0_dielectric), albedo, metal);
     let f = fresnel_schlick(h_dot_v, f0);
-    let d = ggx_distribution(n_dot_h, rough);
-    let g = smith_geometry_ggx(n_dot_v, n_dot_l, rough);
+
+    let t_u = orthonormal_basis_u(n);
+    let t_v = normalize(cross(n, t_u));
+    let alphas = ggx_aniso_alphas(rough, aniso);
+    let d = ggx_aniso_distribution(n, t_u, t_v, h, alphas.x, alphas.y);
+    let g = smith_geometry_aniso(n, t_u, t_v, v, l, alphas.x, alphas.y);
     let spec = f * ((d * g) / max(4.0 * n_dot_v * n_dot_l, 1e-4));
-    let kd = (vec3<f32>(1.0) - f) * (1.0 - metal);
-    let direct = (kd * albedo * 0.318309886 + spec) * vec3<f32>(2.55, 2.50, 2.42) * n_dot_l;
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metal) * (1.0 - trans_w);
+
+    let f_cc = fresnel_schlick(h_dot_v, vec3<f32>(0.04)).x;
+    let d_cc = ggx_distribution(n_dot_h, cc_r);
+    let g_cc = smith_geometry_ggx(n_dot_v, n_dot_l, cc_r);
+    let spec_cc = vec3<f32>(cc_w * f_cc * ((d_cc * g_cc) / max(4.0 * n_dot_v * n_dot_l, 1e-4)));
+    let cc_atten = 1.0 - cc_w * f_cc;
+    let direct = (cc_atten * (kd * albedo * 0.318309886 + spec) + spec_cc)
+        * vec3<f32>(2.55, 2.50, 2.42)
+        * n_dot_l;
 
     // Procedural HDRI IBL diffuse irradiance + 4-panel specular reflection matching pbr.rs.
     let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, rough);
     let irradiance = sample_hdri_irradiance(env_id, n);
-    let refl = reflect(-v, n);
+    let aniso_axis = select(t_v, t_u, aniso >= 0.0);
+    let bent_n = normalize(mix(n, normalize(n - aniso_axis * (abs(aniso) * 0.35)), abs(aniso)));
+    let refl = reflect(-v, bent_n);
     let prefiltered = sample_hdri_specular(env_id, refl, rough);
     let env_scale = 1.0 - 0.45 * rough;
     let env_bias = 0.04 * (1.0 - rough) * (1.0 - rough);
-    let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metal);
+    let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metal) * (1.0 - trans_w);
     let hemi_ao = 0.65 + 0.35 * (0.5 + 0.5 * n.z);
     let ibl_diff = kd_ibl * irradiance * albedo;
     let ibl_spec = prefiltered * (f_ibl * env_scale + vec3<f32>(env_bias));
-    let hdr = direct + (ibl_diff + ibl_spec) * hemi_ao;
+
+    let f_cc_ibl = fresnel_schlick_roughness(n_dot_v, vec3<f32>(0.04), cc_r).x * cc_w;
+    let refl_cc = reflect(-v, n);
+    let prefiltered_cc = sample_hdri_specular(env_id, refl_cc, cc_r);
+    let ibl_cc = prefiltered_cc
+        * (f_cc_ibl * (1.0 - 0.45 * cc_r) + 0.04 * (1.0 - cc_r) * (1.0 - cc_r) * cc_w);
+    let hdr = direct + ((1.0 - f_cc_ibl) * (ibl_diff + ibl_spec) + ibl_cc) * hemi_ao;
     return aces_tonemap(hdr);
 }
 
@@ -373,8 +481,16 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
 
     let style = lookup_body_style(in.ids.x);
     let body_flags = style.body_meta.y;
-    let diff_tag = style.body_meta.z;
+    let diff_aniso = style.body_meta.z;
+    let diff_tag = diff_aniso & 0xFFFFu;
+    let aniso_bits = (diff_aniso >> 16u) & 0xFFFFu;
+    let aniso_signed = select(f32(aniso_bits), f32(aniso_bits) - 65536.0, aniso_bits >= 32768u);
+    let anisotropy = clamp(aniso_signed / 32767.0, -0.95, 0.95);
     let pbr_packed = style.body_meta.w;
+    let ior = select(1.5, style.pbr_ext.x, style.pbr_ext.x > 1.0);
+    let transmission = clamp(style.pbr_ext.y, 0.0, 1.0);
+    let clearcoat = clamp(style.pbr_ext.z, 0.0, 1.0);
+    let clearcoat_roughness = clamp(style.pbr_ext.w, 0.04, 1.0);
     let flags = frame.render_params.z;
 
     let exclude_fastener = ((flags & 16u) != 0u) && ((body_flags & 4u) != 0u);
@@ -477,8 +593,28 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
         let shade = clamp(0.42 + 0.22 * hemi + 0.48 * n_dot_l + 0.14 * n_dot_fill, 0.38, 1.08);
         rgb = clamp(cmap * shade, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (mode == 6u) {
-        // Cook-Torrance GGX PBR with procedural Studio HDRI IBL and ACES tone mapping.
-        rgb = eval_cook_torrance_pbr(rgb, metallic, roughness, n, v_dir, key_dir, env_id);
+        // Cook-Torrance GGX PBR with procedural Studio HDRI IBL, clearcoat, anisotropy, IOR Fresnel,
+        // transmission blending, and ACES tone mapping.
+        rgb = eval_cook_torrance_pbr(
+            rgb,
+            metallic,
+            roughness,
+            ior,
+            transmission,
+            clearcoat,
+            clearcoat_roughness,
+            anisotropy,
+            n,
+            v_dir,
+            key_dir,
+            env_id,
+        );
+        let trans_eff = (1.0 - metallic) * transmission;
+        if (trans_eff > 0.01) {
+            let f0_d = dielectric_f0(ior);
+            let fresnel_v = f0_d + (1.0 - f0_d) * pow(1.0 - max(dot(n, v_dir), 0.0), 5.0);
+            alpha = alpha * clamp(1.0 - trans_eff * (1.0 - max(fresnel_v, 0.14)), 0.14, 1.0);
+        }
     } else {
         // Matte dual-lobe PBR with hemisphere AO.
         let hemi = 0.5 + 0.5 * n.z;

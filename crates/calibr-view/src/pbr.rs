@@ -356,7 +356,143 @@ pub fn smith_geometry_ggx(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
     (gv * gl).clamp(0.0, 1.0)
 }
 
-/// Evaluates the direct Cook-Torrance GGX + Lambertian BRDF `f(v, l)` (without light radiance).
+#[inline]
+fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn orthonormal_basis_u_f32(n: [f32; 3]) -> [f32; 3] {
+    let seed = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    normalize3_f32(cross3_f32(seed, n))
+}
+
+/// Extended physically based BSDF parameters matching [`crate::scene::DisplayMaterial`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrBsdfParams {
+    /// Metallic factor in `[0.0, 1.0]`.
+    pub metallic: f32,
+    /// Perceptual roughness in `[0.04, 1.0]`.
+    pub roughness: f32,
+    /// Dielectric index of refraction (`> 1.0`, default `1.5`).
+    pub ior: f32,
+    /// Dielectric transmission factor in `[0.0, 1.0]`.
+    pub transmission: f32,
+    /// Clearcoat top-layer weight in `[0.0, 1.0]`.
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat layer in `[0.04, 1.0]`.
+    pub clearcoat_roughness: f32,
+    /// Surface specular anisotropy in `[-0.95, 0.95]`.
+    pub anisotropy: f32,
+}
+
+impl Default for PbrBsdfParams {
+    fn default() -> Self {
+        Self {
+            metallic: 0.0,
+            roughness: 0.5,
+            ior: 1.5,
+            transmission: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            anisotropy: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn dielectric_f0_scalar(ior: f32) -> f32 {
+    let eta = if ior.is_finite() && ior > 1.0 {
+        ior
+    } else {
+        1.5
+    };
+    let r = (eta - 1.0) / (eta + 1.0);
+    r * r
+}
+
+#[inline]
+fn ggx_aniso_alphas(roughness: f32, anisotropy: f32) -> (f32, f32) {
+    let r = if roughness.is_finite() {
+        roughness.clamp(0.04, 1.0)
+    } else {
+        0.5
+    };
+    let alpha = (r * r).clamp(0.0016, 1.0);
+    let aniso = if anisotropy.is_finite() {
+        anisotropy.clamp(-0.95, 0.95)
+    } else {
+        0.0
+    };
+    let aspect = (1.0 - 0.9 * aniso.abs()).max(0.01).sqrt().max(0.1);
+    let a_big = (alpha / aspect).clamp(0.001, 1.0);
+    let a_small = (alpha * aspect).clamp(0.001, 1.0);
+    if aniso >= 0.0 {
+        (a_big, a_small)
+    } else {
+        (a_small, a_big)
+    }
+}
+
+#[inline]
+fn ggx_aniso_distribution(
+    n: [f32; 3],
+    t_u: [f32; 3],
+    t_v: [f32; 3],
+    h: [f32; 3],
+    ax: f32,
+    ay: f32,
+) -> f32 {
+    let ndh = dot3_f32(n, h).max(0.0);
+    let hu = dot3_f32(h, t_u);
+    let hv = dot3_f32(h, t_v);
+    let d_term = (hu * hu) / (ax * ax).max(1e-6) + (hv * hv) / (ay * ay).max(1e-6) + ndh * ndh;
+    let denom = (PI * ax * ay * d_term * d_term).max(1e-12);
+    (1.0 / denom).max(0.0)
+}
+
+#[inline]
+fn smith_lambda_aniso(
+    w: [f32; 3],
+    t_u: [f32; 3],
+    t_v: [f32; 3],
+    n: [f32; 3],
+    ax: f32,
+    ay: f32,
+) -> f32 {
+    let wz = dot3_f32(w, n).max(1e-4);
+    let wx = dot3_f32(w, t_u);
+    let wy = dot3_f32(w, t_v);
+    let rx = (ax * wx) / wz;
+    let ry = (ay * wy) / wz;
+    0.5 * ((1.0 + rx * rx + ry * ry).sqrt() - 1.0)
+}
+
+#[inline]
+fn smith_geometry_aniso(
+    n: [f32; 3],
+    t_u: [f32; 3],
+    t_v: [f32; 3],
+    v: [f32; 3],
+    l: [f32; 3],
+    ax: f32,
+    ay: f32,
+) -> f32 {
+    let lv = smith_lambda_aniso(v, t_u, t_v, n, ax, ay);
+    let ll = smith_lambda_aniso(l, t_u, t_v, n, ax, ay);
+    (1.0 / (1.0 + lv + ll).max(1e-4)).clamp(0.0, 1.0)
+}
+
+/// Evaluates the direct Cook-Torrance GGX + Lambertian BRDF `f(v, l)` (without light radiance)
+/// using default `ior = 1.5`, `transmission = 0.0`, `clearcoat = 0.0`, and `anisotropy = 0.0`.
 ///
 /// Returns `[0.0, 0.0, 0.0]` when the light or view direction lies below the surface hemisphere.
 #[must_use]
@@ -364,6 +500,30 @@ pub fn eval_cook_torrance_brdf(
     albedo: [f32; 3],
     metallic: f32,
     roughness: f32,
+    normal: [f32; 3],
+    view_dir: [f32; 3],
+    light_dir: [f32; 3],
+) -> [f32; 3] {
+    eval_cook_torrance_brdf_ext(
+        albedo,
+        PbrBsdfParams {
+            metallic,
+            roughness,
+            ..PbrBsdfParams::default()
+        },
+        normal,
+        view_dir,
+        light_dir,
+    )
+}
+
+/// Evaluates the full 8-parameter direct Cook-Torrance anisotropic GGX + clearcoat + transmission BRDF.
+///
+/// Returns `[0.0, 0.0, 0.0]` when the light or view direction lies below the surface hemisphere.
+#[must_use]
+pub fn eval_cook_torrance_brdf_ext(
+    albedo: [f32; 3],
+    params: PbrBsdfParams,
     normal: [f32; 3],
     view_dir: [f32; 3],
     light_dir: [f32; 3],
@@ -382,32 +542,45 @@ pub fn eval_cook_torrance_brdf(
         albedo[1].clamp(0.0, 1.0),
         albedo[2].clamp(0.0, 1.0),
     ];
-    let metal = metallic.clamp(0.0, 1.0);
-    let rough = roughness.clamp(0.04, 1.0);
+    let metal = params.metallic.clamp(0.0, 1.0);
+    let rough = params.roughness.clamp(0.04, 1.0);
+    let trans_w = (1.0 - metal) * params.transmission.clamp(0.0, 1.0);
+    let cc_w = params.clearcoat.clamp(0.0, 1.0);
+    let cc_r = params.clearcoat_roughness.clamp(0.04, 1.0);
 
     let h = normalize3_f32([v[0] + l[0], v[1] + l[1], v[2] + l[2]]);
     let n_dot_h = dot3_f32(n, h).max(0.0);
     let h_dot_v = dot3_f32(h, v).clamp(0.0, 1.0);
 
+    let f0_d = dielectric_f0_scalar(params.ior);
     let f0 = [
-        0.04 + (alb[0] - 0.04) * metal,
-        0.04 + (alb[1] - 0.04) * metal,
-        0.04 + (alb[2] - 0.04) * metal,
+        f0_d + (alb[0] - f0_d) * metal,
+        f0_d + (alb[1] - f0_d) * metal,
+        f0_d + (alb[2] - f0_d) * metal,
     ];
     let f = fresnel_schlick(h_dot_v, f0);
-    let d = ggx_distribution(n_dot_h, rough);
-    let g = smith_geometry_ggx(n_dot_v, n_dot_l, rough);
+    let t_u = orthonormal_basis_u_f32(n);
+    let t_v = normalize3_f32(cross3_f32(n, t_u));
+    let (ax, ay) = ggx_aniso_alphas(rough, params.anisotropy);
+    let d = ggx_aniso_distribution(n, t_u, t_v, h, ax, ay);
+    let g = smith_geometry_aniso(n, t_u, t_v, v, l, ax, ay);
 
     let spec_denom = (4.0 * n_dot_v * n_dot_l).max(1e-4);
     let spec_scalar = (d * g) / spec_denom;
     let inv_pi = 1.0 / PI;
 
+    let f_cc = fresnel_schlick(h_dot_v, [0.04, 0.04, 0.04])[0];
+    let d_cc = ggx_distribution(n_dot_h, cc_r);
+    let g_cc = smith_geometry_ggx(n_dot_v, n_dot_l, cc_r);
+    let spec_cc = cc_w * f_cc * ((d_cc * g_cc) / spec_denom);
+    let cc_atten = 1.0 - cc_w * f_cc;
+
     let mut out = [0.0_f32; 3];
     for c in 0..3 {
-        let kd = (1.0 - f[c]) * (1.0 - metal);
+        let kd = (1.0 - f[c]) * (1.0 - metal) * (1.0 - trans_w);
         let diff = kd * alb[c] * inv_pi;
         let spec = f[c] * spec_scalar;
-        out[c] = (diff + spec).max(0.0);
+        out[c] = (cc_atten * (diff + spec) + spec_cc).max(0.0);
     }
     out
 }
@@ -428,6 +601,38 @@ pub fn eval_cook_torrance_pbr(
     env: HdriEnvironment,
     ao: f32,
 ) -> [f32; 3] {
+    eval_cook_torrance_pbr_ext(
+        albedo,
+        PbrBsdfParams {
+            metallic,
+            roughness,
+            ..PbrBsdfParams::default()
+        },
+        normal,
+        view_dir,
+        light_dir,
+        light_radiance,
+        env,
+        ao,
+    )
+}
+
+/// Evaluates full 8-parameter Cook-Torrance anisotropic GGX + clearcoat + IOR/transmission direct
+/// lighting plus procedural HDRI image-based lighting.
+///
+/// Output is linear HDR radiance ready for [`aces_tonemap`].
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn eval_cook_torrance_pbr_ext(
+    albedo: [f32; 3],
+    params: PbrBsdfParams,
+    normal: [f32; 3],
+    view_dir: [f32; 3],
+    light_dir: [f32; 3],
+    light_radiance: [f32; 3],
+    env: HdriEnvironment,
+    ao: f32,
+) -> [f32; 3] {
     let n = normalize3_f32(normal);
     let v = normalize3_f32(view_dir);
     let l = normalize3_f32(light_dir);
@@ -436,8 +641,16 @@ pub fn eval_cook_torrance_pbr(
         albedo[1].clamp(0.0, 1.0),
         albedo[2].clamp(0.0, 1.0),
     ];
-    let metal = metallic.clamp(0.0, 1.0);
-    let rough = roughness.clamp(0.04, 1.0);
+    let metal = params.metallic.clamp(0.0, 1.0);
+    let rough = params.roughness.clamp(0.04, 1.0);
+    let trans_w = (1.0 - metal) * params.transmission.clamp(0.0, 1.0);
+    let cc_w = params.clearcoat.clamp(0.0, 1.0);
+    let cc_r = params.clearcoat_roughness.clamp(0.04, 1.0);
+    let aniso = if params.anisotropy.is_finite() {
+        params.anisotropy.clamp(-0.95, 0.95)
+    } else {
+        0.0
+    };
     let ao_c = if ao.is_finite() {
         ao.clamp(0.0, 1.0)
     } else {
@@ -445,7 +658,7 @@ pub fn eval_cook_torrance_pbr(
     };
 
     let n_dot_l = dot3_f32(n, l).max(0.0);
-    let brdf = eval_cook_torrance_brdf(alb, metal, rough, n, v, l);
+    let brdf = eval_cook_torrance_brdf_ext(alb, params, n, v, l);
     let direct = [
         brdf[0] * light_radiance[0].max(0.0) * n_dot_l,
         brdf[1] * light_radiance[1].max(0.0) * n_dot_l,
@@ -454,26 +667,48 @@ pub fn eval_cook_torrance_pbr(
 
     // Procedural HDRI IBL diffuse + prefiltered specular with energy conservation.
     let n_dot_v = dot3_f32(n, v).clamp(0.0, 1.0);
+    let f0_d = dielectric_f0_scalar(params.ior);
     let f0 = [
-        0.04 + (alb[0] - 0.04) * metal,
-        0.04 + (alb[1] - 0.04) * metal,
-        0.04 + (alb[2] - 0.04) * metal,
+        f0_d + (alb[0] - f0_d) * metal,
+        f0_d + (alb[1] - f0_d) * metal,
+        f0_d + (alb[2] - f0_d) * metal,
     ];
     let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, rough);
     let irradiance = sample_hdri_irradiance(env, n);
-    let refl = reflect_f32([-v[0], -v[1], -v[2]], n);
+    let t_u = orthonormal_basis_u_f32(n);
+    let t_v = normalize3_f32(cross3_f32(n, t_u));
+    let aniso_axis = if aniso >= 0.0 { t_u } else { t_v };
+    let aniso_abs = aniso.abs();
+    let bent_raw = normalize3_f32([
+        n[0] - aniso_axis[0] * (aniso_abs * 0.35),
+        n[1] - aniso_axis[1] * (aniso_abs * 0.35),
+        n[2] - aniso_axis[2] * (aniso_abs * 0.35),
+    ]);
+    let bent_n = normalize3_f32([
+        n[0] * (1.0 - aniso_abs) + bent_raw[0] * aniso_abs,
+        n[1] * (1.0 - aniso_abs) + bent_raw[1] * aniso_abs,
+        n[2] * (1.0 - aniso_abs) + bent_raw[2] * aniso_abs,
+    ]);
+    let refl = reflect_f32([-v[0], -v[1], -v[2]], bent_n);
     let prefiltered = sample_hdri_specular(env, refl, rough);
 
     // Analytic BRDF split-sum approximation (Lazarov / Karis polynomial).
     let env_scale = 1.0 - 0.45 * rough;
     let env_bias = 0.04 * (1.0 - rough).powi(2);
 
+    let f_cc_ibl = fresnel_schlick_roughness(n_dot_v, [0.04, 0.04, 0.04], cc_r)[0] * cc_w;
+    let refl_cc = reflect_f32([-v[0], -v[1], -v[2]], n);
+    let prefiltered_cc = sample_hdri_specular(env, refl_cc, cc_r);
+    let cc_scale = f_cc_ibl * (1.0 - 0.45 * cc_r) + 0.04 * (1.0 - cc_r).powi(2) * cc_w;
+
     let mut hdr = [0.0_f32; 3];
     for c in 0..3 {
-        let kd = (1.0 - f_ibl[c]) * (1.0 - metal);
+        let kd = (1.0 - f_ibl[c]) * (1.0 - metal) * (1.0 - trans_w);
         let ibl_diff = kd * irradiance[c] * alb[c];
         let ibl_spec = prefiltered[c] * (f_ibl[c] * env_scale + env_bias);
-        hdr[c] = (direct[c] + (ibl_diff + ibl_spec) * ao_c).max(0.0);
+        let ibl_cc = prefiltered_cc[c] * cc_scale;
+        let ibl_total = (1.0 - f_cc_ibl) * (ibl_diff + ibl_spec) + ibl_cc;
+        hdr[c] = (direct[c] + ibl_total * ao_c).max(0.0);
     }
     hdr
 }
@@ -752,5 +987,106 @@ mod tests {
         let far_att = ground_plane_shadow_attenuation([200.0, 200.0, 0.0], 0.0, key, bounds);
         assert!(center_att < 0.7);
         assert!((far_att - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pbr_bsdf_eval_responds_to_ior_clearcoat_transmission_and_anisotropy() {
+        let n = [0.0, 0.0, 1.0];
+        let v = normalize3_f32([0.65, 0.15, 0.74]);
+        let l = normalize3_f32([0.55, 0.12, 0.82]);
+        let albedo = [0.7, 0.2, 0.15];
+
+        let base = PbrBsdfParams {
+            metallic: 0.0,
+            roughness: 0.35,
+            ior: 1.5,
+            transmission: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
+            anisotropy: 0.0,
+        };
+        let high_ior = PbrBsdfParams { ior: 2.4, ..base };
+        let with_coat = PbrBsdfParams {
+            clearcoat: 1.0,
+            clearcoat_roughness: 0.04,
+            ..base
+        };
+        let with_trans = PbrBsdfParams {
+            transmission: 0.95,
+            ..base
+        };
+        let metal_iso = PbrBsdfParams {
+            metallic: 1.0,
+            roughness: 0.35,
+            anisotropy: 0.0,
+            ..base
+        };
+        let metal_aniso = PbrBsdfParams {
+            anisotropy: 0.85,
+            ..metal_iso
+        };
+
+        let r_base = eval_cook_torrance_pbr_ext(
+            albedo,
+            base,
+            n,
+            v,
+            l,
+            [2.5, 2.5, 2.5],
+            HdriEnvironment::StudioSoftbox,
+            1.0,
+        );
+        let r_ior = eval_cook_torrance_pbr_ext(
+            albedo,
+            high_ior,
+            n,
+            v,
+            l,
+            [2.5, 2.5, 2.5],
+            HdriEnvironment::StudioSoftbox,
+            1.0,
+        );
+        let r_coat = eval_cook_torrance_pbr_ext(
+            albedo,
+            with_coat,
+            n,
+            v,
+            l,
+            [2.5, 2.5, 2.5],
+            HdriEnvironment::StudioSoftbox,
+            1.0,
+        );
+        let r_trans = eval_cook_torrance_pbr_ext(
+            albedo,
+            with_trans,
+            n,
+            v,
+            l,
+            [2.5, 2.5, 2.5],
+            HdriEnvironment::StudioSoftbox,
+            1.0,
+        );
+        let r_iso = eval_cook_torrance_brdf_ext(albedo, metal_iso, n, v, l);
+        let r_aniso = eval_cook_torrance_brdf_ext(albedo, metal_aniso, n, v, l);
+
+        for rgb in [r_base, r_ior, r_coat, r_trans, r_iso, r_aniso] {
+            assert!(rgb.iter().all(|c| c.is_finite() && *c >= 0.0));
+        }
+        assert!(
+            (r_ior[0] - r_base[0]).abs() > 1e-3,
+            "IOR must modulate dielectric Fresnel F0"
+        );
+        assert!(
+            (r_coat[1] - r_base[1]).abs() > 1e-3,
+            "clearcoat must modulate specular response"
+        );
+        assert!(
+            r_trans[0] < r_base[0] - 1e-2,
+            "transmission must attenuate opaque diffuse reflection"
+        );
+        assert!(
+            (r_aniso[0] - r_iso[0]).abs() > 1e-3,
+            "anisotropy must modulate directional GGX specular"
+        );
     }
 }

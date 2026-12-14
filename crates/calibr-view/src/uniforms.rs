@@ -40,17 +40,20 @@ pub const BODY_FLAG_HAS_SCALARS: u32 = 1 << 4;
 /// Sentinel value encoding `None` for body/face IDs inside `hover_select_ids`.
 pub const NO_ENTITY_ID: u32 = u32::MAX;
 
-/// Per-body GPU material and selection record stored in the shader storage buffer (`32` bytes).
+/// Per-body GPU material and selection record stored in the shader storage buffer (`48` bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuBodyStyle {
     /// Body base albedo and opacity `[r, g, b, opacity]`.
     pub base_color: [f32; 4],
-    /// Packed metadata `[body_id, body_flags, diff_tag, pbr_packed_unorm16]`.
+    /// Packed metadata `[body_id, body_flags, diff_tag_and_aniso, pbr_packed_unorm16]`.
     pub meta: [u32; 4],
+    /// Extended BSDF parameters `[ior, transmission, clearcoat, clearcoat_roughness]`.
+    pub pbr_ext: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<GpuBodyStyle>() == 32);
+const _: () = assert!(std::mem::size_of::<GpuBodyStyle>() == 48);
+const _: () = assert!(std::mem::align_of::<GpuBodyStyle>() == 4);
 
 impl GpuBodyStyle {
     /// Packs `(metallic, roughness)` into a `u32` compatible with WGSL `unpack2x16unorm`.
@@ -60,6 +63,53 @@ impl GpuBodyStyle {
         let m = (metallic.clamp(0.0, 1.0) * 65535.0).round() as u32;
         let r = (roughness.clamp(0.04, 1.0) * 65535.0).round() as u32;
         (m & 0xFFFF) | ((r & 0xFFFF) << 16)
+    }
+
+    /// Packs `(diff_tag, anisotropy)` into `meta[2]` with `diff_tag` in bits `0..16` and
+    /// signed 16-bit quantized `anisotropy` in bits `16..32`.
+    #[inline]
+    #[must_use]
+    pub fn pack_diff_and_aniso_u32(diff_tag: u32, anisotropy: f32) -> u32 {
+        let a = if anisotropy.is_finite() {
+            anisotropy.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = (a * 32767.0).round() as i32;
+        let q_u16 = (q.clamp(-32767, 32767) as i16) as u16;
+        (diff_tag & 0xFFFF) | (u32::from(q_u16) << 16)
+    }
+
+    /// Packs extended BSDF parameters `[ior, transmission, clearcoat, clearcoat_roughness]`.
+    #[inline]
+    #[must_use]
+    pub fn pack_pbr_ext(
+        ior: f32,
+        transmission: f32,
+        clearcoat: f32,
+        clearcoat_roughness: f32,
+    ) -> [f32; 4] {
+        let safe_ior = if ior.is_finite() && ior > 1.0 {
+            ior
+        } else {
+            1.5
+        };
+        let safe_trans = if transmission.is_finite() {
+            transmission.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let safe_cc = if clearcoat.is_finite() {
+            clearcoat.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let safe_ccr = if clearcoat_roughness.is_finite() {
+            clearcoat_roughness.clamp(0.02, 1.0)
+        } else {
+            0.1
+        };
+        [safe_ior, safe_trans, safe_cc, safe_ccr]
     }
 }
 
@@ -504,5 +554,35 @@ mod tests {
         assert_eq!(uniforms.render_params[1], 1);
         assert_eq!(uniforms.hover_select_ids, [NO_ENTITY_ID; 4]);
         Ok(())
+    }
+
+    #[test]
+    fn gpu_body_style_size_alignment_and_bsdf_packing() {
+        assert_eq!(std::mem::size_of::<GpuBodyStyle>(), 48);
+        assert_eq!(std::mem::align_of::<GpuBodyStyle>(), 4);
+
+        let diff_aniso = GpuBodyStyle::pack_diff_and_aniso_u32(2, -0.75);
+        assert_eq!(diff_aniso & 0xFFFF, 2);
+        let raw_aniso = ((diff_aniso >> 16) & 0xFFFF) as u16 as i16;
+        let unpacked_aniso = f32::from(raw_aniso) / 32767.0;
+        assert!((unpacked_aniso + 0.75).abs() < 1e-3);
+
+        let ext = GpuBodyStyle::pack_pbr_ext(1.52, 0.95, 0.85, 0.04);
+        assert!((ext[0] - 1.52).abs() < 1e-6);
+        assert!((ext[1] - 0.95).abs() < 1e-6);
+        assert!((ext[2] - 0.85).abs() < 1e-6);
+        assert!((ext[3] - 0.04).abs() < 1e-6);
+
+        let style = GpuBodyStyle {
+            base_color: [0.2, 0.4, 0.8, 1.0],
+            meta: [
+                7,
+                BODY_FLAG_SELECTED,
+                diff_aniso,
+                GpuBodyStyle::pack_pbr_u32(0.8, 0.25),
+            ],
+            pbr_ext: ext,
+        };
+        assert_eq!(bytemuck::bytes_of(&style).len(), 48);
     }
 }

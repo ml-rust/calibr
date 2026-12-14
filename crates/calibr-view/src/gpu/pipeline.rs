@@ -58,7 +58,7 @@ pub const MAX_UNIFORM_BODIES: usize = 256;
 /// uniform fallback path (packed as `MAX_UNIFORM_SELECTED_FACES / 2` `vec4<u32>` entries).
 pub const MAX_UNIFORM_SELECTED_FACES: usize = 256;
 
-/// Byte size of the uniform fallback body-style block (`16 + 256 * 32 = 8208` bytes, `<= 16 KiB`).
+/// Byte size of the uniform fallback body-style block (`16 + 256 * 48 = 12304` bytes, `<= 16 KiB`).
 const BODY_STYLE_UNIFORM_BLOCK_BYTES: u64 =
     16 + (MAX_UNIFORM_BODIES as u64) * (std::mem::size_of::<GpuBodyStyle>() as u64);
 
@@ -100,7 +100,7 @@ fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
             return body_styles[i];
         }
     }
-    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u));
+    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u), vec4<f32>(1.5, 0.0, 0.0, 0.1));
 }
 
 fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
@@ -125,7 +125,7 @@ fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
             return body_styles_ubo.styles[i];
         }
     }
-    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u));
+    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u), vec4<f32>(1.5, 0.0, 0.0, 0.1));
 }
 
 fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
@@ -307,7 +307,14 @@ pub fn partition_visible_bodies(scene: &CadScene) -> (Vec<BodyId>, Vec<BodyId>) 
         }
         let xray_sel =
             scene.selection.xray_selected && scene.selection.selected_bodies.contains(&body_id);
-        if body.material.opacity < 0.99 || xray_sel || body.diff_highlight != DiffHighlight::None {
+        let transmissive_pbr = scene.shading == ShadingMode::RealisticPbr
+            && body.material.transmission > 0.01
+            && body.material.metallic < 0.99;
+        if body.material.opacity < 0.99
+            || transmissive_pbr
+            || xray_sel
+            || body.diff_highlight != DiffHighlight::None
+        {
             let center = body_aabb_center(body);
             let d = sub3(center, scene.camera.eye);
             let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -380,22 +387,31 @@ fn pack_body_styles(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<GpuBo
                 )
             }
         };
+        let diff_aniso = GpuBodyStyle::pack_diff_and_aniso_u32(diff_u32, body.material.anisotropy);
         let pbr_packed =
             GpuBodyStyle::pack_pbr_u32(body.material.metallic, body.material.roughness);
+        let pbr_ext = GpuBodyStyle::pack_pbr_ext(
+            body.material.ior,
+            body.material.transmission,
+            body.material.clearcoat,
+            body.material.clearcoat_roughness,
+        );
         styles.push(GpuBodyStyle {
             base_color,
             meta: [
                 u32::try_from(body_id.0).unwrap_or(NO_ENTITY_ID),
                 body_flags,
-                diff_u32,
+                diff_aniso,
                 pbr_packed,
             ],
+            pbr_ext,
         });
     }
     if styles.is_empty() {
         styles.push(GpuBodyStyle {
             base_color: [0.76, 0.78, 0.81, 1.0],
             meta: [NO_ENTITY_ID, 0, 0, GpuBodyStyle::pack_pbr_u32(0.85, 0.32)],
+            pbr_ext: GpuBodyStyle::pack_pbr_ext(1.5, 0.0, 0.0, 0.1),
         });
     }
     styles
@@ -2476,7 +2492,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuOverlayVertex2d>(), 28);
 
         assert_eq!(std::mem::size_of::<FrameUniforms>(), 256);
-        assert_eq!(std::mem::size_of::<GpuBodyStyle>(), 32);
+        assert_eq!(std::mem::size_of::<GpuBodyStyle>(), 48);
         assert_eq!(std::mem::size_of::<GpuSelectedFace>(), 8);
         assert_eq!(std::mem::size_of::<GridUniforms>(), 128);
         assert_eq!(std::mem::size_of::<GroundShadowUniforms>(), 64);
@@ -2709,6 +2725,50 @@ mod tests {
         }
         let (opaque_after, _) = partition_visible_bodies(&scene);
         assert!(opaque_after.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pack_body_styles_encodes_all_eight_bsdf_params_and_routes_transmission()
+    -> Result<(), ViewError> {
+        let mut model = cadr::brep::BrepModel::new();
+        let solid = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let mut scene = CadScene::new();
+        scene.shading = ShadingMode::RealisticPbr;
+        let mat = DisplayMaterial {
+            base_rgb: [0.9, 0.2, 0.1],
+            metallic: 0.0,
+            roughness: 0.15,
+            opacity: 1.0,
+            ior: 1.52,
+            transmission: 0.9,
+            clearcoat: 0.85,
+            clearcoat_roughness: 0.05,
+            anisotropy: 0.6,
+        };
+        scene.add_solid(
+            BodyId(1),
+            "GlassCoat",
+            &model,
+            solid,
+            TessellationLod::Fine,
+            mat,
+        )?;
+
+        let styles = pack_body_styles(&scene, None);
+        assert_eq!(styles.len(), 1);
+        let s = styles[0];
+        assert_eq!(s.base_color, [0.9, 0.2, 0.1, 1.0]);
+        assert!((s.pbr_ext[0] - 1.52).abs() < 1e-6);
+        assert!((s.pbr_ext[1] - 0.9).abs() < 1e-6);
+        assert!((s.pbr_ext[2] - 0.85).abs() < 1e-6);
+        assert!((s.pbr_ext[3] - 0.05).abs() < 1e-6);
+        let aniso_i16 = ((s.meta[2] >> 16) & 0xFFFF) as u16 as i16;
+        assert!((f32::from(aniso_i16) / 32767.0 - 0.6).abs() < 1e-3);
+
+        let (opaque, translucent) = partition_visible_bodies(&scene);
+        assert!(opaque.is_empty());
+        assert_eq!(translucent, vec![BodyId(1)]);
         Ok(())
     }
 }

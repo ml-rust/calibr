@@ -14,7 +14,8 @@ use crate::camera::{
 use crate::error::ViewError;
 use crate::overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
 use crate::pbr::{
-    aces_tonemap, apply_screen_space_ao, eval_cook_torrance_pbr, ground_plane_shadow_attenuation,
+    PbrBsdfParams, aces_tonemap, apply_screen_space_ao, eval_cook_torrance_pbr_ext,
+    ground_plane_shadow_attenuation,
 };
 use crate::scene::{
     CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingBalloon, DrawingBomTable,
@@ -661,7 +662,11 @@ fn body_is_translucent(scene: &CadScene, body: &SceneBody) -> bool {
                 .selected_faces
                 .iter()
                 .any(|&(bid, _)| bid == body.id));
+    let transmissive_pbr = scene.shading == ShadingMode::RealisticPbr
+        && body.material.transmission > 0.01
+        && body.material.metallic < 0.99;
     body.material.opacity < 0.99
+        || transmissive_pbr
         || body.diff_tag == DiffTag::Removed
         || body.diff_highlight != DiffHighlight::None
         || is_selected_xray
@@ -1070,6 +1075,22 @@ fn rasterize_screen_tri(
                             0.42
                         } else if ctx.body.material.opacity < 0.99 {
                             ctx.body.material.opacity
+                        } else if ctx.scene.shading == ShadingMode::RealisticPbr
+                            && ctx.body.material.transmission > 0.01
+                            && ctx.body.material.metallic < 0.99
+                        {
+                            let trans_eff = (1.0 - ctx.body.material.metallic.clamp(0.0, 1.0))
+                                * ctx.body.material.transmission.clamp(0.0, 1.0);
+                            let eta = if ctx.body.material.ior > 1.0 {
+                                ctx.body.material.ior
+                            } else {
+                                1.5
+                            };
+                            let r0 = (eta - 1.0) / (eta + 1.0);
+                            let f0_d = r0 * r0;
+                            let ndv = dot3(n, view_dir).clamp(0.0, 1.0) as f32;
+                            let fresnel_v = f0_d + (1.0 - f0_d) * (1.0 - ndv).powi(5);
+                            (1.0 - trans_eff * (1.0 - fresnel_v.max(0.14))).clamp(0.14, 1.0)
                         } else {
                             0.34
                         }
@@ -1292,10 +1313,17 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
                 ctx.key_dir[2] as f32,
             ];
             let hemi_ao = (0.65 + 0.35 * (0.5 + 0.5 * n_f32[2])).clamp(0.0, 1.0);
-            let hdr = eval_cook_torrance_pbr(
+            let hdr = eval_cook_torrance_pbr_ext(
                 albedo,
-                ctx.body.material.metallic,
-                ctx.body.material.roughness,
+                PbrBsdfParams {
+                    metallic: ctx.body.material.metallic,
+                    roughness: ctx.body.material.roughness,
+                    ior: ctx.body.material.ior,
+                    transmission: ctx.body.material.transmission,
+                    clearcoat: ctx.body.material.clearcoat,
+                    clearcoat_roughness: ctx.body.material.clearcoat_roughness,
+                    anisotropy: ctx.body.material.anisotropy,
+                },
                 n_f32,
                 v_f32,
                 l_f32,

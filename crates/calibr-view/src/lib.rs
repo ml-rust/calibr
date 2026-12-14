@@ -48,10 +48,11 @@ pub use overlay::{
 };
 pub use pathtrace::{PathTraceConfig, PathTraceEnv, ProgressivePathTracer, dielectric_f0};
 pub use pbr::{
-    HdriEnvironment, aces_tonemap, aces_tonemap_channel, apply_screen_space_ao,
-    eval_cook_torrance_brdf, eval_cook_torrance_pbr, fresnel_schlick, fresnel_schlick_roughness,
-    ggx_distribution, ground_plane_shadow_attenuation, sample_hdri_irradiance,
-    sample_hdri_specular, smith_geometry_ggx,
+    HdriEnvironment, PbrBsdfParams, aces_tonemap, aces_tonemap_channel, apply_screen_space_ao,
+    eval_cook_torrance_brdf, eval_cook_torrance_brdf_ext, eval_cook_torrance_pbr,
+    eval_cook_torrance_pbr_ext, fresnel_schlick, fresnel_schlick_roughness, ggx_distribution,
+    ground_plane_shadow_attenuation, sample_hdri_irradiance, sample_hdri_specular,
+    smith_geometry_ggx,
 };
 pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{

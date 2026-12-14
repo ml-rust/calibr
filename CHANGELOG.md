@@ -7,6 +7,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-14
+
+### Added
+
+- Simulation studies now support multi-body per-body materials, tie constraints, multi-item supports and loads, thermal convection, topology optimization, contact, bolt preload, and elasto-plastic analyses.
+- The Simulation Setup panel now organizes materials, supports, and loads in a unified collapsible tree with separate Setup and Results tabs and a searchable Material Library modal.
+- Part modeling adds surface continuity and open offsets, sheet-metal flanges, standard hole wizards, exact B-Rep face and edge measurement, feature renaming, and a Design Table modal for parameters.
+- Sketching adds horizontal, vertical, diameter, and driven dimensions, slot primitives, live drag solving, and a sketch-plane grid.
+- Assembly, Drawing, CAM, Motion, Render, and Ergonomics workbenches add BOM and mate management, hatching and markers, B-Rep machining feature extraction, live BSDF path-traced rendering, spine flexion controls, and build-volume and thin-wall preflight checks.
+- Studio automation adds a unified AXP host with strict capability schemas, lazy state snapshots, and trajectory video export up to 1440p60 AV1.
+
+### Changed
+
+- Simulation, video export, material library, and automation dependencies now require femr 0.6.2, vidr 0.1.3, matlr 0.3, and axp 0.7.0.
+- Viewport navigation defaults to right-mouse orbit and middle-mouse pan with consistent zoom and orbit directions.
+
+### Fixed
+
+- Tangential and grazing FEA load glyphs offset cleanly from solid faces instead of penetrating the mesh.
+- Sketch-plane grids stay restricted to the Sketch workspace, and modal backdrops block interaction with background panels.
+- Assembly overlap detection now probes degenerate topology without false negatives.
+
 ## [0.11.0] - 2026-12-11
 
 ### Added

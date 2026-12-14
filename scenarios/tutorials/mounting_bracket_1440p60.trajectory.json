@@ -3,10 +3,13 @@
   "id": "mounting_bracket_1440p60",
   "title": "Mounting Bracket 1440p60 Design & FEA Tutorial",
   "description": "Construct a parametric 6061-T6 L-shaped mounting bracket through UI sketches and feature builders, inspect it in 3D, mesh and solve linear static FEA, and generate a four-view HLR engineering drawing.",
-  "resolution": [2560, 1440],
+  "resolution": [
+    2560,
+    1440
+  ],
   "ui_scale": 2.0,
   "motion_fps": 60,
-  "pace_wpm": 140,
+  "pace_wpm": 130,
   "theme": "light",
   "steps": [
     {
@@ -19,7 +22,7 @@
         "offset_mm": 0.0
       },
       "target_semantic_id": "tool.create-sketch",
-      "duration_ms": 1800,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -37,11 +40,17 @@
       "narration": "Sketch an eighty by forty millimeter base rectangle.",
       "action": {
         "action": "sketch_draw_rect",
-        "min": [0.0, 0.0],
-        "max": [80.0, 40.0]
+        "min": [
+          0.0,
+          0.0
+        ],
+        "max": [
+          80.0,
+          40.0
+        ]
       },
       "target_semantic_id": "tool.rect",
-      "duration_ms": 2000,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -62,7 +71,7 @@
         "discard": false
       },
       "target_semantic_id": "tool.finish-sketch",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -83,7 +92,7 @@
         "kind": "extrude"
       },
       "target_semantic_id": "tool.extrude",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -105,7 +114,7 @@
         "value": "10"
       },
       "target_semantic_id": "feature.primary",
-      "duration_ms": 1800,
+      "duration_ms": 6500,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -125,7 +134,7 @@
         "action": "feature_builder_apply"
       },
       "target_semantic_id": "feature.apply",
-      "duration_ms": 2200,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -135,7 +144,10 @@
       "assert": {
         "workspace": "part",
         "body_count": 1,
-        "volume_mm3": [31900.0, 32100.0],
+        "volume_mm3": [
+          31900.0,
+          32100.0
+        ],
         "watertight": true
       }
     },
@@ -149,7 +161,7 @@
         "offset_mm": 10.0
       },
       "target_semantic_id": "tool.create-sketch",
-      "duration_ms": 1800,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -167,11 +179,17 @@
       "narration": "Draw a twelve by forty millimeter wall profile.",
       "action": {
         "action": "sketch_draw_rect",
-        "min": [0.0, 0.0],
-        "max": [12.0, 40.0]
+        "min": [
+          0.0,
+          0.0
+        ],
+        "max": [
+          12.0,
+          40.0
+        ]
       },
       "target_semantic_id": "tool.rect",
-      "duration_ms": 2000,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -192,7 +210,7 @@
         "discard": false
       },
       "target_semantic_id": "tool.finish-sketch",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -213,7 +231,7 @@
         "kind": "extrude"
       },
       "target_semantic_id": "tool.extrude",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -235,7 +253,7 @@
         "value": "50"
       },
       "target_semantic_id": "feature.primary",
-      "duration_ms": 1800,
+      "duration_ms": 6500,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -255,7 +273,7 @@
         "action": "feature_builder_apply"
       },
       "target_semantic_id": "feature.apply",
-      "duration_ms": 2200,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -265,7 +283,10 @@
       "assert": {
         "workspace": "part",
         "body_count": 1,
-        "volume_mm3": [55900.0, 56100.0],
+        "volume_mm3": [
+          55900.0,
+          56100.0
+        ],
         "watertight": true
       }
     },
@@ -279,7 +300,7 @@
         "offset_mm": 0.0
       },
       "target_semantic_id": "tool.create-sketch",
-      "duration_ms": 1800,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -297,11 +318,17 @@
       "narration": "Sketch the twenty by six millimeter slot profile.",
       "action": {
         "action": "sketch_draw_rect",
-        "min": [30.0, 2.0],
-        "max": [50.0, 8.0]
+        "min": [
+          30.0,
+          2.0
+        ],
+        "max": [
+          50.0,
+          8.0
+        ]
       },
       "target_semantic_id": "tool.rect",
-      "duration_ms": 2000,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -322,7 +349,7 @@
         "discard": false
       },
       "target_semantic_id": "tool.finish-sketch",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -343,7 +370,7 @@
         "kind": "cut"
       },
       "target_semantic_id": "tool.cut",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -365,7 +392,7 @@
         "value": "15"
       },
       "target_semantic_id": "feature.primary",
-      "duration_ms": 1800,
+      "duration_ms": 6500,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -385,7 +412,7 @@
         "action": "feature_builder_apply"
       },
       "target_semantic_id": "feature.apply",
-      "duration_ms": 2200,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -395,7 +422,10 @@
       "assert": {
         "workspace": "part",
         "body_count": 1,
-        "volume_mm3": [53800.0, 54600.0],
+        "volume_mm3": [
+          53800.0,
+          54600.0
+        ],
         "watertight": true
       }
     },
@@ -408,12 +438,24 @@
       },
       "target_semantic_id": "hud.fit",
       "camera": {
-        "eye": [-75.0, -100.0, 105.0],
-        "target": [38.0, 20.0, 25.0],
-        "up": [0.0, 0.0, 1.0],
+        "eye": [
+          -75.0,
+          -100.0,
+          105.0
+        ],
+        "target": [
+          38.0,
+          20.0,
+          25.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
         "fov_y": 40.0
       },
-      "duration_ms": 2800,
+      "duration_ms": 7000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -434,7 +476,7 @@
         "workspace": "simulation"
       },
       "target_semantic_id": "workspace.sim",
-      "duration_ms": 4200,
+      "duration_ms": 8000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -454,7 +496,7 @@
         "action": "sim_open_setup"
       },
       "target_semantic_id": "tool.fea",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -475,7 +517,7 @@
         "slug": "al_6061_t6"
       },
       "target_semantic_id": "sim.mat.al_6061_t6",
-      "duration_ms": 6000,
+      "duration_ms": 9500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -496,7 +538,7 @@
         "order": "tet4"
       },
       "target_semantic_id": "sim.order.tet4",
-      "duration_ms": 1800,
+      "duration_ms": 6000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -516,7 +558,7 @@
         "action": "sim_generate_mesh"
       },
       "target_semantic_id": "sim.mesh",
-      "duration_ms": 2000,
+      "duration_ms": 7000,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -538,12 +580,24 @@
       },
       "target_semantic_id": "sim.fixed_set",
       "camera": {
-        "eye": [165.0, -85.0, 80.0],
-        "target": [38.0, 20.0, 25.0],
-        "up": [0.0, 0.0, 1.0],
+        "eye": [
+          165.0,
+          -85.0,
+          80.0
+        ],
+        "target": [
+          38.0,
+          20.0,
+          25.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
         "fov_y": 40.0
       },
-      "duration_ms": 5000,
+      "duration_ms": 9000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -562,10 +616,14 @@
       "action": {
         "action": "sim_set_load",
         "face_set": "X-max",
-        "force_n": [0.0, 0.0, -1000.0]
+        "force_n": [
+          0.0,
+          0.0,
+          -1000.0
+        ]
       },
       "target_semantic_id": "sim.load_set",
-      "duration_ms": 5000,
+      "duration_ms": 9000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -585,7 +643,7 @@
         "action": "sim_run_fea"
       },
       "target_semantic_id": "sim.run_study",
-      "duration_ms": 2200,
+      "duration_ms": 7500,
       "motion": false,
       "transition": {
         "glide_ms": 450,
@@ -606,7 +664,7 @@
         "workspace": "drawing"
       },
       "target_semantic_id": "workspace.drawing",
-      "duration_ms": 4200,
+      "duration_ms": 7500,
       "motion": true,
       "transition": {
         "glide_ms": 450,

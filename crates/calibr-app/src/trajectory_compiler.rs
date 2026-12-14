@@ -3042,7 +3042,7 @@ mod tests {
         assert_eq!(traj.resolution, Some([2560, 1440]));
         assert_eq!(traj.ui_scale, Some(2.0));
         assert_eq!(traj.motion_fps, Some(60));
-        assert_eq!(traj.pace_wpm, Some(140));
+        assert_eq!(traj.pace_wpm, Some(130));
         assert_eq!(traj.theme.as_deref(), Some("light"));
         assert_eq!(traj.steps.len(), 28);
         assert!(
@@ -3141,8 +3141,8 @@ mod tests {
         }
         let total_ms = schedules.last().map_or(0, |s| s.end_ms());
         assert!(
-            (60_000..=140_000).contains(&total_ms),
-            "expected human-paced 1440p60 UI tutorial duration in [60s, 140s], got {total_ms} ms"
+            (185_000..=230_000).contains(&total_ms),
+            "expected natural human-paced 1440p60 UI tutorial duration in [185s, 230s], got {total_ms} ms"
         );
 
         let out_dir = std::env::temp_dir().join(format!(

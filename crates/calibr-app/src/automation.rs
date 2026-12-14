@@ -16,8 +16,9 @@ use calibr_axp::{
 use crate::components::tool_strip::{active_tool_groups, is_sketch_ribbon_gated};
 use crate::error::AppError;
 use crate::state::{
-    CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, StudioState,
-    TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, compute_layout, scale_chrome_px, shared_axp_tokio_rt,
+    CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, SimSetupState,
+    StudioState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout,
+    scale_chrome_px, shared_axp_tokio_rt,
 };
 
 /// Local AXP run-directory application slug used for manifest publication and discovery.
@@ -317,6 +318,23 @@ pub fn compute_ui_tree(
                 item_h,
             ),
         });
+        if in_workspace && state.open_popover_id.as_deref() == Some("topbar.workspace-switcher") {
+            let opt_h = 26.0_f32;
+            let opt_w = 168.0_f32;
+            let opt_x = switcher_x;
+            let mut opt_y = row1_h + 4.0;
+            for mode in WorkspaceMode::SWITCHER {
+                let opt_id = format!("workspace.{}", ui_semantic_slug(mode.label()));
+                elements.push(UiElementRect {
+                    id: opt_id.clone(),
+                    role: "option".to_owned(),
+                    enabled: true,
+                    visible: true,
+                    rect_physical: resolve_rect(&opt_id, opt_x, opt_y, opt_w, opt_h),
+                });
+                opt_y += opt_h + 2.0;
+            }
+        }
 
         let tabs = state.doc_tab_summaries();
         let tabs_x = 290.0;
@@ -482,7 +500,7 @@ pub fn compute_ui_tree(
         }
     }
 
-    // 4b. FeatureBuilder right-inspector Apply / Cancel controls
+    // 4b. FeatureBuilder right-inspector parameter + Apply / Cancel controls
     if matches!(state.inspector, InspectorPanel::FeatureBuilder(_)) {
         let fb_visible = in_workspace && !state.zen_mode;
         let insp_w = right_w;
@@ -493,6 +511,19 @@ pub fn compute_ui_tree(
         let cancel_w = 64.0_f32;
         let apply_x = (insp_x + insp_w - 16.0 - apply_w).max(insp_x + 8.0);
         let cancel_x = (apply_x - 6.0 - cancel_w).max(insp_x + 8.0);
+        elements.push(UiElementRect {
+            id: "feature.primary".to_owned(),
+            role: "textbox".to_owned(),
+            enabled: fb_visible,
+            visible: fb_visible,
+            rect_physical: resolve_rect(
+                "feature.primary",
+                insp_x + 76.0,
+                vp_y + 92.0,
+                (insp_w - 92.0).max(60.0),
+                24.0,
+            ),
+        });
         elements.push(UiElementRect {
             id: "feature.close".to_owned(),
             role: "button".to_owned(),
@@ -506,6 +537,225 @@ pub fn compute_ui_tree(
             enabled: fb_visible,
             visible: fb_visible,
             rect_physical: resolve_rect("feature.apply", apply_x, btn_y, apply_w, btn_h),
+        });
+    }
+
+    // 4c. 3D Datum-Plane Picker Bar controls (`sketch.pick_plane.*`)
+    if in_workspace
+        && !state.zen_mode
+        && state.workspace == WorkspaceMode::Sketch
+        && state.pending_sketch_plane_pick
+    {
+        let bar_w = 430.0_f32.min((vp_w - 24.0).max(200.0));
+        let bar_h = 36.0_f32;
+        let bar_x = vp_x + (vp_w - bar_w) * 0.5;
+        let bar_y = (vp_y + vp_h - 14.0 - bar_h).max(vp_y + 8.0);
+        let mut cursor_x = bar_x + 88.0;
+        for id in [
+            "sketch.pick_plane.xy",
+            "sketch.pick_plane.xz",
+            "sketch.pick_plane.yz",
+        ] {
+            elements.push(UiElementRect {
+                id: id.to_owned(),
+                role: "button".to_owned(),
+                enabled: true,
+                visible: true,
+                rect_physical: resolve_rect(id, cursor_x, bar_y + 5.0, 36.0, 26.0),
+            });
+            cursor_x += 40.0;
+        }
+        elements.push(UiElementRect {
+            id: "sketch.pick_plane.offset".to_owned(),
+            role: "textbox".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sketch.pick_plane.offset",
+                cursor_x + 4.0,
+                bar_y + 5.0,
+                110.0,
+                26.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "sketch.pick_plane.cancel".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sketch.pick_plane.cancel",
+                cursor_x + 120.0,
+                bar_y + 5.0,
+                62.0,
+                26.0,
+            ),
+        });
+    }
+
+    // 4d. SimSetup right-inspector controls (`sim.*`)
+    if in_workspace && !state.zen_mode && state.inspector == InspectorPanel::SimSetup {
+        let insp_w = right_w;
+        let insp_x = (win_w - insp_w).max(0.0);
+        let ctrl_x = insp_x + 76.0;
+        let ctrl_w = (insp_w - 92.0).max(60.0);
+        let half_w = ((ctrl_w - 4.0) * 0.5).max(28.0);
+        elements.push(UiElementRect {
+            id: "sim.material".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect("sim.material", ctrl_x, vp_y + 84.0, ctrl_w, 24.0),
+        });
+        elements.push(UiElementRect {
+            id: "sim.order.tet4".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect("sim.order.tet4", ctrl_x, vp_y + 114.0, half_w, 24.0),
+        });
+        elements.push(UiElementRect {
+            id: "sim.order.tet10".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sim.order.tet10",
+                ctrl_x + half_w + 4.0,
+                vp_y + 114.0,
+                half_w,
+                24.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "sim.fixed_set".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sim.fixed_set",
+                insp_x + 12.0,
+                vp_y + 240.0,
+                (insp_w - 24.0).max(60.0),
+                26.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "sim.load_set".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sim.load_set",
+                insp_x + 12.0,
+                vp_y + 340.0,
+                (insp_w - 24.0).max(60.0),
+                26.0,
+            ),
+        });
+        let action_y = (vp_y + vp_h - 140.0).max(vp_y + 400.0);
+        let action_w = ((insp_w - 30.0) * 0.5).max(48.0);
+        elements.push(UiElementRect {
+            id: "sim.mesh".to_owned(),
+            role: "button".to_owned(),
+            enabled: !state.sim_setup.is_solving,
+            visible: true,
+            rect_physical: resolve_rect("sim.mesh", insp_x + 12.0, action_y, action_w, 26.0),
+        });
+        elements.push(UiElementRect {
+            id: "sim.run_study".to_owned(),
+            role: "button".to_owned(),
+            enabled: !state.sim_setup.is_solving,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sim.run_study",
+                insp_x + 18.0 + action_w,
+                action_y,
+                action_w,
+                26.0,
+            ),
+        });
+    }
+
+    // 4e. Centered 2-Pane Material Library Modal (`sim.material.*`, `sim.mat.*`)
+    if in_workspace && state.material_library_modal.open {
+        let modal_w = 680.0_f32.min((vp_w * 0.92).max(320.0));
+        let modal_h = 460.0_f32.min((vp_h * 0.88).max(240.0));
+        let modal_x = vp_x + (vp_w - modal_w) * 0.5;
+        let modal_y = vp_y + (vp_h - modal_h) * 0.5;
+        elements.push(UiElementRect {
+            id: "sim.material.search".to_owned(),
+            role: "textbox".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sim.material.search",
+                modal_x + modal_w - 296.0,
+                modal_y + 10.0,
+                240.0,
+                26.0,
+            ),
+        });
+        let cat_y = modal_y + 52.0;
+        let mut cat_x = modal_x + 14.0;
+        for cat_slug in ["all", "metals", "polymers", "composites", "other"] {
+            let cat_id = format!("sim.material.cat.{cat_slug}");
+            elements.push(UiElementRect {
+                id: cat_id.clone(),
+                role: "tab".to_owned(),
+                enabled: true,
+                visible: true,
+                rect_physical: resolve_rect(&cat_id, cat_x, cat_y, 88.0, 24.0),
+            });
+            cat_x += 92.0;
+        }
+        let catalog = SimSetupState::material_catalog();
+        let filtered = SimSetupState::filter_material_catalog(
+            &catalog,
+            &state.material_library_modal.category,
+            &state.material_library_modal.search,
+        );
+        let list_w = (modal_w * 0.55 - 12.0).max(120.0);
+        let mut row_y = modal_y + 92.0;
+        let row_h = 28.0_f32;
+        let footer_y = modal_y + modal_h - 46.0;
+        for entry in filtered {
+            let row_id = format!("sim.mat.{}", entry.slug);
+            let row_visible = row_y + row_h <= footer_y;
+            elements.push(UiElementRect {
+                id: row_id.clone(),
+                role: "option".to_owned(),
+                enabled: true,
+                visible: row_visible,
+                rect_physical: resolve_rect(&row_id, modal_x + 8.0, row_y, list_w, row_h),
+            });
+            row_y += row_h + 2.0;
+        }
+        elements.push(UiElementRect {
+            id: "sim.material.cancel".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sim.material.cancel",
+                modal_x + modal_w - 208.0,
+                footer_y + 8.0,
+                74.0,
+                28.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "sim.material.apply".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "sim.material.apply",
+                modal_x + modal_w - 126.0,
+                footer_y + 8.0,
+                112.0,
+                28.0,
+            ),
         });
     }
 
@@ -807,6 +1057,7 @@ mod tests {
             "hud.projection",
             "hud.fit",
             "hud.iso",
+            "feature.primary",
             "feature.apply",
             "feature.close",
         ] {
@@ -824,6 +1075,76 @@ mod tests {
             !zen_tree.elements.iter().any(|e| e.id.starts_with("tool.")),
             "Row 2 toolbar buttons should not be emitted in Zen mode"
         );
+    }
+
+    #[test]
+    fn compute_ui_tree_emits_datum_picker_sim_setup_and_material_library_modal_ids() {
+        let mut state = StudioState::blank();
+        state.enter_sketch_session();
+        let datum_tree = compute_ui_tree(&state, (0, 0), (1280, 720), 2.0);
+        for id in [
+            "tool.sketch-pick-prompt",
+            "tool.cancel-sketch",
+            "sketch.pick_plane.xy",
+            "sketch.pick_plane.xz",
+            "sketch.pick_plane.yz",
+            "sketch.pick_plane.offset",
+            "sketch.pick_plane.cancel",
+        ] {
+            assert!(
+                datum_tree
+                    .elements
+                    .iter()
+                    .any(|e| e.id == id && e.visible && e.enabled),
+                "expected datum picker element '{id}' in compute_ui_tree"
+            );
+        }
+
+        state.set_workspace(WorkspaceMode::Sim);
+        state.open_sim_setup_inspector();
+        let sim_tree = compute_ui_tree(&state, (0, 0), (1280, 720), 2.0);
+        for id in [
+            "tool.fea",
+            "sim.material",
+            "sim.order.tet4",
+            "sim.order.tet10",
+            "sim.fixed_set",
+            "sim.load_set",
+            "sim.mesh",
+            "sim.run_study",
+        ] {
+            assert!(
+                sim_tree
+                    .elements
+                    .iter()
+                    .any(|e| e.id == id && e.visible && e.enabled),
+                "expected SimSetup element '{id}' in compute_ui_tree"
+            );
+        }
+
+        state.material_library_modal.open = true;
+        state.material_library_modal.category = "metals".to_owned();
+        state.material_library_modal.search = "6061".to_owned();
+        let mat_tree = compute_ui_tree(&state, (0, 0), (1280, 720), 2.0);
+        for id in [
+            "sim.material.search",
+            "sim.material.cat.all",
+            "sim.material.cat.metals",
+            "sim.material.cat.polymers",
+            "sim.material.cat.composites",
+            "sim.material.cat.other",
+            "sim.mat.al_6061_t6",
+            "sim.material.cancel",
+            "sim.material.apply",
+        ] {
+            assert!(
+                mat_tree
+                    .elements
+                    .iter()
+                    .any(|e| e.id == id && e.visible && e.enabled),
+                "expected Material Library modal element '{id}' in compute_ui_tree"
+            );
+        }
     }
 
     #[test]

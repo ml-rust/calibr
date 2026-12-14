@@ -4,7 +4,7 @@ use calibr_axp::{UiElementRect, UiTreeSnapshot, WindowGeometry};
 use super::digests::state_render_digests;
 use super::pointer::{composite_synthetic_pointer, ease_out_cubic};
 use super::*;
-use crate::state::{StudioState, WorkspaceMode, compute_layout};
+use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile, compute_layout};
 
 fn has_non_black(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>()
@@ -122,8 +122,8 @@ fn element_rect_physical_resolves_distinct_topbar_controls_and_scales_hidpi() ->
     let renderer_1x = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
     assert_eq!(renderer_1x.physical_dimensions(), (1280, 720));
     let sw_1x = renderer_1x
-        .element_rect_physical("topbar.workspace-switcher")
-        .ok_or_else(|| "missing topbar.workspace-switcher at 1280x720@1.0".to_owned())?;
+        .element_rect_physical("topbar.file-menu")
+        .ok_or_else(|| "missing topbar.file-menu at 1280x720@1.0".to_owned())?;
     let tab0_1x = renderer_1x
         .element_rect_physical("topbar.doc-tab.0")
         .ok_or_else(|| "missing topbar.doc-tab.0 at 1280x720@1.0".to_owned())?;
@@ -137,16 +137,12 @@ fn element_rect_physical_resolves_distinct_topbar_controls_and_scales_hidpi() ->
         1280,
         720,
         1.0,
-        &[
-            "topbar.workspace-switcher",
-            "topbar.doc-tab.0",
-            "topbar.doc-tab.1",
-        ],
+        &["topbar.file-menu", "topbar.doc-tab.0", "topbar.doc-tab.1"],
     )
     .map_err(|err| err.to_string())?;
     let actual_sw_1x = expected_1x
-        .get("topbar.workspace-switcher")
-        .ok_or_else(|| "missing inspect rect for topbar.workspace-switcher".to_owned())?;
+        .get("topbar.file-menu")
+        .ok_or_else(|| "missing inspect rect for topbar.file-menu".to_owned())?;
     for (i, (&got, &exp)) in sw_1x.iter().zip(actual_sw_1x.iter()).enumerate() {
         assert!(
             (got - exp).abs() <= 0.5,
@@ -155,7 +151,7 @@ fn element_rect_physical_resolves_distinct_topbar_controls_and_scales_hidpi() ->
     }
     assert!(
         sw_1x[0] + sw_1x[2] <= tab0_1x[0] + 1.0,
-        "expected workspace-switcher ({sw_1x:?}) left of doc-tab.0 ({tab0_1x:?})"
+        "expected file-menu ({sw_1x:?}) left of doc-tab.0 ({tab0_1x:?})"
     );
     assert!(
         tab0_1x[0] + tab0_1x[2] <= tab1_1x[0] + 1.0,
@@ -165,8 +161,8 @@ fn element_rect_physical_resolves_distinct_topbar_controls_and_scales_hidpi() ->
     let renderer_2x = PersistentStudioRenderer::new(&state, 1280, 720, 2.0)?;
     assert_eq!(renderer_2x.physical_dimensions(), (2560, 1440));
     let sw_2x = renderer_2x
-        .element_rect_physical("topbar.workspace-switcher")
-        .ok_or_else(|| "missing topbar.workspace-switcher at 2560x1440@2.0".to_owned())?;
+        .element_rect_physical("topbar.file-menu")
+        .ok_or_else(|| "missing topbar.file-menu at 2560x1440@2.0".to_owned())?;
     let tab0_2x = renderer_2x
         .element_rect_physical("topbar.doc-tab.0")
         .ok_or_else(|| "missing topbar.doc-tab.0 at 2560x1440@2.0".to_owned())?;
@@ -178,7 +174,7 @@ fn element_rect_physical_resolves_distinct_topbar_controls_and_scales_hidpi() ->
     }
     assert!(
         sw_2x[0] + sw_2x[2] <= tab0_2x[0] + 2.0,
-        "expected 2x workspace-switcher ({sw_2x:?}) left of doc-tab.0 ({tab0_2x:?})"
+        "expected 2x file-menu ({sw_2x:?}) left of doc-tab.0 ({tab0_2x:?})"
     );
     Ok(())
 }
@@ -196,48 +192,83 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
     ] {
         let renderer = PersistentStudioRenderer::new(&state, w, h, scale)?;
         assert_eq!(renderer.physical_dimensions(), expected_phys);
+        let phys_w = (w as f32) * scale;
 
-        let switcher = renderer
-            .element_rect_physical("topbar.workspace-switcher")
-            .ok_or_else(|| format!("missing topbar.workspace-switcher at {w}x{h}@{scale}"))?;
+        let file_menu = renderer
+            .element_rect_physical("topbar.file-menu")
+            .ok_or_else(|| format!("missing topbar.file-menu at {w}x{h}@{scale}"))?;
         let tabs = renderer
             .element_rect_physical("topbar.doc-tabs")
             .ok_or_else(|| format!("missing topbar.doc-tabs at {w}x{h}@{scale}"))?;
         let tab_new = renderer
             .element_rect_physical("topbar.doc-new")
             .ok_or_else(|| format!("missing topbar.doc-new at {w}x{h}@{scale}"))?;
-        let home = renderer
-            .element_rect_physical("topbar.home")
-            .ok_or_else(|| format!("missing topbar.home at {w}x{h}@{scale}"))?;
+        let undo = renderer
+            .element_rect_physical("topbar.undo")
+            .ok_or_else(|| format!("missing topbar.undo at {w}x{h}@{scale}"))?;
+        let search = renderer
+            .element_rect_physical("topbar.search")
+            .ok_or_else(|| format!("missing topbar.search at {w}x{h}@{scale}"))?;
+        let assistant = renderer
+            .element_rect_physical("topbar.assistant")
+            .ok_or_else(|| format!("missing topbar.assistant at {w}x{h}@{scale}"))?;
+        let rail = renderer
+            .element_rect_physical("rail.workspaces")
+            .ok_or_else(|| format!("missing rail.workspaces at {w}x{h}@{scale}"))?;
+        let rail_part = renderer
+            .element_rect_physical("rail.part")
+            .ok_or_else(|| format!("missing rail.part at {w}x{h}@{scale}"))?;
         let create_sketch = renderer
             .element_rect_physical("tool.create-sketch")
             .ok_or_else(|| format!("missing tool.create-sketch at {w}x{h}@{scale}"))?;
 
         assert!(
-            switcher[0] + switcher[2] <= tabs[0] + 1.0,
-            "{w}x{h}@{scale}: workspace-switcher ({switcher:?}) overlaps doc-tabs ({tabs:?})"
+            file_menu[0] + file_menu[2] <= tabs[0] + 1.0,
+            "{w}x{h}@{scale}: file-menu ({file_menu:?}) overlaps doc-tabs ({tabs:?})"
         );
         assert!(
-            tabs[0] + tabs[2] <= home[0] + 1.0,
-            "{w}x{h}@{scale}: doc-tabs ({tabs:?}) overlaps topbar.home ({home:?})"
+            tabs[0] + tabs[2] <= undo[0] + 1.0,
+            "{w}x{h}@{scale}: doc-tabs ({tabs:?}) overlaps topbar.undo ({undo:?})"
         );
         assert!(
-            tab_new[0] + tab_new[2] <= home[0] + 1.0,
-            "{w}x{h}@{scale}: doc-new ({tab_new:?}) overlaps topbar.home ({home:?})"
+            tab_new[0] + tab_new[2] <= undo[0] + 1.0,
+            "{w}x{h}@{scale}: doc-new ({tab_new:?}) overlaps topbar.undo ({undo:?})"
         );
         assert!(
-            create_sketch[0] >= 0.0 && create_sketch[2] > 0.0,
+            undo[0] + undo[2] <= search[0] + 1.0,
+            "{w}x{h}@{scale}: topbar.undo ({undo:?}) overlaps topbar.search ({search:?})"
+        );
+        assert!(
+            search[0] + search[2] <= assistant[0] + 1.0,
+            "{w}x{h}@{scale}: topbar.search ({search:?}) overlaps topbar.assistant ({assistant:?})"
+        );
+        assert!(
+            assistant[0] + assistant[2] <= phys_w + 1.0,
+            "{w}x{h}@{scale}: topbar.assistant ({assistant:?}) clipped right edge {phys_w}"
+        );
+        assert!(
+            rail[0] >= 0.0 && rail[2] > 0.0 && rail_part[2] > 0.0,
+            "{w}x{h}@{scale}: invalid workspace rail rects rail={rail:?} rail.part={rail_part:?}"
+        );
+        assert!(
+            create_sketch[0] >= rail[0] + rail[2] - 1.0 && create_sketch[2] > 0.0,
             "{w}x{h}@{scale}: invalid tool.create-sketch rect {create_sketch:?}"
         );
     }
 
-    // Contextual Sketch ribbon must fit with zero right-edge clipping at 1024x768@1.0 and 2560x1440@2.0.
+    // Contextual Sketch ribbon must fit inside .central-region without right-edge clipping at
+    // 1024x768@1.0 (browser collapsed) and 2560x1440 (both 2x HiDPI and 1x desktop).
     let mut sketch_state = StudioState::blank();
     sketch_state.enter_sketch_session();
     sketch_state
         .sketch_start_with_offset(Some("xy"), None, None)
         .map_err(|e| e.to_string())?;
-    for (w, h, scale) in [(1024_u32, 768_u32, 1.0_f32), (1280_u32, 720_u32, 2.0_f32)] {
+    for (w, h, scale) in [
+        (1024_u32, 768_u32, 1.0_f32),
+        (1280_u32, 720_u32, 2.0_f32),
+        (2560_u32, 1440_u32, 1.0_f32),
+    ] {
+        sketch_state.left_dock_open = w >= 1600;
         let renderer = PersistentStudioRenderer::new(&sketch_state, w, h, scale)?;
         let phys_w = (w as f32) * scale;
         for id in [
@@ -280,13 +311,17 @@ fn inspector_and_toolbar_semantic_ids_resolve_physical_rects() -> Result<(), Str
         );
     }
 
-    // 2. SimSetup semantic IDs + Sim toolbar tool.fea.
+    // 2. SimSetup semantic IDs + WorkspaceRail rail.sim (Sim workspace omits Row 2 ToolStrip).
     let mut sim_state = StudioState::default();
     sim_state.set_workspace(WorkspaceMode::Sim);
     sim_state.open_sim_setup_inspector();
     let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+    assert!(
+        sim_renderer.element_rect_physical("tool.fea").is_none(),
+        "Sim workspace must omit Row 2 tool.fea in v0.2 shell"
+    );
     for id in [
-        "tool.fea",
+        "rail.sim",
         "sim.tab.setup",
         "sim.tab.results",
         "sim.study_kind",
@@ -969,31 +1004,39 @@ fn open_popover_id_syncs_workspace_switcher_and_searchable_sim_material_dropdown
     let mut state = StudioState::default();
     let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
     assert!(
-        renderer.element_rect_physical("workspace.sim").is_none(),
-        "workspace.sim option must be closed initially"
+        renderer.element_rect_physical("topbar.home").is_none(),
+        "topbar.home file-menu option must be closed initially"
+    );
+    assert!(
+        renderer.element_rect_physical("rail.sim").is_some()
+            && renderer.element_rect_physical("rail.drawing").is_some(),
+        "WorkspaceRail buttons must always be present in v0.2 shell"
     );
 
-    state.open_popover_id = Some("topbar.workspace-switcher".to_owned());
+    state.open_popover_id = Some("topbar.file-menu".to_owned());
     let _ = renderer.render_frame(&state, false, None)?;
     let portal_rect = renderer
         .element_rect_physical("shell.overlay_portal")
         .ok_or_else(|| "missing shell.overlay_portal when popover open".to_owned())?;
     assert!(portal_rect[2] > 100.0 && portal_rect[3] > 100.0);
     let trigger_rect = renderer
-        .element_rect_physical("topbar.workspace-switcher")
-        .ok_or_else(|| "missing topbar.workspace-switcher".to_owned())?;
-    let sim_opt_rect = renderer
-        .element_rect_physical("workspace.sim")
-        .ok_or_else(|| "missing workspace.sim option when popover open".to_owned())?;
-    let draw_opt_rect = renderer
-        .element_rect_physical("workspace.drawing")
-        .ok_or_else(|| "missing workspace.drawing option when popover open".to_owned())?;
+        .element_rect_physical("topbar.file-menu")
+        .ok_or_else(|| "missing topbar.file-menu".to_owned())?;
+    let home_opt_rect = renderer
+        .element_rect_physical("topbar.home")
+        .ok_or_else(|| "missing topbar.home option when file menu open".to_owned())?;
+    let export_opt_rect = renderer
+        .element_rect_physical("topbar.file-menu.opt.4")
+        .ok_or_else(|| "missing topbar.file-menu.opt.4 option when file menu open".to_owned())?;
     assert!(
-        sim_opt_rect[1] > trigger_rect[1] + trigger_rect[3]
-            && (sim_opt_rect[0] - trigger_rect[0]).abs() < 24.0,
-        "workspace.sim {sim_opt_rect:?} should anchor below trigger {trigger_rect:?}"
+        home_opt_rect[1] > trigger_rect[1] + trigger_rect[3]
+            && (home_opt_rect[0] - trigger_rect[0]).abs() < 24.0,
+        "topbar.home {home_opt_rect:?} should anchor below trigger {trigger_rect:?}"
     );
-    assert!(draw_opt_rect[1] > draw_opt_rect[3]);
+    assert!(
+        export_opt_rect[1] > home_opt_rect[1] && export_opt_rect[1] > export_opt_rect[3],
+        "expected export option {export_opt_rect:?} stacked below home {home_opt_rect:?}"
+    );
 
     state.set_workspace(WorkspaceMode::Sim);
     assert!(
@@ -1083,7 +1126,7 @@ fn status_bar_affordance_classes_hide_timeline_when_tree_open_and_topbar_shows_f
         left_dock_open: true,
         fps_label: "1166.6 ms".to_owned(),
         last_render_ms: Some(1166.6),
-        open_popover_id: Some("topbar.workspace-switcher".to_owned()),
+        open_popover_id: None,
         ..StudioState::default()
     };
     state.features.push(FeatureTreeRow {
@@ -1099,16 +1142,21 @@ fn status_bar_affordance_classes_hide_timeline_when_tree_open_and_topbar_shows_f
 
     let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
     for sem_id in [
-        "status.osnap",
-        "status.ortho",
+        "topbar.file-menu",
+        "rail.sim",
         "status.nav-preset",
         "status.ui-zoom",
     ] {
         assert!(
             renderer.element_rect_physical(sem_id).is_some(),
-            "missing status semantic id '{sem_id}'"
+            "missing status/shell semantic id '{sem_id}'"
         );
     }
+    assert!(
+        renderer.element_rect_physical("status.osnap").is_none()
+            && renderer.element_rect_physical("status.ortho").is_none(),
+        "OSNAP/ORTHO toggles must stay hidden in 3D Part MCAD mode"
+    );
 
     let (has_chip, has_readout, has_timeline, text) = collect_dom_summary(&renderer);
     assert!(
@@ -1129,11 +1177,19 @@ fn status_bar_affordance_classes_hide_timeline_when_tree_open_and_topbar_shows_f
     );
     assert!(
         !text.contains("FEA/CFD"),
-        "TopBar workspace switcher must not advertise unimplemented CFD"
+        "WorkspaceRail must not advertise unimplemented CFD"
     );
     assert!(
-        text.contains("FEA") && text.contains('▾'),
-        "TopBar must show FEA and status pickers must include ▾ chevron"
+        text.contains("Sim") && text.contains('▾'),
+        "WorkspaceRail must show Sim and status pickers must include ▾ chevron"
+    );
+
+    state.active_profile = WorkspaceProfile::Drafting2d;
+    let _ = renderer.render_frame(&state, false, None)?;
+    assert!(
+        renderer.element_rect_physical("status.osnap").is_some()
+            && renderer.element_rect_physical("status.ortho").is_some(),
+        "Drafting2d profile must show status.osnap and status.ortho toggles"
     );
 
     state.left_dock_open = false;

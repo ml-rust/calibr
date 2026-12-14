@@ -17,8 +17,8 @@ use crate::components::tool_strip::{active_tool_groups, is_sketch_ribbon_gated};
 use crate::error::AppError;
 use crate::state::{
     CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, SimSetupState,
-    StudioState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout,
-    scale_chrome_px, shared_axp_tokio_rt,
+    StudioState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WORKSPACE_RAIL_WIDTH_PX, WorkspaceMode,
+    WorkspaceProfile, compute_layout, scale_chrome_px, shared_axp_tokio_rt,
 };
 
 /// Local AXP run-directory application slug used for manifest publication and discovery.
@@ -258,7 +258,16 @@ pub fn compute_ui_tree(
     let vp_w = layout.viewport_rect[2] as f32;
     let vp_h = layout.viewport_rect[3] as f32;
     let row1_h = scale_chrome_px(TOP_BAR_ROW1_PX, state.ui_zoom_percent) as f32;
-    let row2_h = scale_chrome_px(TOOL_STRIP_ROW2_PX, state.ui_zoom_percent) as f32;
+    let row2_h = if state.zen_mode || state.workspace == WorkspaceMode::Sim {
+        0.0
+    } else {
+        scale_chrome_px(TOOL_STRIP_ROW2_PX, state.ui_zoom_percent) as f32
+    };
+    let rail_w = if state.zen_mode {
+        0.0
+    } else {
+        scale_chrome_px(WORKSPACE_RAIL_WIDTH_PX, state.ui_zoom_percent) as f32
+    };
     let status_h = scale_chrome_px(STATUS_BAR_HEIGHT_PX, state.ui_zoom_percent) as f32;
     let right_w = scale_chrome_px(RIGHT_INSPECTOR_WIDTH_PX, state.ui_zoom_percent) as f32;
 
@@ -299,52 +308,42 @@ pub fn compute_ui_tree(
         }
     }
 
-    // 2. Top-bar Workspace Switcher & Multi-Document Tab Strip
+    // 2. Top-bar File Menu, Multi-Document Tab Strip, and Left Workspace Rail
     {
-        let item_h = 22.0;
+        let item_h = 32.0;
         let item_y = (row1_h - item_h) * 0.5;
-        let switcher_x = 74.0;
-        let switcher_w = 104.0;
+        let file_menu_x = 12.0;
+        let file_menu_w = 92.0;
         elements.push(UiElementRect {
-            id: "topbar.workspace-switcher".to_owned(),
-            role: "combobox".to_owned(),
+            id: "topbar.file-menu".to_owned(),
+            role: "button".to_owned(),
             enabled: in_workspace,
             visible: in_workspace,
             rect_physical: resolve_rect(
-                "topbar.workspace-switcher",
-                switcher_x,
+                "topbar.file-menu",
+                file_menu_x,
                 item_y,
-                switcher_w,
+                file_menu_w,
                 item_h,
             ),
         });
-        if in_workspace && state.open_popover_id.as_deref() == Some("topbar.workspace-switcher") {
-            let opt_h = 26.0_f32;
-            let opt_w = 168.0_f32;
-            let opt_x = switcher_x;
-            let mut opt_y = row1_h + 4.0;
-            for mode in WorkspaceMode::SWITCHER {
-                let opt_id = format!("workspace.{}", ui_semantic_slug(mode.label()));
-                elements.push(UiElementRect {
-                    id: opt_id.clone(),
-                    role: "option".to_owned(),
-                    enabled: true,
-                    visible: true,
-                    rect_physical: resolve_rect(&opt_id, opt_x, opt_y, opt_w, opt_h),
-                });
-                opt_y += opt_h + 2.0;
-            }
-        }
+        elements.push(UiElementRect {
+            id: "topbar.home".to_owned(),
+            role: "button".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.home", file_menu_x, item_y, file_menu_w, item_h),
+        });
 
         let tabs = state.doc_tab_summaries();
-        let tabs_x = 290.0;
-        let tabs_w = (win_w - tabs_x - 320.0).max(120.0);
+        let tabs_x = 120.0;
+        let tabs_w = (win_w - tabs_x - 420.0).max(120.0);
         elements.push(UiElementRect {
             id: "topbar.doc-tabs".to_owned(),
             role: "tablist".to_owned(),
             enabled: in_workspace,
             visible: in_workspace,
-            rect_physical: resolve_rect("topbar.doc-tabs", tabs_x, item_y, tabs_w, 26.0),
+            rect_physical: resolve_rect("topbar.doc-tabs", tabs_x, item_y, tabs_w, item_h),
         });
         let mut cursor_x = tabs_x + 2.0;
         for (idx, tab) in tabs.iter().enumerate() {
@@ -355,7 +354,7 @@ pub fn compute_ui_tree(
                 role: "tab".to_owned(),
                 enabled: in_workspace,
                 visible: in_workspace,
-                rect_physical: resolve_rect(&tab_id, cursor_x, item_y, tab_w, 26.0),
+                rect_physical: resolve_rect(&tab_id, cursor_x, item_y, tab_w, item_h),
             });
             cursor_x += tab_w + 3.0;
         }
@@ -364,31 +363,113 @@ pub fn compute_ui_tree(
             role: "button".to_owned(),
             enabled: in_workspace,
             visible: in_workspace,
-            rect_physical: resolve_rect("topbar.doc-new", cursor_x, item_y, 24.0, 24.0),
+            rect_physical: resolve_rect("topbar.doc-new", cursor_x, item_y, 32.0, item_h),
         });
+
+        let rail_visible = in_workspace && !state.zen_mode;
+        elements.push(UiElementRect {
+            id: "rail.workspaces".to_owned(),
+            role: "navigation".to_owned(),
+            enabled: rail_visible,
+            visible: rail_visible,
+            rect_physical: resolve_rect(
+                "rail.workspaces",
+                0.0,
+                row1_h,
+                rail_w.max(1.0),
+                (win_h - row1_h - status_h).max(1.0),
+            ),
+        });
+        let rail_item_w = (rail_w - 8.0).max(36.0);
+        let rail_item_h = 52.0_f32;
+        let mut rail_y = row1_h + 8.0;
+        for (g_idx, group) in WorkspaceMode::RAIL_GROUPS.iter().enumerate() {
+            if g_idx > 0 {
+                rail_y += 9.0;
+            }
+            for &mode in *group {
+                let rail_id = format!("rail.{}", mode.switcher_slug());
+                let ws_id = format!("workspace.{}", ui_semantic_slug(mode.label()));
+                elements.push(UiElementRect {
+                    id: rail_id.clone(),
+                    role: "button".to_owned(),
+                    enabled: rail_visible,
+                    visible: rail_visible,
+                    rect_physical: resolve_rect(&rail_id, 4.0, rail_y, rail_item_w, rail_item_h),
+                });
+                elements.push(UiElementRect {
+                    id: ws_id.clone(),
+                    role: "button".to_owned(),
+                    enabled: rail_visible,
+                    visible: rail_visible,
+                    rect_physical: resolve_rect(&ws_id, 4.0, rail_y, rail_item_w, rail_item_h),
+                });
+                rail_y += rail_item_h + 2.0;
+            }
+        }
     }
 
-    // 3. Top-bar Assistant toggle button
+    // 3. Top-bar right action controls (Undo, Redo, Search, Assistant, Zen)
     {
-        let btn_w = 74.0;
-        let btn_h = 26.0;
+        let btn_h = 30.0;
         let btn_y = (row1_h - btn_h) * 0.5;
-        // 4 right-side icon buttons (Undo, Redo, Zen, Theme) + gaps + right padding ~ 138px
-        let btn_x = (win_w - 138.0 - btn_w).max(0.0);
+        let zen_x = (win_w - 76.0).max(0.0);
+        let assistant_w = 94.0;
+        let assistant_x = (zen_x - 4.0 - assistant_w).max(0.0);
+        let search_w = 168.0;
+        let search_x = (assistant_x - 4.0 - search_w).max(0.0);
+        let redo_x = (search_x - 34.0).max(0.0);
+        let undo_x = (redo_x - 34.0).max(0.0);
+
+        elements.push(UiElementRect {
+            id: "topbar.undo".to_owned(),
+            role: "button".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.undo", undo_x, btn_y, 30.0, btn_h),
+        });
+        elements.push(UiElementRect {
+            id: "topbar.redo".to_owned(),
+            role: "button".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.redo", redo_x, btn_y, 30.0, btn_h),
+        });
+        elements.push(UiElementRect {
+            id: "topbar.search".to_owned(),
+            role: "button".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.search", search_x, btn_y, search_w, btn_h),
+        });
+        elements.push(UiElementRect {
+            id: "topbar.assistant".to_owned(),
+            role: "button".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.assistant", assistant_x, btn_y, assistant_w, btn_h),
+        });
         elements.push(UiElementRect {
             id: "assistant.toggle".to_owned(),
             role: "button".to_owned(),
             enabled: in_workspace,
             visible: in_workspace,
-            rect_physical: resolve_rect("assistant.toggle", btn_x, btn_y, btn_w, btn_h),
+            rect_physical: resolve_rect("assistant.toggle", assistant_x, btn_y, assistant_w, btn_h),
+        });
+        elements.push(UiElementRect {
+            id: "topbar.zen".to_owned(),
+            role: "button".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.zen", zen_x, btn_y, 30.0, btn_h),
         });
     }
 
-    // 3b. Row 2 visible context-sensitive toolbar buttons (`tool.<slug>`)
-    if in_workspace && !state.zen_mode {
+    // 3b. Context-sensitive toolbar buttons inside `.central-region` (`tool.<slug>`)
+    if in_workspace && !state.zen_mode && state.workspace != WorkspaceMode::Sim {
         let in_sketch = state.in_sketch_session();
-        let row2_y = row1_h + 4.0;
-        let btn_h = (row2_h - 8.0).max(16.0);
+        let row2_y = row1_h + 8.0;
+        let btn_h = (row2_h - 16.0).max(16.0);
         if is_sketch_ribbon_gated(
             in_sketch,
             state.pending_sketch_plane_pick,
@@ -403,7 +484,7 @@ pub fn compute_ui_tree(
                 visible: true,
                 rect_physical: resolve_rect(
                     "tool.sketch-pick-prompt",
-                    12.0,
+                    vp_x + 12.0,
                     row2_y,
                     prompt_w,
                     btn_h,
@@ -416,7 +497,7 @@ pub fn compute_ui_tree(
                 visible: true,
                 rect_physical: resolve_rect(
                     "tool.cancel-sketch",
-                    12.0 + prompt_w + 8.0,
+                    vp_x + 12.0 + prompt_w + 8.0,
                     row2_y,
                     cancel_w,
                     btn_h,
@@ -428,7 +509,7 @@ pub fn compute_ui_tree(
                 state.workspace,
                 !state.mesh_bodies.is_empty(),
             );
-            let mut cursor_x = 12.0_f32;
+            let mut cursor_x = vp_x + 12.0_f32;
             for (g_idx, group) in groups.iter().enumerate() {
                 if g_idx > 0 {
                     cursor_x += 12.0;
@@ -837,18 +918,20 @@ pub fn compute_ui_tree(
     // 7. Bottom Status Bar interactive toggles (`status.osnap`, `status.ortho`, `status.nav-preset`, `status.ui-zoom`)
     if !state.zen_mode && in_workspace {
         let status_y = (win_h - (status_h - 2.0)).max(0.0);
+        let show_drafting =
+            state.in_sketch_session() || state.active_profile == WorkspaceProfile::Drafting2d;
         elements.push(UiElementRect {
             id: "status.osnap".to_owned(),
             role: "button".to_owned(),
-            enabled: true,
-            visible: true,
+            enabled: show_drafting,
+            visible: show_drafting,
             rect_physical: resolve_rect("status.osnap", 150.0, status_y, 72.0, 22.0),
         });
         elements.push(UiElementRect {
             id: "status.ortho".to_owned(),
             role: "button".to_owned(),
-            enabled: true,
-            visible: true,
+            enabled: show_drafting,
+            visible: show_drafting,
             rect_physical: resolve_rect("status.ortho", 228.0, status_y, 72.0, 22.0),
         });
         elements.push(UiElementRect {
@@ -947,7 +1030,7 @@ pub fn sync_automation_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::WorkspaceMode;
+    use crate::state::{WorkspaceMode, responsive_dock_widths};
 
     #[test]
     fn compute_ui_tree_bounds_and_safe_open_center_avoid_docked_assistant() {
@@ -978,7 +1061,13 @@ mod tests {
             hub_tree
                 .elements
                 .iter()
-                .any(|e| e.id == "topbar.workspace-switcher" && !e.visible)
+                .any(|e| e.id == "topbar.file-menu" && !e.visible)
+        );
+        assert!(
+            hub_tree
+                .elements
+                .iter()
+                .any(|e| e.id == "rail.part" && !e.visible)
         );
 
         // Workspace mode with Assistant closed: safe_open_center is full viewport center.
@@ -993,7 +1082,8 @@ mod tests {
         assert!(vp_closed.is_some());
         if let Some(vp) = vp_closed {
             assert!(vp.visible);
-            assert_eq!(vp.rect_physical[0], 100 + 244);
+            let (rail_w, browser_w, _) = responsive_dock_widths(1440);
+            assert_eq!(vp.rect_physical[0], 100 + (rail_w + browser_w) as i32);
             assert_eq!(
                 closed_tree.safe_open_center[0],
                 vp.rect_physical[0] + vp.rect_physical[2] / 2
@@ -1103,8 +1193,12 @@ mod tests {
         state.set_workspace(WorkspaceMode::Sim);
         state.open_sim_setup_inspector();
         let sim_tree = compute_ui_tree(&state, (0, 0), (1280, 720), 2.0);
+        assert!(
+            !sim_tree.elements.iter().any(|e| e.id.starts_with("tool.")),
+            "Simulation workspace must omit the top ToolStrip ribbon"
+        );
         for id in [
-            "tool.fea",
+            "rail.sim",
             "sim.material",
             "sim.order.tet4",
             "sim.order.tet10",
@@ -1151,25 +1245,19 @@ mod tests {
     fn compute_ui_tree_prefers_measured_live_dom_rects_over_synthetic_fallback() {
         let state = StudioState::blank();
         if let Ok(mut rects) = state.live_dom_rects.lock() {
-            rects.insert(
-                "topbar.workspace-switcher".to_owned(),
-                [76.0, 8.0, 108.0, 22.0],
-            );
+            rects.insert("topbar.file-menu".to_owned(), [12.0, 8.0, 96.0, 32.0]);
         }
         let tree = compute_ui_tree(&state, (100, 50), (1440, 900), 1.5);
-        let switcher = tree
-            .elements
-            .iter()
-            .find(|e| e.id == "topbar.workspace-switcher");
-        assert!(switcher.is_some());
-        if let Some(el) = switcher {
+        let file_menu = tree.elements.iter().find(|e| e.id == "topbar.file-menu");
+        assert!(file_menu.is_some());
+        if let Some(el) = file_menu {
             assert_eq!(
                 el.rect_physical,
                 [
-                    100 + (76.0_f32 * 1.5).round() as i32,
+                    100 + (12.0_f32 * 1.5).round() as i32,
                     50 + (8.0_f32 * 1.5).round() as i32,
-                    (108.0_f32 * 1.5).round() as i32,
-                    (22.0_f32 * 1.5).round() as i32,
+                    (96.0_f32 * 1.5).round() as i32,
+                    (32.0_f32 * 1.5).round() as i32,
                 ]
             );
         }

@@ -23,16 +23,19 @@ use crate::document::CommandHistory;
 use crate::settings::PopupGeometry;
 
 /// Top-bar Row 1 height in logical pixels.
-pub const TOP_BAR_ROW1_PX: u32 = 38;
+pub const TOP_BAR_ROW1_PX: u32 = 48;
 
 /// Tool-strip Row 2 height in logical pixels.
-pub const TOOL_STRIP_ROW2_PX: u32 = 36;
+pub const TOOL_STRIP_ROW2_PX: u32 = 64;
+
+/// Left vertical workspace rail width in logical pixels when visible.
+pub const WORKSPACE_RAIL_WIDTH_PX: u32 = 64;
 
 /// Left sidebar dock width in logical pixels when open.
-pub const LEFT_DOCK_WIDTH_PX: u32 = 244;
+pub const LEFT_DOCK_WIDTH_PX: u32 = 320;
 
 /// Contextual right inspector dock width in logical pixels when active.
-pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 264;
+pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 384;
 
 /// Bottom status strip height in logical pixels when visible.
 pub const STATUS_BAR_HEIGHT_PX: u32 = 28;
@@ -83,7 +86,7 @@ impl WorkspaceMode {
         Self::Render,
     ];
 
-    /// Top-level workbenches exposed in the `TopBar` Workspace Switcher (`Sketch` is contextual modal).
+    /// Top-level workbenches exposed in the workspace switcher (`Sketch` is contextual modal).
     pub const SWITCHER: [Self; 10] = [
         Self::Part,
         Self::Surface,
@@ -95,6 +98,14 @@ impl WorkspaceMode {
         Self::Motion,
         Self::Inspect,
         Self::Render,
+    ];
+
+    /// Grouped workbenches displayed in the left vertical `WorkspaceRail`.
+    pub const RAIL_GROUPS: [&'static [Self]; 4] = [
+        &[Self::Part, Self::Surface, Self::SheetMetal, Self::Assembly],
+        &[Self::Sim, Self::Motion, Self::Inspect],
+        &[Self::Cam, Self::Drawing],
+        &[Self::Render],
     ];
 
     /// Stable switcher value slug (`"part"`, `"surface"`, `"assembly"`, ...).
@@ -133,21 +144,39 @@ impl WorkspaceMode {
         }
     }
 
+    /// Compact label displayed beneath each icon in the left vertical `WorkspaceRail`.
+    #[must_use]
+    pub const fn rail_label(self) -> &'static str {
+        match self {
+            Self::Part => "Model",
+            Self::Surface => "Surface",
+            Self::Sketch => "Sketch",
+            Self::Assembly => "Assembly",
+            Self::Drawing => "Drawing",
+            Self::SheetMetal => "Sheet",
+            Self::Sim => "Sim",
+            Self::Cam => "Mfg",
+            Self::Motion => "Motion",
+            Self::Inspect => "Inspect",
+            Self::Render => "Render",
+        }
+    }
+
     /// Vector icon paired with this workspace mode.
     #[must_use]
     pub const fn icon(self) -> CadIcon {
         match self {
             Self::Part => CadIcon::Part,
-            Self::Surface => CadIcon::Layers,
+            Self::Surface => CadIcon::Surface,
             Self::Sketch => CadIcon::Sketch,
             Self::Assembly => CadIcon::Assembly,
             Self::Drawing => CadIcon::Drawing,
             Self::SheetMetal => CadIcon::SheetMetal,
             Self::Sim => CadIcon::Sim,
-            Self::Cam => CadIcon::PatternLinear,
-            Self::Motion => CadIcon::Revolve,
+            Self::Cam => CadIcon::Manufacturing,
+            Self::Motion => CadIcon::Motion,
             Self::Inspect => CadIcon::Inspect,
-            Self::Render => CadIcon::Sun,
+            Self::Render => CadIcon::Render,
         }
     }
 
@@ -246,9 +275,9 @@ pub struct LayoutMetrics {
     pub width: u32,
     /// Full window height in pixels.
     pub height: u32,
-    /// Combined top chrome height in pixels (`<= 76`).
+    /// Combined top chrome height in pixels (`row1 + row2` when ribbon visible).
     pub top_bar_px: u32,
-    /// Left dock width in pixels (`0` when closed or Zen).
+    /// Left chrome width in pixels (`WorkspaceRail` + optional `Sidebar`; `0` in Zen).
     pub left_dock_px: u32,
     /// Right inspector width in pixels (`0` when idle, `ExportModal`, or Zen).
     pub right_inspector_px: u32,
@@ -273,30 +302,55 @@ pub(crate) fn scale_chrome_px(px: u32, ui_zoom_percent: u16) -> u32 {
     }
 }
 
+/// Returns `(rail_px, browser_px, inspector_px)` matching `layout.css` breakpoints for `window_w`.
+#[must_use]
+pub const fn responsive_dock_widths(window_w: u32) -> (u32, u32, u32) {
+    if window_w >= 1600 {
+        (
+            WORKSPACE_RAIL_WIDTH_PX,
+            LEFT_DOCK_WIDTH_PX,
+            RIGHT_INSPECTOR_WIDTH_PX,
+        )
+    } else if window_w >= 1280 {
+        (56, 264, 320)
+    } else if window_w >= 1024 {
+        (48, 240, 300)
+    } else {
+        (48, 240, 240)
+    }
+}
+
 /// Computes deterministic CSS-matching [`LayoutMetrics`] for `state` at `width x height`.
 #[must_use]
 pub fn compute_layout(state: &StudioState, width: u32, height: u32) -> LayoutMetrics {
     let row1_px = scale_chrome_px(TOP_BAR_ROW1_PX, state.ui_zoom_percent);
-    let row2_px = scale_chrome_px(TOOL_STRIP_ROW2_PX, state.ui_zoom_percent);
-    let top_bar_px = if state.zen_mode {
-        row1_px
+    let row2_px = if state.zen_mode || state.workspace == WorkspaceMode::Sim {
+        0
     } else {
-        row1_px + row2_px
+        scale_chrome_px(TOOL_STRIP_ROW2_PX, state.ui_zoom_percent)
     };
+    let top_bar_px = row1_px + row2_px;
     let bottom_bar_px = if state.zen_mode {
         0
     } else {
         scale_chrome_px(STATUS_BAR_HEIGHT_PX, state.ui_zoom_percent)
     };
-    let left_dock_px = if state.zen_mode || !state.left_dock_open {
+    let (rail_base_px, browser_base_px, inspector_base_px) = responsive_dock_widths(width);
+    let rail_px = if state.zen_mode {
         0
     } else {
-        scale_chrome_px(LEFT_DOCK_WIDTH_PX, state.ui_zoom_percent)
+        scale_chrome_px(rail_base_px, state.ui_zoom_percent)
     };
+    let sidebar_px = if state.zen_mode || !state.left_dock_open {
+        0
+    } else {
+        scale_chrome_px(browser_base_px, state.ui_zoom_percent)
+    };
+    let left_dock_px = rail_px + sidebar_px;
     let right_inspector_px = if state.zen_mode || !state.inspector.is_docked() {
         0
     } else {
-        scale_chrome_px(RIGHT_INSPECTOR_WIDTH_PX, state.ui_zoom_percent)
+        scale_chrome_px(inspector_base_px, state.ui_zoom_percent)
     };
 
     let vp_w = width
@@ -1045,15 +1099,49 @@ mod tests {
     fn compute_layout_scales_chrome_with_ui_zoom_percent() {
         let mut state = StudioState::blank();
         state.ui_zoom_percent = 100;
-        let m100 = compute_layout(&state, 1280, 720);
+        let m100 = compute_layout(&state, 1920, 1080);
         assert_eq!(m100.top_bar_px, TOP_BAR_ROW1_PX + TOOL_STRIP_ROW2_PX);
-        assert_eq!(m100.left_dock_px, LEFT_DOCK_WIDTH_PX);
+        assert_eq!(
+            m100.left_dock_px,
+            WORKSPACE_RAIL_WIDTH_PX + LEFT_DOCK_WIDTH_PX
+        );
         assert_eq!(m100.bottom_bar_px, STATUS_BAR_HEIGHT_PX);
 
         state.ui_zoom_percent = 125;
-        let m125 = compute_layout(&state, 1280, 720);
-        assert_eq!(m125.top_bar_px, 93);
-        assert_eq!(m125.left_dock_px, 305);
+        let m125 = compute_layout(&state, 1920, 1080);
+        assert_eq!(m125.top_bar_px, 60 + 80);
+        assert_eq!(m125.left_dock_px, 80 + 400);
         assert_eq!(m125.bottom_bar_px, 35);
+
+        state.ui_zoom_percent = 100;
+        state.left_dock_open = false;
+        let m_closed = compute_layout(&state, 1920, 1080);
+        assert_eq!(m_closed.left_dock_px, WORKSPACE_RAIL_WIDTH_PX);
+
+        state.set_workspace(WorkspaceMode::Sim);
+        let m_sim = compute_layout(&state, 1920, 1080);
+        assert_eq!(m_sim.top_bar_px, TOP_BAR_ROW1_PX);
+
+        state.zen_mode = true;
+        let m_zen = compute_layout(&state, 1920, 1080);
+        assert_eq!(m_zen.top_bar_px, TOP_BAR_ROW1_PX);
+        assert_eq!(m_zen.left_dock_px, 0);
+        assert_eq!(m_zen.bottom_bar_px, 0);
+
+        state.zen_mode = false;
+        state.left_dock_open = true;
+        state.set_workspace(WorkspaceMode::Part);
+        state.open_feature_builder(FeatureBuilderKind::Extrude);
+        let m_compact = compute_layout(&state, 1440, 900);
+        assert_eq!(m_compact.left_dock_px, 56 + 264);
+        assert_eq!(m_compact.right_inspector_px, 320);
+
+        let m_narrow = compute_layout(&state, 1024, 768);
+        assert_eq!(m_narrow.left_dock_px, 48 + 240);
+        assert_eq!(m_narrow.right_inspector_px, 300);
+
+        let m_min = compute_layout(&state, 960, 600);
+        assert_eq!(m_min.left_dock_px, 48 + 240);
+        assert_eq!(m_min.right_inspector_px, 240);
     }
 }

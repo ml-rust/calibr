@@ -850,7 +850,9 @@ mod tests {
         assert!(res.ok);
 
         let sketch_ids = [
-            "topbar.workspace-switcher",
+            "topbar.file-menu",
+            "rail.workspaces",
+            "rail.part",
             "tool.finish-sketch",
             "tool.cancel-sketch",
             "tool.line",
@@ -910,11 +912,21 @@ mod tests {
             assert!(res.ok, "WorkspaceSet failed for {mode:?}");
 
             let mut wanted = vec![
-                "topbar.workspace-switcher".to_owned(),
+                "topbar.file-menu".to_owned(),
+                "rail.workspaces".to_owned(),
+                "rail.part".to_owned(),
                 "topbar.doc-tabs".to_owned(),
                 "topbar.doc-new".to_owned(),
             ];
-            if mode == WorkspaceMode::Sketch && ws_state.pending_sketch_plane_pick {
+            if mode != WorkspaceMode::Sketch {
+                wanted.push(format!("rail.{}", mode.switcher_slug()));
+            }
+            if mode == WorkspaceMode::Sim {
+                ws_state.open_sim_setup_inspector();
+                wanted.push("sim.tab.setup".to_owned());
+                wanted.push("sim.mesh".to_owned());
+                wanted.push("sim.run_study".to_owned());
+            } else if mode == WorkspaceMode::Sketch && ws_state.pending_sketch_plane_pick {
                 wanted.push("tool.sketch-pick-prompt".to_owned());
                 wanted.push("tool.cancel-sketch".to_owned());
             } else {
@@ -1013,13 +1025,15 @@ mod tests {
 
         let state = StudioState::blank();
         let topbar_ids = vec![
-            "topbar.workspace-switcher".to_owned(),
+            "topbar.file-menu".to_owned(),
             "topbar.doc-tabs".to_owned(),
             "topbar.doc-tab.0".to_owned(),
             "topbar.doc-new".to_owned(),
         ];
 
         let mut wanted: Vec<String> = topbar_ids.clone();
+        wanted.push("rail.workspaces".to_owned());
+        wanted.push("rail.part".to_owned());
         for group in active_tool_groups(
             state.active_profile,
             state.workspace,
@@ -1056,7 +1070,7 @@ mod tests {
                         "{width}x{height}@{scale}x: topbar control '{id}' clipped horizontally: {r:?}"
                     );
                     assert!(
-                        r[3] <= 38.5,
+                        r[3] <= 48.0,
                         "{width}x{height}@{scale}x: topbar control '{id}' exceeded top-bar height: {r:?}"
                     );
                 }
@@ -1072,7 +1086,7 @@ mod tests {
         use super::inspect_rendered_dom_rects;
         use crate::state::StudioState;
 
-        let wanted = ["status.ui-zoom", "topbar.workspace-switcher"];
+        let wanted = ["status.ui-zoom", "topbar.file-menu"];
         let mut heights = Vec::new();
 
         for zoom in [90_u16, 100_u16, 125_u16] {
@@ -1103,23 +1117,27 @@ mod tests {
         );
         assert!(
             heights[0][1] < heights[1][1] && heights[1][1] < heights[2][1],
-            "expected topbar.workspace-switcher height to increase with zoom: {:?}",
+            "expected topbar.file-menu height to increase with zoom: {:?}",
             heights
         );
 
         let mut state_125 = StudioState::blank();
         state_125.ui_zoom_percent = 125;
         let topbar_ids = [
-            "topbar.workspace-switcher",
+            "topbar.file-menu",
             "topbar.doc-tabs",
             "topbar.doc-tab.0",
             "topbar.doc-new",
-            "topbar.home",
+            "topbar.undo",
+            "topbar.redo",
             "topbar.search",
             "topbar.assistant",
+            "topbar.zen",
         ];
-        let mut wanted_125 = Vec::with_capacity(topbar_ids.len() + 1);
+        let mut wanted_125 = Vec::with_capacity(topbar_ids.len() + 3);
         wanted_125.extend_from_slice(&topbar_ids);
+        wanted_125.push("rail.workspaces");
+        wanted_125.push("rail.part");
         wanted_125.push("status.ui-zoom");
         let rects_125 = inspect_rendered_dom_rects(&state_125, 1280, 720, 1.0, &wanted_125)?;
         for &id in &topbar_ids {
@@ -1155,7 +1173,13 @@ mod tests {
             "1280x720@125%: expected status.ui-zoom height >= 24.0, got {zoom_rect:?}"
         );
 
-        let compact_wanted = ["status.ui-zoom", "topbar.workspace-switcher", "hud.fit"];
+        let compact_wanted = [
+            "status.ui-zoom",
+            "topbar.file-menu",
+            "rail.workspaces",
+            "rail.part",
+            "hud.fit",
+        ];
         let rects_compact =
             inspect_rendered_dom_rects(&state_125, 1024, 640, 1.0, &compact_wanted)?;
         for &id in &compact_wanted {

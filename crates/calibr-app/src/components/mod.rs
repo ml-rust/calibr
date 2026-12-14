@@ -19,6 +19,7 @@ pub mod tool_strip;
 pub mod top_bar;
 pub mod viewport;
 pub mod widgets;
+pub mod workspace_rail;
 
 pub use assistant::{CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot};
 pub use icons::{BrandMark, CadIcon, CadIconSvg};

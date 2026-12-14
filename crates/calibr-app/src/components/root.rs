@@ -24,6 +24,7 @@ use crate::components::tool_strip::{ToolStrip, execute_toolbar_action};
 use crate::components::top_bar::TopBar;
 use crate::components::viewport::{Viewport, dispatch_open_file};
 use crate::components::widgets::{OverlayPortalState, PopoverRegistry, ShellOverlayPortal};
+use crate::components::workspace_rail::WorkspaceRail;
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
 use crate::scenes::default_launch_state;
 #[cfg(not(target_arch = "wasm32"))]
@@ -506,6 +507,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let (
         theme,
         zen_mode,
+        workspace,
         left_open,
         right_open,
         show_start_hub,
@@ -537,6 +539,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         (
             app.theme,
             app.zen_mode,
+            app.workspace,
             !app.zen_mode && app.left_dock_open,
             !app.zen_mode && app.inspector.is_docked(),
             app.show_start_hub,
@@ -557,11 +560,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         "studio-shell"
     };
 
-    let body_cls = match (left_open, right_open) {
-        (true, true) => "studio-body studio-body-3col",
-        (true, false) => "studio-body studio-body-left",
-        (false, true) => "studio-body studio-body-right",
-        (false, false) => "studio-body studio-body-1col",
+    let body_cls = if zen_mode {
+        "studio-body studio-body-zen"
+    } else {
+        match (left_open, right_open) {
+            (true, true) => "studio-body studio-body-3col",
+            (true, false) => "studio-body studio-body-left",
+            (false, true) => "studio-body studio-body-right",
+            (false, false) => "studio-body studio-body-1col",
+        }
     };
 
     let font_override = crate::screenshots::font_override_css();
@@ -611,14 +618,19 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 }
             },
             TopBar {}
-            if !zen_mode {
-                ToolStrip {}
-            }
             main { class: "{body_cls}",
+                if !zen_mode {
+                    WorkspaceRail {}
+                }
                 if left_open {
                     Sidebar {}
                 }
-                Viewport {}
+                div { class: "central-region",
+                    if !zen_mode && workspace != WorkspaceMode::Sim {
+                        ToolStrip {}
+                    }
+                    Viewport {}
+                }
                 if right_open {
                     Inspector {}
                 }

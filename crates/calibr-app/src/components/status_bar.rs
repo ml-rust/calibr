@@ -1,13 +1,12 @@
-//! Bottom Status Bar (`28 px`): units, manifold/DOF status,
-//! real measured render time (`ms`), navigation preset, UI zoom, and selection counter.
+//! Bottom Status Bar (`28 px`): units, coordinate context, sketch/drafting toggles,
+//! selection counter, projection readout, navigation preset, and UI zoom.
 
-use calibr::view::NavPreset;
+use calibr::view::{NavPreset, ProjectionMode};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption};
-use crate::document::compute_scene_mass_props;
 use crate::settings::{UI_ZOOM_PRESETS, nav_preset_slug, parse_nav_preset};
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -21,47 +20,47 @@ pub fn StatusBar() -> Element {
 
     let (
         unit_label,
+        coord_context,
         dof_label,
-        workspace,
         in_sketch,
         active_profile,
         nav_preset,
         selection_label,
-        mass_measure_label,
+        projection_label,
         osnap_enabled,
         ortho_enabled,
         ui_zoom_percent,
     ) = {
         let app = state.read();
-        let mm_label = if let Some((res, _)) = app.active_measures.last() {
-            format!("Dist {:.2} mm", res.min_distance_mm)
+        let in_sketch = app.in_sketch_session();
+        let coord_context = if in_sketch {
+            "XY plane".to_owned()
+        } else if app.workspace == WorkspaceMode::Drawing {
+            app.paper_sheets
+                .get(app.active_sheet_index)
+                .map_or_else(|| "Sheet 1".to_owned(), |s| s.name.clone())
         } else {
-            let (vol_cm3, _area_cm2, mass_g) = compute_scene_mass_props(&app.scene);
-            if vol_cm3 > 1e-6 {
-                format!("{vol_cm3:.2} cm³ · {mass_g:.1} g")
-            } else {
-                "0.00 cm³ · 0.0 g".to_string()
-            }
+            "Global coordinates".to_owned()
+        };
+        let projection_label = match app.scene.camera.projection {
+            ProjectionMode::Orthographic => "Orthographic",
+            ProjectionMode::Perspective => "Perspective",
         };
         (
             app.unit_label.clone(),
+            coord_context,
             app.sketch_dof_label.clone(),
-            app.workspace,
-            app.in_sketch_session(),
+            in_sketch,
             app.active_profile,
             app.nav_preset,
             app.selection_label.clone(),
-            mm_label,
+            projection_label,
             app.osnap_enabled,
             app.ortho_enabled,
             app.ui_zoom_percent,
         )
     };
-    let show_dof_chip = !dof_label.is_empty()
-        && (!dof_label.contains("Sketch DOF")
-            || in_sketch
-            || (active_profile == WorkspaceProfile::Drafting2d
-                && workspace != WorkspaceMode::Drawing));
+    let show_drafting_controls = in_sketch || active_profile == WorkspaceProfile::Drafting2d;
 
     let nav_options: Vec<SelectOption> = NavPreset::all()
         .iter()
@@ -76,54 +75,60 @@ pub fn StatusBar() -> Element {
         footer { class: "status-bar",
             div { class: "status-left",
                 span { class: "status-readout mono", "{unit_label}" }
-                if show_dof_chip {
-                    div { class: "status-sep" }
-                    span { class: "status-readout", "{dof_label}" }
-                }
                 div { class: "status-sep" }
-                button {
-                    id: "status.osnap",
-                    class: if osnap_enabled {
-                        "status-toggle active mono"
-                    } else {
-                        "status-toggle mono"
-                    },
-                    title: "Toggle Object Snap (F3)",
-                    onmounted: move |evt| {
-                        register_mounted_node(mounted_nodes, state, "status.osnap", evt.data());
-                    },
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::StatusToggleOsnap);
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    "F3 OSNAP"
-                }
-                button {
-                    id: "status.ortho",
-                    class: if ortho_enabled {
-                        "status-toggle active mono"
-                    } else {
-                        "status-toggle mono"
-                    },
-                    title: "Toggle Orthogonal Lock (F8)",
-                    onmounted: move |evt| {
-                        register_mounted_node(mounted_nodes, state, "status.ortho", evt.data());
-                    },
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::StatusToggleOrtho);
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    "F8 ORTHO"
+                span { class: "status-readout", "{coord_context}" }
+                if show_drafting_controls {
+                    if !dof_label.is_empty() {
+                        div { class: "status-sep" }
+                        span { class: "status-readout", "{dof_label}" }
+                    }
+                    div { class: "status-sep" }
+                    button {
+                        id: "status.osnap",
+                        class: if osnap_enabled {
+                            "status-toggle active mono"
+                        } else {
+                            "status-toggle mono"
+                        },
+                        title: "Toggle Object Snap (F3)",
+                        onmounted: move |evt| {
+                            register_mounted_node(mounted_nodes, state, "status.osnap", evt.data());
+                        },
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(&StudioAction::StatusToggleOsnap);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "F3 OSNAP"
+                    }
+                    button {
+                        id: "status.ortho",
+                        class: if ortho_enabled {
+                            "status-toggle active mono"
+                        } else {
+                            "status-toggle mono"
+                        },
+                        title: "Toggle Orthogonal Lock (F8)",
+                        onmounted: move |evt| {
+                            register_mounted_node(mounted_nodes, state, "status.ortho", evt.data());
+                        },
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(&StudioAction::StatusToggleOrtho);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "F8 ORTHO"
+                    }
                 }
             }
 
             div { class: "status-center" }
 
             div { class: "status-right",
-                span { class: "status-readout mono", "{mass_measure_label}" }
-                div { class: "status-sep" }
+                span { class: "status-readout", "{selection_label}" }
+                span { class: "status-readout", "·" }
+                span { class: "status-readout", "{projection_label}" }
+                span { class: "status-readout", "·" }
                 PopoverSelect {
                     id: "status.nav-preset".to_owned(),
                     label: "Nav".to_owned(),
@@ -138,7 +143,7 @@ pub fn StatusBar() -> Element {
                         sync_bridge(&bridge.read(), &app);
                     },
                 }
-                div { class: "status-sep" }
+                span { class: "status-readout", "·" }
                 PopoverSelect {
                     id: "status.ui-zoom".to_owned(),
                     label: "UI".to_owned(),
@@ -154,8 +159,6 @@ pub fn StatusBar() -> Element {
                         }
                     },
                 }
-                div { class: "status-sep" }
-                span { class: "status-readout mono", "{selection_label}" }
             }
         }
     }

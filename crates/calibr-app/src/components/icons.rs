@@ -1,4 +1,4 @@
-//! Pure-Rust inline SVG CAD icon system (`18px` / `16px` / `14px`, `stroke-width: 1.5`).
+//! Pure-Rust inline SVG CAD icon system (`24x24` Calibr UI v0.2 and `18x18` legacy glyphs).
 
 use dioxus_native::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,8 @@ pub enum CadIcon {
     Part,
     /// Planar 2D constraint sketch workspace.
     Sketch,
+    /// NURBS surface and mesh modelling workspace.
+    Surface,
     /// Multi-part assembly and mate constraints workspace.
     Assembly,
     /// 2D engineering drawing and GD&T projection workspace.
@@ -18,8 +20,50 @@ pub enum CadIcon {
     SheetMetal,
     /// Structural FEA and modal simulation workspace.
     Sim,
+    /// Mechanism motion and kinematic playback workspace.
+    Motion,
     /// Inspection, sectioning, and measurement workspace.
     Inspect,
+    /// Subtractive CNC and additive manufacturing workspace.
+    Manufacturing,
+    /// Photorealistic scene, camera, and environment render workspace.
+    Render,
+    /// AI Assistant sparkle icon.
+    Assistant,
+    /// Application preferences and settings sliders.
+    Settings,
+    /// Overflow / context menu horizontal ellipsis.
+    MoreHorizontal,
+    /// Add valid child item (`+`).
+    Plus,
+    /// Execute study, simulation, or timeline playback.
+    Play,
+    /// Fixed or constrained structural support symbol.
+    Support,
+    /// Distributed structural load arrows.
+    Load,
+    /// Directional force vector arrow.
+    Force,
+    /// Geometry collector target reticle.
+    Target,
+    /// Coordinate origin axes glyph.
+    Origin,
+    /// Parametric expression variable (`fx`).
+    Parameter,
+    /// Physical material crosshatch circle.
+    Material,
+    /// Threaded fastener / bolt preload symbol.
+    Bolt,
+    /// Time-series or convergence chart plot.
+    Chart,
+    /// Generated NC / post-processor code glyph.
+    Code,
+    /// Fit model to viewport bounds.
+    Fit,
+    /// Planar face selection glyph.
+    Face,
+    /// Raw machining stock bounding block.
+    Stock,
     /// Linear boss extrusion (`add` teal arrow).
     Extrude,
     /// Subtractive pocket/cut extrusion (`cut` coral arrow).
@@ -127,15 +171,37 @@ pub enum CadIcon {
 }
 
 impl CadIcon {
-    /// All 59 vector CAD icons in deterministic display order.
-    pub const ALL: [Self; 59] = [
+    /// All 81 vector CAD icons in deterministic display order.
+    pub const ALL: [Self; 81] = [
         Self::Part,
         Self::Sketch,
+        Self::Surface,
         Self::Assembly,
         Self::Drawing,
         Self::SheetMetal,
         Self::Sim,
+        Self::Motion,
         Self::Inspect,
+        Self::Manufacturing,
+        Self::Render,
+        Self::Assistant,
+        Self::Settings,
+        Self::MoreHorizontal,
+        Self::Plus,
+        Self::Play,
+        Self::Support,
+        Self::Load,
+        Self::Force,
+        Self::Target,
+        Self::Origin,
+        Self::Parameter,
+        Self::Material,
+        Self::Bolt,
+        Self::Chart,
+        Self::Code,
+        Self::Fit,
+        Self::Face,
+        Self::Stock,
         Self::Extrude,
         Self::CutExtrude,
         Self::Revolve,
@@ -196,11 +262,33 @@ impl CadIcon {
         match self {
             Self::Part => "Part",
             Self::Sketch => "Sketch",
+            Self::Surface => "Surface",
             Self::Assembly => "Assembly",
             Self::Drawing => "Drawing",
             Self::SheetMetal => "Sheet Metal",
             Self::Sim => "Simulation",
+            Self::Motion => "Motion",
             Self::Inspect => "Inspect",
+            Self::Manufacturing => "Manufacturing",
+            Self::Render => "Render",
+            Self::Assistant => "Assistant",
+            Self::Settings => "Settings",
+            Self::MoreHorizontal => "More Actions",
+            Self::Plus => "Add",
+            Self::Play => "Run",
+            Self::Support => "Support",
+            Self::Load => "Load",
+            Self::Force => "Force",
+            Self::Target => "Target",
+            Self::Origin => "Origin",
+            Self::Parameter => "Parameter",
+            Self::Material => "Material",
+            Self::Bolt => "Bolt",
+            Self::Chart => "Chart",
+            Self::Code => "Code",
+            Self::Fit => "Fit View",
+            Self::Face => "Face",
+            Self::Stock => "Stock",
             Self::Extrude => "Extrude",
             Self::CutExtrude => "Cut Extrude",
             Self::Revolve => "Revolve",
@@ -302,6 +390,28 @@ impl CadIcon {
             Self::Zen => "Collapse chrome docks for maximum 3D viewport focus.",
             Self::Mention => "Reference this item in the Assistant chat.",
             Self::Rollback => "Roll back feature history to this feature.",
+            Self::Surface => "Construct NURBS curves, patches, and knit surfaces.",
+            Self::Manufacturing => "Create CNC toolpaths or additive build setups.",
+            Self::Motion => "Simulate mechanism joints and kinematic motion.",
+            Self::Render => "Configure scene lighting, cameras, and materials.",
+            Self::Assistant => "Open the engineering AI Assistant.",
+            Self::Settings => "Open application preferences and settings.",
+            Self::MoreHorizontal => "Open contextual actions for this item.",
+            Self::Plus => "Add a valid child object.",
+            Self::Play => "Run simulation study or playback timeline.",
+            Self::Support => "Define a structural restraint or support.",
+            Self::Load => "Apply a distributed load or pressure.",
+            Self::Force => "Apply a directional force vector.",
+            Self::Target => "Pick target geometry for this collector.",
+            Self::Origin => "Reference the part coordinate origin and axes.",
+            Self::Parameter => "Edit parametric expression variables.",
+            Self::Material => "Assign physical material properties.",
+            Self::Bolt => "Define threaded bolt preload or fastener.",
+            Self::Chart => "Inspect plot and convergence results.",
+            Self::Code => "Preview generated NC or post-processor output.",
+            Self::Fit => "Fit the active model to the viewport.",
+            Self::Face => "Select or inspect a B-Rep face.",
+            Self::Stock => "Configure raw machining stock bounds.",
             Self::Slot => "Sketch a straight obround slot with semicircular ends.",
             Self::Polygon => "Sketch a regular N-sided polygon.",
             Self::Ellipse => "Sketch a closed 2D ellipse from center and major axis.",
@@ -358,97 +468,197 @@ pub fn BrandMark(#[props(default = 20)] size: u32) -> Element {
     }
 }
 
+/// Returns `(view_box, stroke_width)` for a given [`CadIcon`].
+const fn icon_svg_metrics(icon: CadIcon) -> (&'static str, &'static str) {
+    match icon {
+        CadIcon::Part
+        | CadIcon::Sketch
+        | CadIcon::Surface
+        | CadIcon::Assembly
+        | CadIcon::Drawing
+        | CadIcon::SheetMetal
+        | CadIcon::Sim
+        | CadIcon::Motion
+        | CadIcon::Inspect
+        | CadIcon::Manufacturing
+        | CadIcon::Render
+        | CadIcon::Assistant
+        | CadIcon::Settings
+        | CadIcon::Plus
+        | CadIcon::Play
+        | CadIcon::Support
+        | CadIcon::Load
+        | CadIcon::Force
+        | CadIcon::Target
+        | CadIcon::Origin
+        | CadIcon::Parameter
+        | CadIcon::Material
+        | CadIcon::Bolt
+        | CadIcon::Chart
+        | CadIcon::Code
+        | CadIcon::Fit
+        | CadIcon::Face
+        | CadIcon::Stock
+        | CadIcon::Extrude
+        | CadIcon::CutExtrude
+        | CadIcon::Revolve
+        | CadIcon::Hole
+        | CadIcon::Fillet
+        | CadIcon::Chamfer
+        | CadIcon::PatternLinear
+        | CadIcon::Mirror
+        | CadIcon::Undo
+        | CadIcon::Redo
+        | CadIcon::Search
+        | CadIcon::Moon
+        | CadIcon::Eye
+        | CadIcon::Lock
+        | CadIcon::Folder
+        | CadIcon::ChevronDown
+        | CadIcon::ChevronRight
+        | CadIcon::Layers => ("0 0 24 24", "1.7"),
+        CadIcon::MoreHorizontal => ("0 0 24 24", "3.6"),
+        _ => ("0 0 18 18", "1.5"),
+    }
+}
+
 /// Renders a crisp inline SVG for any [`CadIcon`] at `size x size` pixels.
 #[component]
 pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
     let dim = format!("{size}");
+    let (view_box, stroke_width) = icon_svg_metrics(icon);
     rsx! {
         svg {
             width: "{dim}",
             height: "{dim}",
-            view_box: "0 0 18 18",
+            view_box: "{view_box}",
             fill: "none",
             xmlns: "http://www.w3.org/2000/svg",
             stroke: "currentColor",
-            stroke_width: "1.5",
+            stroke_width: "{stroke_width}",
             stroke_linecap: "round",
             stroke_linejoin: "round",
             match icon {
-                CadIcon::Part | CadIcon::Cube => rsx! {
+                CadIcon::Part => rsx! {
+                    path { d: "M3 7 12 2 21 7V17L12 22 3 17ZM3 7 12 12 21 7M12 12V22" }
+                },
+                CadIcon::Cube => rsx! {
                     polygon { points: "9,2 15.5,5.5 15.5,12.5 9,16 2.5,12.5 2.5,5.5" }
                     polyline { points: "2.5,5.5 9,9 15.5,5.5" }
                     line { x1: "9", y1: "9", x2: "9", y2: "16" }
                 },
                 CadIcon::Sketch => rsx! {
-                    rect { x: "3", y: "3", width: "12", height: "12", rx: "1.5" }
-                    line { x1: "3", y1: "12", x2: "15", y2: "6" }
-                    circle { cx: "6", cy: "10.5", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
-                    circle { cx: "12", cy: "7.5", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    path { d: "M11 4H3V21H20V14M7 16 8 12 18 2 22 6 12 16ZM16 4 20 8" }
+                },
+                CadIcon::Surface => rsx! {
+                    path { d: "M2 7Q7 1 13 6T22 5L20 17Q16 22 10 17T2 19ZM4 13Q8 9 12 12T21 12M12 6 10 17" }
                 },
                 CadIcon::Assembly => rsx! {
-                    polygon { points: "6,2.5 10.5,5 10.5,10 6,12.5 1.5,10 1.5,5" }
-                    polygon { points: "12,6 16.5,8.5 16.5,13.5 12,16 7.5,13.5 7.5,8.5", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M2 7 8 4 14 7V14L8 17 2 14ZM2 7 8 10 14 7M8 10V17M14 9 17 8 22 11V18L16 21 11 18V16M14 13 16 14 22 11M16 14V21" }
                 },
                 CadIcon::Drawing => rsx! {
-                    rect { x: "2.5", y: "3", width: "13", height: "12", rx: "1" }
-                    line { x1: "2.5", y1: "11.5", x2: "15.5", y2: "11.5" }
-                    line { x1: "10", y1: "11.5", x2: "10", y2: "15" }
-                    circle { cx: "7.5", cy: "7.2", r: "2.2" }
+                    path { d: "M5 2H15L20 7V22H5ZM15 2V7H20M8 11H16V16H8ZM8 19H15" }
                 },
                 CadIcon::SheetMetal => rsx! {
-                    polyline { points: "2.5,13 7.5,13 10.5,5 15.5,5" }
-                    line { x1: "7.5", y1: "13", x2: "7.5", y2: "15.5", class: "svg-accent", stroke: "currentColor" }
-                    line { x1: "10.5", y1: "2.5", x2: "10.5", y2: "5", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M3 5 10 2V12L21 16 14 21 3 16ZM3 16 10 12" }
                 },
                 CadIcon::Sim => rsx! {
-                    polygon { points: "9,2.5 15.5,14 2.5,14" }
-                    line { x1: "9", y1: "2.5", x2: "9", y2: "14" }
-                    line { x1: "5.8", y1: "8.2", x2: "12.2", y2: "8.2", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M12 2 22 20H2ZM7 11H17L12 20 7 11ZM7 11 17 11M12 2V11" }
+                },
+                CadIcon::Motion => rsx! {
+                    path { d: "M5 5A10 10 0 0 1 21 12M21 6V12H15M19 19A10 10 0 0 1 3 12M3 18V12H9M10 8 16 12 10 16Z" }
                 },
                 CadIcon::Inspect => rsx! {
-                    circle { cx: "8", cy: "8", r: "4.8" }
-                    line { x1: "11.6", y1: "11.6", x2: "15.5", y2: "15.5" }
-                    line { x1: "6", y1: "8", x2: "10", y2: "8", class: "svg-accent", stroke: "currentColor" }
-                    line { x1: "8", y1: "6", x2: "8", y2: "10", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M2 16 16 2 22 8 8 22ZM6 12 9 15M10 8 12 10M14 4 17 7" }
+                },
+                CadIcon::Manufacturing => rsx! {
+                    path { d: "M7 2H17V7L14 10H10L7 7ZM10 10V16H14V10M10 14 14 12M3 15V21H21V15M3 18H7M17 18H21" }
+                },
+                CadIcon::Render => rsx! {
+                    path { d: "M3 7H7L9 4H15L17 7H21V20H3ZM16 13A4 4 0 1 0 8 13 4 4 0 1 0 16 13" }
+                },
+                CadIcon::Assistant => rsx! {
+                    path { d: "M10 2Q11 11 19 12Q11 13 10 22Q9 13 1 12Q9 11 10 2ZM19 2V8M16 5H22" }
+                },
+                CadIcon::Settings => rsx! {
+                    path { d: "M3 6H8M12 6H21M3 18H13M17 18H21M12 6A2 2 0 1 1 8 6 2 2 0 1 1 12 6M17 18A2 2 0 1 1 13 18 2 2 0 1 1 17 18" }
+                },
+                CadIcon::MoreHorizontal => rsx! {
+                    path { d: "M5 12h.2M12 12h.2M19 12h.2" }
+                },
+                CadIcon::Plus => rsx! {
+                    path { d: "M5 12H19M12 5V19" }
+                },
+                CadIcon::Play => rsx! {
+                    path { d: "M6 3 20 12 6 21Z" }
+                },
+                CadIcon::Support => rsx! {
+                    path { d: "M12 3 20 15H4ZM2 15H22M7 15 3 20M13 15 9 20M19 15 15 20" }
+                },
+                CadIcon::Load => rsx! {
+                    path { d: "M3 3V16M12 3V16M21 3V16M1 13 3 16 5 13M9 13 12 16 15 13M19 13 21 16 23 13M2 21H22" }
+                },
+                CadIcon::Force => rsx! {
+                    path { d: "M12 2V19M5 12 12 19 19 12" }
+                },
+                CadIcon::Target => rsx! {
+                    path { d: "M20 12A8 8 0 1 0 4 12 8 8 0 1 0 20 12M1 12H8M16 12H23M12 1V8M12 16V23" }
+                },
+                CadIcon::Origin => rsx! {
+                    path { d: "M5 19V3M5 19H21M5 19 17 7M2 6 5 3 8 6M18 16 21 19 18 22" }
+                },
+                CadIcon::Parameter => rsx! {
+                    path { d: "M5 20Q9 23 10 14L12 6Q13 2 17 4M6 10H16M15 14 21 20M21 14 15 20" }
+                },
+                CadIcon::Material => rsx! {
+                    path { d: "M21 12A9 9 0 1 0 3 12 9 9 0 1 0 21 12M4 15 15 4M7 19 19 7M11 21 21 11" }
+                },
+                CadIcon::Bolt => rsx! {
+                    path { d: "M6 3H18V7H6ZM9 7V21H15V7M9 13 15 10M9 18 15 15" }
+                },
+                CadIcon::Chart => rsx! {
+                    path { d: "M3 3V21H22M7 16 12 10 15 13 21 5" }
+                },
+                CadIcon::Code => rsx! {
+                    path { d: "M7 6 1 12 7 18M17 6 23 12 17 18M14 3 10 21" }
+                },
+                CadIcon::Fit => rsx! {
+                    path { d: "M3 9V3H9M15 3H21V9M3 15V21H9M15 21H21V15M8 12H16M12 8V16" }
+                },
+                CadIcon::Face => rsx! {
+                    path { d: "M4 8 20 3V16L4 21ZM9 11 15 9V13L9 15Z" }
+                },
+                CadIcon::Stock => rsx! {
+                    path { d: "M3 7 12 2 21 7V17L12 22 3 17ZM3 7 12 12 21 7M12 12V22M7 10V18M17 10V18" }
                 },
                 CadIcon::Extrude => rsx! {
-                    rect { x: "3", y: "10.5", width: "12", height: "4.5", rx: "1" }
-                    line { x1: "9", y1: "10.5", x2: "9", y2: "3", class: "svg-accent", stroke: "currentColor" }
-                    polyline { points: "6,5.8 9,2.8 12,5.8", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M3 16 12 12 21 16 12 21ZM12 12V2M8 6 12 2 16 6" }
                 },
                 CadIcon::CutExtrude => rsx! {
-                    rect { x: "3", y: "3.5", width: "12", height: "11", rx: "1" }
-                    line { x1: "9", y1: "4.5", x2: "9", y2: "12", class: "svg-cut", stroke: "currentColor" }
-                    polyline { points: "6.2,9.2 9,12.2 11.8,9.2", class: "svg-cut", stroke: "currentColor" }
+                    path { d: "M3 16 12 12 21 16 12 21ZM12 2V13M8 9 12 13 16 9" }
                 },
                 CadIcon::Revolve => rsx! {
-                    line { x1: "4", y1: "2.5", x2: "4", y2: "15.5", stroke_dasharray: "2 2" }
-                    path { d: "M6.5 4.5 C12.5 4.5 14.5 7 14.5 9 C14.5 11 12.5 13.5 6.5 13.5", class: "svg-accent", stroke: "currentColor" }
-                    polyline { points: "8.5,11.5 6.3,13.5 8.8,15" }
+                    path { d: "M12 2V22M9 5H5V14H9M4 16C-3 9 24 5 21 13Q20 16 15 16M17 13 14 16 17 19" }
                 },
                 CadIcon::Hole => rsx! {
-                    ellipse { cx: "9", cy: "5.2", rx: "4.8", ry: "2.2" }
-                    line { x1: "4.2", y1: "5.2", x2: "4.2", y2: "12.8" }
-                    line { x1: "13.8", y1: "5.2", x2: "13.8", y2: "12.8" }
-                    path { d: "M4.2 12.8 A4.8 2.2 0 0 0 13.8 12.8" }
+                    path { d: "M2 8 12 3 22 8V17L12 22 2 17ZM2 8 12 13 22 8M16 8A4 2 0 1 0 8 8 4 2 0 1 0 16 8" }
                 },
-                CadIcon::Fillet | CadIcon::Fillet2d => rsx! {
+                CadIcon::Fillet => rsx! {
+                    path { d: "M4 3V20H21M9 3Q9 15 21 15" }
+                },
+                CadIcon::Fillet2d => rsx! {
                     path { d: "M3 14.5 L3 8.5 A5.5 5.5 0 0 1 8.5 3 L14.5 3" }
                     path { d: "M3 8.5 A5.5 5.5 0 0 1 8.5 3", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Chamfer => rsx! {
-                    polyline { points: "3,14.5 3,8 8,3 14.5,3" }
-                    line { x1: "3", y1: "8", x2: "8", y2: "3", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M4 3V20H21M9 3V8L16 15H21" }
                 },
                 CadIcon::Shell => rsx! {
                     rect { x: "2.5", y: "3", width: "13", height: "12", rx: "1.5" }
                     rect { x: "5.5", y: "6", width: "7", height: "6", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::PatternLinear => rsx! {
-                    rect { x: "2.5", y: "3", width: "4.5", height: "4.5", rx: "0.8" }
-                    rect { x: "11", y: "3", width: "4.5", height: "4.5", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
-                    rect { x: "2.5", y: "10.5", width: "4.5", height: "4.5", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
-                    rect { x: "11", y: "10.5", width: "4.5", height: "4.5", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z" }
                 },
                 CadIcon::PatternCircular => rsx! {
                     circle { cx: "9", cy: "9", r: "5.5", stroke_dasharray: "2 2" }
@@ -458,9 +668,7 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                     circle { cx: "3.5", cy: "9", r: "1.5", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Mirror => rsx! {
-                    line { x1: "9", y1: "2.5", x2: "9", y2: "15.5", stroke_dasharray: "2 2" }
-                    polygon { points: "3,5 7,9 3,13" }
-                    polygon { points: "15,5 11,9 15,13", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M12 2V22M8 6 2 18H8ZM16 6 22 18H16Z" }
                 },
                 CadIcon::MoveFace => rsx! {
                     rect { x: "3", y: "4", width: "6", height: "10", rx: "1" }
@@ -555,16 +763,13 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                     line { x1: "9", y1: "12", x2: "12", y2: "9" }
                 },
                 CadIcon::Undo => rsx! {
-                    path { d: "M6 6.5 L3 9.5 L6 12.5" }
-                    path { d: "M3.5 9.5 H11.5 A3.5 3.5 0 0 1 11.5 15 H8" }
+                    path { d: "M9 5 3 11 9 17M3 11H15Q21 11 21 19" }
                 },
                 CadIcon::Redo => rsx! {
-                    path { d: "M12 6.5 L15 9.5 L12 12.5" }
-                    path { d: "M14.5 9.5 H6.5 A3.5 3.5 0 0 0 6.5 15 H10" }
+                    path { d: "M15 5 21 11 15 17M21 11H9Q3 11 3 19" }
                 },
                 CadIcon::Search => rsx! {
-                    circle { cx: "8", cy: "8", r: "4.8" }
-                    line { x1: "11.6", y1: "11.6", x2: "15.2", y2: "15.2" }
+                    path { d: "M17 10A7 7 0 1 0 3 10 7 7 0 1 0 17 10M15 15 21 21" }
                 },
                 CadIcon::Sun => rsx! {
                     circle { cx: "9", cy: "9", r: "3.2" }
@@ -574,7 +779,7 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                     line { x1: "14", y1: "9", x2: "16", y2: "9" }
                 },
                 CadIcon::Moon => rsx! {
-                    path { d: "M13.5 11.5 A5.5 5.5 0 1 1 6.5 4.5 A4.5 4.5 0 0 0 13.5 11.5 Z" }
+                    path { d: "M20 15A9 9 0 0 1 9 3 9.5 9.5 0 1 0 20 15Z" }
                 },
                 CadIcon::Export => rsx! {
                     path { d: "M3 11.5 V14.5 H15 V11.5" }
@@ -587,12 +792,10 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                     line { x1: "6.2", y1: "9.2", x2: "11.8", y2: "9.2", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Lock => rsx! {
-                    rect { x: "4", y: "8.2", width: "10", height: "6.8", rx: "1.2" }
-                    path { d: "M6.2 8.2 V6 A2.8 2.8 0 0 1 11.8 6 V8.2" }
+                    path { d: "M5 10H19V21H5ZM8 10V7A4 4 0 0 1 16 7V10M12 14V17" }
                 },
                 CadIcon::Eye => rsx! {
-                    path { d: "M1.5 9 C3.5 3.2 14.5 3.2 16.5 9 C14.5 14.8 3.5 14.8 1.5 9 Z" }
-                    circle { cx: "9", cy: "9", r: "2.25" }
+                    path { d: "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12A3 3 0 1 0 9 12 3 3 0 1 0 15 12" }
                 },
                 CadIcon::EyeOff => rsx! {
                     path { d: "M1.5 9 C3.5 3.8 14.5 3.8 16.5 9" }
@@ -612,22 +815,20 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                     line { x1: "11.5", y1: "6.5", x2: "6.5", y2: "11.5", class: "svg-danger", stroke: "currentColor" }
                 },
                 CadIcon::Folder => rsx! {
-                    path { d: "M2.5 5 H7 L8.5 6.8 H15.5 V14 H2.5 Z" }
+                    path { d: "M2 5H10L12 8H22V20H2ZM2 10H22" }
                 },
                 CadIcon::ChevronDown => rsx! {
-                    polyline { points: "4.5,6.8 9,11.3 13.5,6.8" }
+                    path { d: "M6 9 12 15 18 9" }
                 },
                 CadIcon::ChevronRight => rsx! {
-                    polyline { points: "6.8,4.5 11.3,9 6.8,13.5" }
+                    path { d: "M9 6 15 12 9 18" }
                 },
                 CadIcon::Diff => rsx! {
                     rect { x: "2.5", y: "3.5", width: "5.5", height: "11", rx: "1" }
                     rect { x: "10", y: "3.5", width: "5.5", height: "11", rx: "1", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Layers => rsx! {
-                    polygon { points: "9,3 15.5,6.5 9,10 2.5,6.5" }
-                    polyline { points: "2.5,10 9,13.5 15.5,10" }
-                    polyline { points: "2.5,13 9,16.5 15.5,13", class: "svg-accent", stroke: "currentColor" }
+                    path { d: "M2 7 12 2 22 7 12 12ZM2 12 12 17 22 12M2 17 12 22 22 17" }
                 },
                 CadIcon::Zen => rsx! {
                     polyline { points: "3,6.5 3,3 6.5,3" }

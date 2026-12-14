@@ -1107,22 +1107,44 @@ pub(crate) fn studio_action_input_schema() -> Value {
         ),
         branch(
             "sim_set_study_kind",
-            "Set the FEA study formulation (static, modal, buckling, h_adaptive, orthotropic, or thermo_mech).",
+            "Set the FEA study formulation (static, modal, buckling, h_adaptive, orthotropic, thermo_mech, thermal, simp, contact, bolt_preload, or elastoplastic).",
             props(&[(
                 "kind",
                 json!({
                     "type": "string",
-                    "enum": ["static", "modal", "buckling", "h_adaptive", "orthotropic", "thermo_mech"]
+                    "enum": [
+                        "static",
+                        "modal",
+                        "buckling",
+                        "h_adaptive",
+                        "orthotropic",
+                        "thermo_mech",
+                        "thermal",
+                        "simp",
+                        "contact",
+                        "bolt_preload",
+                        "elastoplastic"
+                    ]
                 }),
             )]),
             &["kind"],
         ),
         branch(
             "sim_set_plot_mode",
-            "Set the FEA post-processing scalar plot mode (von_mises, displacement, or fos).",
+            "Set the FEA post-processing scalar plot mode (von_mises, displacement, fos, temperature, density, or plastic_strain).",
             props(&[(
                 "mode",
-                json!({ "type": "string", "enum": ["von_mises", "displacement", "fos"] }),
+                json!({
+                    "type": "string",
+                    "enum": [
+                        "von_mises",
+                        "displacement",
+                        "fos",
+                        "temperature",
+                        "density",
+                        "plastic_strain"
+                    ]
+                }),
             )]),
             &["mode"],
         ),

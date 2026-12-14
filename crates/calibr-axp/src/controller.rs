@@ -654,14 +654,14 @@ pub enum StudioAction {
         /// Element order slug (`"tet4"` or `"tet10"`).
         order: String,
     },
-    /// Sets the FEA study formulation (`"static"`, `"modal"`, `"buckling"`, `"h_adaptive"`, `"orthotropic"`, or `"thermo_mech"`).
+    /// Sets the FEA study formulation (`"static"`, `"modal"`, `"buckling"`, `"h_adaptive"`, `"orthotropic"`, `"thermo_mech"`, `"thermal"`, `"simp"`, `"contact"`, `"bolt_preload"`, or `"elastoplastic"`).
     SimSetStudyKind {
         /// Study kind slug.
         kind: String,
     },
-    /// Sets the FEA post-processing scalar plot mode (`"von_mises"`, `"displacement"`, or `"fos"`).
+    /// Sets the FEA post-processing scalar plot mode (`"von_mises"`, `"displacement"`, `"fos"`, `"temperature"`, `"density"`, or `"plastic_strain"`).
     SimSetPlotMode {
-        /// Plot mode slug (`"von_mises"`, `"displacement"`, or `"fos"`).
+        /// Plot mode slug.
         mode: String,
     },
     /// Adds a structural support item (`Fixed`, `Roller`, `Pin`, `PrescribedDisplacement`, `Symmetry`, or `ElasticWinkler`).

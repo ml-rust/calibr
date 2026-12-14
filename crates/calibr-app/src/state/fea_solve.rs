@@ -5,15 +5,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cadr::brep::{FaceId, FaceSignature, Surface, SurfaceKind};
-use calibr::features::{KernelSolid, PartEvaluation};
-use calibr::model::BodyId;
+use calibr::features::{BodyState, KernelSolid, PartEvaluation};
+use calibr::model::{BodyId, EntityAnchor};
 use calibr::sim::{
-    AnalysisImprintMap, DirichletBc, ElementOrder, FixedTemperatureBc, HAdaptiveConfig,
-    HAdaptiveStep, IsotropicMaterial, LoadSpec, LocalizedRegionSpec, MeshControlSpec, NodalLoad,
-    OrthotropicMaterial, StaticFeaResult, StaticSolverConfig, SupportSpec, TargetGeometry, TetMesh,
+    AnalysisImprintMap, BoltPreloadSpec, ContactPairResult, ContactPairSpec, ContactSolverConfig,
+    ConvectionBc, DirichletBc, ElastoplasticConfig, ElementOrder, FixedTemperatureBc,
+    HAdaptiveConfig, HAdaptiveStep, IsotropicMaterial, LoadSpec, LocalizedRegionSpec,
+    MeshControlSpec, NodalLoad, OrthotropicMaterial, PlasticMaterial, SimError, StaticFeaResult,
+    StaticSolverConfig, SupportSpec, SurfaceHeatFlux, SurfaceTraction, TargetGeometry, TetMesh,
     ThermalMechanicalSpec, generate_tet_mesh_from_solid, generate_tet_mesh_with_controls,
-    solve_h_adaptive_static, solve_static_study, solve_tet_buckling_with_cancel,
-    solve_tet_modal_with_cancel, solve_tet_orthotropic_static, solve_tet_static_with_config,
+    solve_bolt_preload_static_multimaterial, solve_contact_static_multimaterial,
+    solve_h_adaptive_static, solve_simp_topology, solve_static_study,
+    solve_tet_buckling_with_cancel, solve_tet_elastoplastic, solve_tet_modal_with_cancel,
+    solve_tet_orthotropic_static, solve_tet_static_with_config, solve_tet_thermal_with_convections,
     solve_tet_thermomechanical,
 };
 use calibr::view::CadScene;
@@ -22,7 +26,8 @@ use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
 use super::{
-    SimLoadDirection, SimLoadKind, SimSetupState, SimStudyKind, SimSupportKind, SimTargetRegion,
+    SimBoltPreloadItem, SimContactMode, SimLoadDirection, SimLoadKind, SimSetupState, SimStudyKind,
+    SimSupportKind, SimTargetRegion, SimThermalBcKind,
 };
 use crate::error::AppError;
 
@@ -417,10 +422,74 @@ pub(crate) struct FeaSolveOutput {
     pub(crate) modal_frequencies_hz: Vec<f64>,
     pub(crate) h_adaptive_steps: Vec<HAdaptiveStep>,
     pub(crate) possible_singularity: bool,
+    pub(crate) temperatures_c: Option<Vec<f64>>,
+    pub(crate) thermal_min_temp_c: Option<f64>,
+    pub(crate) thermal_max_temp_c: Option<f64>,
+    pub(crate) simp_densities: Vec<f64>,
+    pub(crate) simp_initial_compliance: Option<f64>,
+    pub(crate) simp_final_compliance: Option<f64>,
+    pub(crate) simp_iterations: Option<usize>,
+    pub(crate) contact_pair_results: Vec<ContactPairResult>,
+    pub(crate) contact_iterations: Option<usize>,
+    pub(crate) contact_converged: Option<bool>,
+    pub(crate) bolt_closure_mm: Vec<f64>,
+    pub(crate) bolt_final_axial_force_n: Vec<f64>,
+    pub(crate) flange_clamping_force_n: Option<f64>,
+    pub(crate) flange_separated: Option<bool>,
+    pub(crate) nodal_plastic_strain: Vec<f64>,
+    pub(crate) max_plastic_strain: Option<f64>,
+    pub(crate) elastoplastic_converged: Option<bool>,
     pub(crate) setup_snapshot: SimSetupState,
 }
 
 impl FeaSolveOutput {
+    fn new(
+        study_title: &'static str,
+        backend_label: &'static str,
+        elem_tag: &'static str,
+        mesh: Arc<TetMesh>,
+        static_result: Option<Arc<StaticFeaResult>>,
+        nodal_displacement_mag_mm: Vec<f64>,
+        setup_snapshot: SimSetupState,
+    ) -> Self {
+        Self {
+            study_title,
+            backend_label,
+            elem_tag,
+            mesh,
+            static_result,
+            nodal_displacement_mag_mm,
+            total_applied_load_n: None,
+            total_reaction_n: None,
+            reaction_balance_residual_n: None,
+            net_applied_moment_nm: None,
+            net_reaction_moment_nm: None,
+            moment_balance_residual_n_m: None,
+            buckling_load_factor: None,
+            modal_frequencies_hz: Vec::new(),
+            h_adaptive_steps: Vec::new(),
+            possible_singularity: false,
+            temperatures_c: None,
+            thermal_min_temp_c: None,
+            thermal_max_temp_c: None,
+            simp_densities: Vec::new(),
+            simp_initial_compliance: None,
+            simp_final_compliance: None,
+            simp_iterations: None,
+            contact_pair_results: Vec::new(),
+            contact_iterations: None,
+            contact_converged: None,
+            bolt_closure_mm: Vec::new(),
+            bolt_final_axial_force_n: Vec::new(),
+            flange_clamping_force_n: None,
+            flange_separated: None,
+            nodal_plastic_strain: Vec::new(),
+            max_plastic_strain: None,
+            elastoplastic_converged: None,
+            setup_snapshot,
+        }
+    }
+
     #[must_use]
     pub(crate) fn peak_metric(&self) -> f32 {
         if let Some(static_res) = &self.static_result {
@@ -429,6 +498,10 @@ impl FeaSolveOutput {
                 .iter()
                 .map(|&s| von_mises_stress_mpa(s) as f32)
                 .fold(0.0_f32, f32::max)
+        } else if let Some(max_t) = self.thermal_max_temp_c {
+            max_t as f32
+        } else if let Some(comp) = self.simp_final_compliance {
+            comp as f32
         } else {
             self.nodal_displacement_mag_mm
                 .iter()
@@ -559,6 +632,7 @@ pub(crate) fn execute_sim_mesh(input: SimMeshInput) -> Result<SimMeshOutput, App
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_bcs_and_loads_for_mesh(
     nodes: &[[f64; 3]],
     setup: &SimSetupState,
@@ -655,6 +729,166 @@ pub(crate) fn build_bcs_and_loads_for_mesh_with_geom(
     )
 }
 
+/// Extracts a persistent PTN [`EntityAnchor`] for `"Face N (Body M)"` from `eval`.
+#[must_use]
+pub(crate) fn extract_face_anchor_for_set(
+    eval: Option<&PartEvaluation>,
+    set_name: &str,
+) -> Option<EntityAnchor> {
+    let eval = eval?;
+    let (face_idx, bid) = parse_face_set_name(set_name)?;
+    let body = eval
+        .bodies
+        .get(&bid)
+        .or_else(|| eval.bodies.values().next())?;
+    let fid = body
+        .solid
+        .face_ids()
+        .into_iter()
+        .find(|fid| fid.index() == face_idx)?;
+    body.solid.anchor_for_face(&body.history, fid).ok()
+}
+
+fn face_load_geometry_from_mesh_tris(
+    nodes: &[[f64; 3]],
+    tris: &[[usize; 3]],
+) -> Option<FaceLoadGeometry> {
+    let mut area2_sum = 0.0_f64;
+    let mut weighted_c = [0.0_f64; 3];
+    let mut weighted_n = [0.0_f64; 3];
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut tri_pts = Vec::with_capacity(tris.len());
+    for &[i0, i1, i2] in tris {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (nodes.get(i0), nodes.get(i1), nodes.get(i2))
+        else {
+            continue;
+        };
+        tri_pts.push([p0, p1, p2]);
+        for p in [p0, p1, p2] {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let area2 = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+            .sqrt()
+            .max(1e-12);
+        let tc = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        area2_sum += area2;
+        for k in 0..3 {
+            weighted_c[k] += tc[k] * area2;
+            weighted_n[k] += cross[k];
+        }
+    }
+    if area2_sum <= 0.0 {
+        return None;
+    }
+    let inv = area2_sum.recip();
+    Some(FaceLoadGeometry {
+        centroid: [
+            weighted_c[0] * inv,
+            weighted_c[1] * inv,
+            weighted_c[2] * inv,
+        ],
+        normal: normalize_vec3(weighted_n, [0.0, 0.0, 1.0]),
+        area_mm2: 0.5 * area2_sum,
+        bounds: (bmin, bmax),
+        perimeter_edges: Vec::new(),
+        triangles: tri_pts,
+    })
+}
+
+/// Resolves candidate boundary conditions and loads on a regenerated `(body, mesh)` using
+/// persistent [`EntityAnchor`] references when available, falling back to extremal/box matching
+/// only when no persistent reference is present.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if an [`EntityAnchor`] fails topological resolution on `body`.
+pub(crate) type MeshBcsAndLoads = (Vec<DirichletBc>, Vec<NodalLoad>, Vec<SurfaceTraction>);
+
+pub(crate) fn build_bcs_and_loads_for_candidate(
+    body: &BodyState,
+    mesh: &TetMesh,
+    setup: &SimSetupState,
+    fixed_anchor: Option<&EntityAnchor>,
+    load_anchor: Option<&EntityAnchor>,
+    fixed_face_box_fallback: Option<([f64; 3], [f64; 3])>,
+    load_face_box_fallback: Option<([f64; 3], [f64; 3])>,
+) -> Result<MeshBcsAndLoads, SimError> {
+    let fixed_nodes = if let Some(anchor) = fixed_anchor {
+        let fid = calibr_study::resolve_face_anchor_on_body(body, anchor)?;
+        let (nodes, _) = calibr_study::collect_face_nodes_and_tris_on_mesh(mesh, fid);
+        if nodes.is_empty() {
+            return Err(SimError::MeshQuality(format!(
+                "resolved fixed face {fid:?} produced zero mesh boundary nodes"
+            )));
+        }
+        nodes
+    } else {
+        select_boundary_nodes_with_mesh_and_box(
+            Some(mesh),
+            Some(&body.solid),
+            None,
+            &mesh.nodes,
+            &setup.fixed_set,
+            true,
+            fixed_face_box_fallback,
+        )
+    };
+
+    let (mut load_nodes, load_geom) = if let Some(anchor) = load_anchor {
+        let fid = calibr_study::resolve_face_anchor_on_body(body, anchor)?;
+        let (nodes, tris) = calibr_study::collect_face_nodes_and_tris_on_mesh(mesh, fid);
+        if nodes.is_empty() {
+            return Err(SimError::MeshQuality(format!(
+                "resolved load face {fid:?} produced zero mesh boundary nodes"
+            )));
+        }
+        let geom = face_load_geometry_from_mesh_tris(&mesh.nodes, &tris);
+        (nodes, geom)
+    } else {
+        let nodes = select_boundary_nodes_with_mesh_and_box(
+            Some(mesh),
+            Some(&body.solid),
+            None,
+            &mesh.nodes,
+            &setup.load_set,
+            false,
+            load_face_box_fallback,
+        );
+        let geom = resolve_face_ids_for_label(&body.solid, Some((mesh, None)), &setup.load_set)
+            .into_iter()
+            .find_map(|fid| {
+                let (_, tris) = calibr_study::collect_face_nodes_and_tris_on_mesh(mesh, fid);
+                face_load_geometry_from_mesh_tris(&mesh.nodes, &tris)
+            });
+        (nodes, geom)
+    };
+
+    let (_, _, bc, loads) = assemble_bc_and_nodal_loads(
+        &mesh.nodes,
+        setup,
+        fixed_nodes,
+        &mut load_nodes,
+        load_face_box_fallback,
+        load_geom,
+    );
+    Ok((vec![bc], loads, Vec::new()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_bcs_and_loads_for_mesh_inner(
     tet_mesh: Option<&TetMesh>,
@@ -671,15 +905,54 @@ fn build_bcs_and_loads_for_mesh_inner(
     DirichletBc,
     Vec<NodalLoad>,
 ) {
-    let fixed_nodes = select_boundary_nodes_with_mesh_and_box(
-        tet_mesh,
-        solid,
-        imprint,
-        nodes,
-        &setup.fixed_set,
-        true,
-        fixed_face_box,
-    );
+    let mut fixed_nodes = BTreeSet::new();
+    let has_active_supports = setup
+        .supports
+        .iter()
+        .any(|s| s.enabled && !s.target.is_empty());
+    if has_active_supports {
+        for (idx, sup) in setup.supports.iter().enumerate() {
+            if !sup.enabled || sup.target.is_empty() {
+                continue;
+            }
+            if let (Some(mesh), Some(sol)) = (tet_mesh, solid) {
+                let (mut r_nodes, _) =
+                    resolve_region_nodes_and_tris(mesh, sol, imprint, &sup.target);
+                if r_nodes.is_empty() && !sup.target.primary_label().is_empty() {
+                    r_nodes = select_boundary_nodes_with_mesh_and_box(
+                        tet_mesh,
+                        solid,
+                        imprint,
+                        nodes,
+                        &sup.target.primary_label(),
+                        true,
+                        if idx == 0 { fixed_face_box } else { None },
+                    );
+                }
+                fixed_nodes.extend(r_nodes);
+            } else {
+                fixed_nodes.extend(select_boundary_nodes_with_mesh_and_box(
+                    tet_mesh,
+                    solid,
+                    imprint,
+                    nodes,
+                    &sup.target.primary_label(),
+                    true,
+                    if idx == 0 { fixed_face_box } else { None },
+                ));
+            }
+        }
+    } else {
+        fixed_nodes = select_boundary_nodes_with_mesh_and_box(
+            tet_mesh,
+            solid,
+            imprint,
+            nodes,
+            &setup.fixed_set,
+            true,
+            fixed_face_box,
+        );
+    }
     let mut load_nodes = select_boundary_nodes_with_mesh_and_box(
         tet_mesh,
         solid,
@@ -689,6 +962,29 @@ fn build_bcs_and_loads_for_mesh_inner(
         false,
         load_face_box,
     );
+    assemble_bc_and_nodal_loads(
+        nodes,
+        setup,
+        fixed_nodes,
+        &mut load_nodes,
+        load_face_box,
+        load_face_geom,
+    )
+}
+
+fn assemble_bc_and_nodal_loads(
+    nodes: &[[f64; 3]],
+    setup: &SimSetupState,
+    fixed_nodes: BTreeSet<usize>,
+    load_nodes: &mut BTreeSet<usize>,
+    load_face_box: Option<([f64; 3], [f64; 3])>,
+    load_face_geom: Option<FaceLoadGeometry>,
+) -> (
+    BTreeSet<usize>,
+    BTreeSet<usize>,
+    DirichletBc,
+    Vec<NodalLoad>,
+) {
     load_nodes.retain(|ni| !fixed_nodes.contains(ni));
     if load_nodes.is_empty() {
         for ni in 0..nodes.len() {
@@ -703,7 +999,7 @@ fn build_bcs_and_loads_for_mesh_inner(
         prescribed_mm: [0.0, 0.0, 0.0],
     };
     let geom = load_face_geom.unwrap_or_else(|| {
-        infer_load_geom_from_nodes(nodes, &load_nodes, &setup.load_set, load_face_box)
+        infer_load_geom_from_nodes(nodes, load_nodes, &setup.load_set, load_face_box)
     });
     let resolved_force_n = match setup.load_direction {
         SimLoadDirection::NormalToFace => {
@@ -781,7 +1077,7 @@ fn build_bcs_and_loads_for_mesh_inner(
             let n = normalize_vec3(geom.normal, [1.0, 0.0, 0.0]);
             let mut r_perps: Vec<(usize, [f64; 3])> = Vec::with_capacity(load_nodes.len());
             let mut r_mean = [0.0_f64; 3];
-            for &ni in &load_nodes {
+            for &ni in load_nodes.iter() {
                 if let Some(&p) = nodes.get(ni) {
                     let r = [
                         p[0] - geom.centroid[0],
@@ -837,7 +1133,7 @@ fn build_bcs_and_loads_for_mesh_inner(
             }
         }
     };
-    (fixed_nodes, load_nodes, bc, loads)
+    (fixed_nodes, load_nodes.clone(), bc, loads)
 }
 
 /// Pure FP64 (`CpuRuntime` `DType::F64`) FEA solver core shared by synchronous tests and
@@ -949,25 +1245,21 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
         let total_applied_load_n = Some(h_res.final_result.total_applied_load_n);
         let total_reaction_n = Some(h_res.final_result.total_reaction_n);
         let reaction_balance_residual_n = Some(h_res.final_result.reaction_balance_residual_n);
-        return Ok(FeaSolveOutput {
-            study_title: "h-Adaptive",
+        let mut out = FeaSolveOutput::new(
+            "h-Adaptive",
             backend_label,
             elem_tag,
-            mesh: Arc::new(h_res.final_mesh),
-            static_result: Some(Arc::new(h_res.final_result)),
-            nodal_displacement_mag_mm: disp_mags,
-            total_applied_load_n,
-            total_reaction_n,
-            reaction_balance_residual_n,
-            net_applied_moment_nm: None,
-            net_reaction_moment_nm: None,
-            moment_balance_residual_n_m: None,
-            buckling_load_factor: None,
-            modal_frequencies_hz: Vec::new(),
-            h_adaptive_steps: h_res.steps,
-            possible_singularity: h_res.possible_singularity,
-            setup_snapshot: setup,
-        });
+            Arc::new(h_res.final_mesh),
+            Some(Arc::new(h_res.final_result)),
+            disp_mags,
+            setup,
+        );
+        out.total_applied_load_n = total_applied_load_n;
+        out.total_reaction_n = total_reaction_n;
+        out.reaction_balance_residual_n = reaction_balance_residual_n;
+        out.h_adaptive_steps = h_res.steps;
+        out.possible_singularity = h_res.possible_singularity;
+        return Ok(out);
     }
 
     let (tet_mesh, imprint_opt) = if !regions.is_empty() || !controls.is_empty() {
@@ -1012,25 +1304,22 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
         let total_applied_load_n = Some(r.total_applied_load_n);
         let total_reaction_n = Some(r.total_reaction_n);
         let reaction_balance_residual_n = Some(r.reaction_balance_residual_n);
-        return Ok(FeaSolveOutput {
-            study_title: "Static",
+        let mut out = FeaSolveOutput::new(
+            "Static",
             backend_label,
             elem_tag,
-            mesh: Arc::new(tet_mesh),
-            static_result: Some(Arc::new(r)),
-            nodal_displacement_mag_mm: disp_mags,
-            total_applied_load_n,
-            total_reaction_n,
-            reaction_balance_residual_n,
-            net_applied_moment_nm: Some(study_res.net_applied_moment_nm),
-            net_reaction_moment_nm: Some(study_res.net_reaction_moment_nm),
-            moment_balance_residual_n_m: Some(study_res.moment_balance_residual_nm),
-            buckling_load_factor: None,
-            modal_frequencies_hz: Vec::new(),
-            h_adaptive_steps: Vec::new(),
-            possible_singularity: false,
-            setup_snapshot: setup,
-        });
+            Arc::new(tet_mesh),
+            Some(Arc::new(r)),
+            disp_mags,
+            setup,
+        );
+        out.total_applied_load_n = total_applied_load_n;
+        out.total_reaction_n = total_reaction_n;
+        out.reaction_balance_residual_n = reaction_balance_residual_n;
+        out.net_applied_moment_nm = Some(study_res.net_applied_moment_nm);
+        out.net_reaction_moment_nm = Some(study_res.net_reaction_moment_nm);
+        out.moment_balance_residual_n_m = Some(study_res.moment_balance_residual_nm);
+        return Ok(out);
     }
 
     let (fixed_nodes, load_nodes, bc, loads) = build_bcs_and_loads_for_mesh_inner(
@@ -1070,25 +1359,17 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 || vec![0.0; tet_mesh.nodes.len()],
                 |mode| displacement_magnitudes_mm(mode),
             );
-            Ok(FeaSolveOutput {
-                study_title: "Modal",
+            let mut out = FeaSolveOutput::new(
+                "Modal",
                 backend_label,
                 elem_tag,
-                mesh: Arc::new(tet_mesh),
-                static_result: None,
-                nodal_displacement_mag_mm: disp_mags,
-                total_applied_load_n: None,
-                total_reaction_n: None,
-                reaction_balance_residual_n: None,
-                net_applied_moment_nm: None,
-                net_reaction_moment_nm: None,
-                moment_balance_residual_n_m: None,
-                buckling_load_factor: None,
-                modal_frequencies_hz: r.frequencies_hz,
-                h_adaptive_steps: Vec::new(),
-                possible_singularity: false,
-                setup_snapshot: setup,
-            })
+                Arc::new(tet_mesh),
+                None,
+                disp_mags,
+                setup,
+            );
+            out.modal_frequencies_hz = r.frequencies_hz;
+            Ok(out)
         }
         SimStudyKind::Buckling => {
             let static_r = solve_tet_static_with_config::<CpuRuntime>(
@@ -1119,25 +1400,20 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
             let total_reaction_n = Some(static_r.total_reaction_n);
             let reaction_balance_residual_n = Some(static_r.reaction_balance_residual_n);
             let blf = buck_r.critical_load_factors.first().copied();
-            Ok(FeaSolveOutput {
-                study_title: "Buckling",
+            let mut out = FeaSolveOutput::new(
+                "Buckling",
                 backend_label,
                 elem_tag,
-                mesh: Arc::new(tet_mesh),
-                static_result: Some(Arc::new(static_r)),
-                nodal_displacement_mag_mm: disp_mags,
-                total_applied_load_n,
-                total_reaction_n,
-                reaction_balance_residual_n,
-                net_applied_moment_nm: None,
-                net_reaction_moment_nm: None,
-                moment_balance_residual_n_m: None,
-                buckling_load_factor: blf,
-                modal_frequencies_hz: Vec::new(),
-                h_adaptive_steps: Vec::new(),
-                possible_singularity: false,
-                setup_snapshot: setup,
-            })
+                Arc::new(tet_mesh),
+                Some(Arc::new(static_r)),
+                disp_mags,
+                setup,
+            );
+            out.total_applied_load_n = total_applied_load_n;
+            out.total_reaction_n = total_reaction_n;
+            out.reaction_balance_residual_n = reaction_balance_residual_n;
+            out.buckling_load_factor = blf;
+            Ok(out)
         }
         SimStudyKind::Orthotropic => {
             let reg = MaterialRegistry::with_builtin_presets();
@@ -1229,39 +1505,40 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 total_applied_load_n: net_applied_n,
                 reaction_balance_residual_n: 0.0,
             };
-            Ok(FeaSolveOutput {
-                study_title: "Orthotropic",
+            let mut out = FeaSolveOutput::new(
+                "Orthotropic",
                 backend_label,
                 elem_tag,
-                mesh: Arc::new(tet_mesh),
-                static_result: Some(Arc::new(static_equiv)),
-                nodal_displacement_mag_mm: disp_mags,
-                total_applied_load_n: Some(net_applied_n),
-                total_reaction_n: None,
-                reaction_balance_residual_n: None,
-                net_applied_moment_nm: None,
-                net_reaction_moment_nm: None,
-                moment_balance_residual_n_m: None,
-                buckling_load_factor: None,
-                modal_frequencies_hz: Vec::new(),
-                h_adaptive_steps: Vec::new(),
-                possible_singularity: false,
-                setup_snapshot: setup,
-            })
+                Arc::new(tet_mesh),
+                Some(Arc::new(static_equiv)),
+                disp_mags,
+                setup,
+            );
+            out.total_applied_load_n = Some(net_applied_n);
+            Ok(out)
         }
         SimStudyKind::ThermoMech => {
             let t_ref = 20.0;
-            let t_hot = t_ref + setup.delta_temp_c;
-            let fixed_temps = vec![
-                FixedTemperatureBc {
+            let (mut fixed_temps, heat_fluxes, convections) =
+                collect_thermal_bcs(&setup, &tet_mesh, &body_state.solid, imprint_opt.as_ref());
+            if fixed_temps.is_empty() && heat_fluxes.is_empty() && convections.is_empty() {
+                let t_hot = t_ref + setup.delta_temp_c;
+                fixed_temps = vec![
+                    FixedTemperatureBc {
+                        nodes: fixed_nodes,
+                        temperature_c: t_ref,
+                    },
+                    FixedTemperatureBc {
+                        nodes: load_nodes,
+                        temperature_c: t_hot,
+                    },
+                ];
+            } else if fixed_temps.is_empty() && !fixed_nodes.is_empty() {
+                fixed_temps.push(FixedTemperatureBc {
                     nodes: fixed_nodes,
                     temperature_c: t_ref,
-                },
-                FixedTemperatureBc {
-                    nodes: load_nodes,
-                    temperature_c: t_hot,
-                },
-            ];
+                });
+            }
             let spec = ThermalMechanicalSpec {
                 cte_per_k: setup.cte_per_k,
                 ref_temp_c: t_ref,
@@ -1271,8 +1548,8 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 &mat,
                 &spec,
                 &fixed_temps,
-                &[],
-                &[],
+                &heat_fluxes,
+                &convections,
                 &[bc],
                 &loads,
                 &[],
@@ -1293,30 +1570,735 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 total_applied_load_n: net_applied_n,
                 reaction_balance_residual_n: 0.0,
             };
-            Ok(FeaSolveOutput {
-                study_title: "Thermo-Mech",
+            let mut out = FeaSolveOutput::new(
+                "Thermo-Mech",
                 backend_label,
                 elem_tag,
-                mesh: Arc::new(tet_mesh),
-                static_result: Some(Arc::new(static_equiv)),
-                nodal_displacement_mag_mm: disp_mags,
-                total_applied_load_n: Some(net_applied_n),
-                total_reaction_n: None,
-                reaction_balance_residual_n: None,
-                net_applied_moment_nm: None,
-                net_reaction_moment_nm: None,
-                moment_balance_residual_n_m: None,
-                buckling_load_factor: None,
-                modal_frequencies_hz: Vec::new(),
-                h_adaptive_steps: Vec::new(),
-                possible_singularity: false,
-                setup_snapshot: setup,
-            })
+                Arc::new(tet_mesh),
+                Some(Arc::new(static_equiv)),
+                disp_mags,
+                setup,
+            );
+            out.total_applied_load_n = Some(net_applied_n);
+            out.temperatures_c = Some(r.temperatures_c);
+            out.thermal_min_temp_c = Some(r.min_temp_c);
+            out.thermal_max_temp_c = Some(r.max_temp_c);
+            Ok(out)
+        }
+        SimStudyKind::Thermal => {
+            let t_ref = 20.0;
+            let (mut fixed_temps, heat_fluxes, convections) =
+                collect_thermal_bcs(&setup, &tet_mesh, &body_state.solid, imprint_opt.as_ref());
+            if fixed_temps.is_empty() && !fixed_nodes.is_empty() {
+                fixed_temps.push(FixedTemperatureBc {
+                    nodes: fixed_nodes,
+                    temperature_c: t_ref,
+                });
+            }
+            if heat_fluxes.is_empty()
+                && convections.is_empty()
+                && fixed_temps.len() < 2
+                && !load_nodes.is_empty()
+            {
+                fixed_temps.push(FixedTemperatureBc {
+                    nodes: load_nodes,
+                    temperature_c: t_ref + setup.delta_temp_c,
+                });
+            }
+            if fixed_temps.is_empty()
+                && convections
+                    .iter()
+                    .all(|c| c.h_w_m2k <= 0.0 || c.triangles.is_empty())
+            {
+                return Err(AppError::Cli(
+                    "Thermal study requires at least one Fixed Temp or positive Convection boundary condition".to_string(),
+                ));
+            }
+            let r = solve_tet_thermal_with_convections::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                &fixed_temps,
+                &heat_fluxes,
+                &convections,
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA thermal solve failed: {e}")))?;
+            let n_nodes = tet_mesh.nodes.len();
+            let mut out = FeaSolveOutput::new(
+                "Thermal",
+                backend_label,
+                elem_tag,
+                Arc::new(tet_mesh),
+                None,
+                vec![0.0; n_nodes],
+                setup,
+            );
+            out.temperatures_c = Some(r.temperatures_c);
+            out.thermal_min_temp_c = Some(r.min_temp_c);
+            out.thermal_max_temp_c = Some(r.max_temp_c);
+            Ok(out)
+        }
+        SimStudyKind::Simp => {
+            let simp_cfg = setup.simp_config.to_solver_config();
+            let simp_r = solve_simp_topology::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                std::slice::from_ref(&bc),
+                &loads,
+                &[],
+                &simp_cfg,
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA SIMP topology solve failed: {e}")))?;
+            let static_r = solve_tet_static_with_config::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                std::slice::from_ref(&bc),
+                &loads,
+                &[],
+                &solver_cfg,
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA SIMP reference solve failed: {e}")))?;
+            let disp_mags = displacement_magnitudes_mm(&static_r.displacements_mm);
+            let total_applied_load_n = Some(static_r.total_applied_load_n);
+            let total_reaction_n = Some(static_r.total_reaction_n);
+            let reaction_balance_residual_n = Some(static_r.reaction_balance_residual_n);
+            let mut out = FeaSolveOutput::new(
+                "SIMP Topology",
+                backend_label,
+                elem_tag,
+                Arc::new(tet_mesh),
+                Some(Arc::new(static_r)),
+                disp_mags,
+                setup,
+            );
+            out.total_applied_load_n = total_applied_load_n;
+            out.total_reaction_n = total_reaction_n;
+            out.reaction_balance_residual_n = reaction_balance_residual_n;
+            out.simp_densities = simp_r.densities;
+            out.simp_initial_compliance = Some(simp_r.initial_compliance);
+            out.simp_final_compliance = Some(simp_r.final_compliance);
+            out.simp_iterations = Some(simp_r.iterations);
+            Ok(out)
+        }
+        SimStudyKind::Contact => {
+            let contact_pairs = build_contact_pairs_for_mesh(
+                &setup,
+                &tet_mesh,
+                &body_state.solid,
+                imprint_opt.as_ref(),
+            );
+            let materials = [mat];
+            let elem_mat_ids = vec![0_usize; tet_mesh.elements.len()];
+            let contact_cfg = ContactSolverConfig::default();
+            let r = solve_contact_static_multimaterial::<CpuRuntime>(
+                &cpu,
+                &tet_mesh,
+                &materials,
+                &elem_mat_ids,
+                &[bc],
+                &loads,
+                &[],
+                &contact_pairs,
+                &contact_cfg,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA contact solve failed: {e}")))?;
+            let disp_mags = displacement_magnitudes_mm(&r.static_result.displacements_mm);
+            let total_applied_load_n = Some(r.static_result.total_applied_load_n);
+            let total_reaction_n = Some(r.static_result.total_reaction_n);
+            let reaction_balance_residual_n = Some(r.static_result.reaction_balance_residual_n);
+            let mut out = FeaSolveOutput::new(
+                "Contact",
+                backend_label,
+                elem_tag,
+                Arc::new(tet_mesh),
+                Some(Arc::new(r.static_result)),
+                disp_mags,
+                setup,
+            );
+            out.total_applied_load_n = total_applied_load_n;
+            out.total_reaction_n = total_reaction_n;
+            out.reaction_balance_residual_n = reaction_balance_residual_n;
+            out.contact_pair_results = r.pair_results;
+            out.contact_iterations = Some(r.iterations);
+            out.contact_converged = Some(r.converged);
+            Ok(out)
+        }
+        SimStudyKind::BoltPreload => {
+            let orig_n_nodes = tet_mesh.nodes.len();
+            let (work_mesh, bolt_specs) = prepare_bolt_preload_mesh_and_specs(
+                &setup,
+                &tet_mesh,
+                &body_state.solid,
+                imprint_opt.as_ref(),
+                &bc,
+            )?;
+            let materials = [mat];
+            let elem_mat_ids = vec![0_usize; work_mesh.elements.len()];
+            let contact_cfg = ContactSolverConfig::default();
+            let r = solve_bolt_preload_static_multimaterial::<CpuRuntime>(
+                &cpu,
+                &work_mesh,
+                &materials,
+                &elem_mat_ids,
+                &[bc],
+                &bolt_specs,
+                &loads,
+                &[],
+                &[],
+                &contact_cfg,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA bolt preload solve failed: {e}")))?;
+            let mut service = r.service_step;
+            service.displacements_mm.truncate(orig_n_nodes);
+            service.nodal_stress_mpa.truncate(orig_n_nodes);
+            service.reaction_forces_n.truncate(orig_n_nodes);
+            let disp_mags = displacement_magnitudes_mm(&service.displacements_mm);
+            let total_applied_load_n = Some(service.total_applied_load_n);
+            let total_reaction_n = Some(service.total_reaction_n);
+            let reaction_balance_residual_n = Some(service.reaction_balance_residual_n);
+            let mut out = FeaSolveOutput::new(
+                "Bolt Preload",
+                backend_label,
+                elem_tag,
+                Arc::new(tet_mesh),
+                Some(Arc::new(service)),
+                disp_mags,
+                setup,
+            );
+            out.total_applied_load_n = total_applied_load_n;
+            out.total_reaction_n = total_reaction_n;
+            out.reaction_balance_residual_n = reaction_balance_residual_n;
+            out.bolt_closure_mm = r.bolt_pretension_closure_mm;
+            out.bolt_final_axial_force_n = r.bolt_final_axial_force_n;
+            out.flange_clamping_force_n = Some(r.flange_clamping_force_n);
+            out.flange_separated = Some(r.flange_separated);
+            out.contact_pair_results = r.contact_results;
+            Ok(out)
+        }
+        SimStudyKind::Elastoplastic => {
+            let et = if setup.plastic_config.tangent_modulus_mpa.is_finite() {
+                setup
+                    .plastic_config
+                    .tangent_modulus_mpa
+                    .clamp(0.0, mat.youngs_modulus_mpa * 0.99)
+            } else {
+                0.0
+            };
+            let plastic_mat = PlasticMaterial {
+                elastic: mat,
+                yield_stress_mpa: setup.yield_mpa.max(1.0),
+                tangent_modulus_mpa: et,
+            };
+            let ep_cfg = ElastoplasticConfig {
+                num_load_steps: setup.plastic_config.num_load_steps.clamp(1, 50),
+                max_nr_iterations: 25,
+                tol: 1e-6,
+            };
+            let r = solve_tet_elastoplastic::<CpuRuntime>(
+                &cpu,
+                &tet_mesh,
+                &plastic_mat,
+                &[bc],
+                &loads,
+                &[],
+                &ep_cfg,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA elastoplastic solve failed: {e}")))?;
+            let nodal_stress_mpa = average_element_tensors_to_nodes(
+                tet_mesh.nodes.len(),
+                &tet_mesh.elements,
+                &r.element_cauchy_stress_mpa,
+            );
+            let nodal_plastic_strain = average_element_scalars_to_nodes(
+                tet_mesh.nodes.len(),
+                &tet_mesh.elements,
+                &r.element_equivalent_plastic_strain,
+            );
+            let disp_mags = displacement_magnitudes_mm(&r.displacements_mm);
+            let static_equiv = StaticFeaResult {
+                displacements_mm: r.displacements_mm,
+                element_von_mises_mpa: r.element_von_mises_mpa,
+                nodal_stress_mpa,
+                max_displacement_mm: r.max_displacement_mm,
+                max_von_mises_mpa: r.max_von_mises_mpa,
+                equilibrium_residual: r.load_step_history.last().map_or(0.0, |s| s.residual_norm),
+                reaction_forces_n: Vec::new(),
+                total_reaction_n: [0.0; 3],
+                total_applied_load_n: net_applied_n,
+                reaction_balance_residual_n: 0.0,
+            };
+            let mut out = FeaSolveOutput::new(
+                "Elastoplastic",
+                backend_label,
+                elem_tag,
+                Arc::new(tet_mesh),
+                Some(Arc::new(static_equiv)),
+                disp_mags,
+                setup,
+            );
+            out.total_applied_load_n = Some(net_applied_n);
+            out.nodal_plastic_strain = nodal_plastic_strain;
+            out.max_plastic_strain = Some(r.max_plastic_strain);
+            out.elastoplastic_converged = Some(r.converged);
+            Ok(out)
         }
         SimStudyKind::HAdaptive => Err(AppError::Render(
             "h-adaptive study handled before single-mesh branch".to_string(),
         )),
     }
+}
+
+fn resolve_region_nodes_and_tris(
+    tet_mesh: &TetMesh,
+    solid: &KernelSolid,
+    imprint: Option<&AnalysisImprintMap>,
+    region: &SimTargetRegion,
+) -> (BTreeSet<usize>, Vec<[usize; 3]>) {
+    if let Ok(target) = target_geometry_for_region(region, solid, tet_mesh, imprint) {
+        let mut nodes = BTreeSet::new();
+        let mut tris = Vec::new();
+        match target {
+            TargetGeometry::Faces(fids) => {
+                for fid in fids {
+                    let subfaces = imprint
+                        .map(|imp| imp.subfaces_for_face(fid))
+                        .unwrap_or_else(|| vec![fid]);
+                    for sfid in subfaces {
+                        if let Some(ft) = tet_mesh.boundary_face_tris.get(&sfid) {
+                            for tri in ft {
+                                tris.push(*tri);
+                                nodes.extend(tri.iter().copied());
+                            }
+                        }
+                        if let Some(fnodes) = tet_mesh.boundary_face_nodes.get(&sfid) {
+                            nodes.extend(fnodes.iter().copied());
+                        }
+                    }
+                }
+                if !nodes.is_empty() {
+                    return (nodes, tris);
+                }
+            }
+            TargetGeometry::CircularPatch { .. } | TargetGeometry::RectPatch { .. } => {
+                if let Some(reg) = target.localized_region()
+                    && let Some(imp) = imprint
+                    && let Some(idx) = imp.find_region_index(&reg)
+                    && let Some(rt) = imp.region_tris.get(&idx)
+                {
+                    for tri in rt {
+                        tris.push(*tri);
+                        nodes.extend(tri.iter().copied());
+                    }
+                    if !nodes.is_empty() {
+                        return (nodes, tris);
+                    }
+                }
+            }
+            TargetGeometry::Point { pos_mm } => {
+                if let Some((ni, _)) = tet_mesh.nodes.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    let da = (a[0] - pos_mm[0]).powi(2)
+                        + (a[1] - pos_mm[1]).powi(2)
+                        + (a[2] - pos_mm[2]).powi(2);
+                    let db = (b[0] - pos_mm[0]).powi(2)
+                        + (b[1] - pos_mm[1]).powi(2)
+                        + (b[2] - pos_mm[2]).powi(2);
+                    da.total_cmp(&db)
+                }) {
+                    nodes.insert(ni);
+                }
+                return (nodes, tris);
+            }
+            TargetGeometry::AllBodies | TargetGeometry::Edges(_) | TargetGeometry::Vertices(_) => {
+                for ft in tet_mesh.boundary_face_tris.values() {
+                    for tri in ft {
+                        tris.push(*tri);
+                        nodes.extend(tri.iter().copied());
+                    }
+                }
+                return (nodes, tris);
+            }
+        }
+    }
+
+    let label = region.primary_label();
+    let nodes = select_boundary_nodes_with_mesh_and_box(
+        Some(tet_mesh),
+        Some(solid),
+        imprint,
+        &tet_mesh.nodes,
+        &label,
+        false,
+        None,
+    );
+    let mut tris = Vec::new();
+    for ft in tet_mesh.boundary_face_tris.values() {
+        for tri in ft {
+            if nodes.contains(&tri[0]) && nodes.contains(&tri[1]) && nodes.contains(&tri[2]) {
+                tris.push(*tri);
+            }
+        }
+    }
+    (nodes, tris)
+}
+
+fn collect_thermal_bcs(
+    setup: &SimSetupState,
+    tet_mesh: &TetMesh,
+    solid: &KernelSolid,
+    imprint: Option<&AnalysisImprintMap>,
+) -> (
+    Vec<FixedTemperatureBc>,
+    Vec<SurfaceHeatFlux>,
+    Vec<ConvectionBc>,
+) {
+    let mut fixed_temps = Vec::new();
+    let mut heat_fluxes = Vec::new();
+    let mut convections = Vec::new();
+    for item in &setup.thermal_bcs {
+        if !item.enabled || item.target.is_empty() {
+            continue;
+        }
+        let (nodes, tris) = resolve_region_nodes_and_tris(tet_mesh, solid, imprint, &item.target);
+        match item.kind {
+            SimThermalBcKind::FixedTemp => {
+                if !nodes.is_empty() {
+                    fixed_temps.push(FixedTemperatureBc {
+                        nodes,
+                        temperature_c: item.temperature_c,
+                    });
+                }
+            }
+            SimThermalBcKind::HeatFlux => {
+                if !tris.is_empty() {
+                    heat_fluxes.push(SurfaceHeatFlux {
+                        triangles: tris,
+                        flux_w_m2: item.heat_flux_w_m2,
+                    });
+                }
+            }
+            SimThermalBcKind::Convection => {
+                if !tris.is_empty() {
+                    convections.push(ConvectionBc {
+                        triangles: tris,
+                        h_w_m2k: item.convection_h_w_m2k.max(0.0),
+                        t_ambient_c: item.temperature_c,
+                    });
+                }
+            }
+        }
+    }
+    (fixed_temps, heat_fluxes, convections)
+}
+
+fn build_contact_pairs_for_mesh(
+    setup: &SimSetupState,
+    tet_mesh: &TetMesh,
+    solid: &KernelSolid,
+    imprint: Option<&AnalysisImprintMap>,
+) -> Vec<ContactPairSpec> {
+    let sorted_tri_key = |a: usize, b: usize, c: usize| -> [usize; 3] {
+        let mut k = [a, b, c];
+        k.sort_unstable();
+        k
+    };
+    let mut boundary_opp_node: BTreeMap<[usize; 3], (usize, usize)> = BTreeMap::new();
+    for elem in &tet_mesh.elements {
+        if elem.len() < 4 {
+            continue;
+        }
+        let faces = [
+            ([elem[0], elem[1], elem[2]], elem[3]),
+            ([elem[0], elem[1], elem[3]], elem[2]),
+            ([elem[1], elem[2], elem[3]], elem[0]),
+            ([elem[2], elem[0], elem[3]], elem[1]),
+        ];
+        for (tri, opp) in faces {
+            let key = sorted_tri_key(tri[0], tri[1], tri[2]);
+            boundary_opp_node
+                .entry(key)
+                .and_modify(|e| e.0 += 1)
+                .or_insert((1, opp));
+        }
+    }
+
+    let mut pairs = Vec::new();
+    for item in &setup.contacts {
+        if !item.enabled || item.master_target.is_empty() || item.slave_target.is_empty() {
+            continue;
+        }
+        let (_, master_tris) =
+            resolve_region_nodes_and_tris(tet_mesh, solid, imprint, &item.master_target);
+        let (slave_nodes, _) =
+            resolve_region_nodes_and_tris(tet_mesh, solid, imprint, &item.slave_target);
+        if master_tris.is_empty() || slave_nodes.is_empty() {
+            continue;
+        }
+        let mut total_area = 0.0_f64;
+        let mut tri_centroids = Vec::with_capacity(master_tris.len());
+        for &[m0, m1, m2] in &master_tris {
+            let mut master_face = [m0, m1, m2];
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                tet_mesh.nodes.get(m0),
+                tet_mesh.nodes.get(m1),
+                tet_mesh.nodes.get(m2),
+            ) else {
+                continue;
+            };
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let mut cross = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            if let Some(&(1, opp)) = boundary_opp_node.get(&sorted_tri_key(m0, m1, m2))
+                && let Some(&p_opp) = tet_mesh.nodes.get(opp)
+            {
+                let to_opp = [p_opp[0] - p0[0], p_opp[1] - p0[1], p_opp[2] - p0[2]];
+                let dot_opp = cross[0] * to_opp[0] + cross[1] * to_opp[1] + cross[2] * to_opp[2];
+                if dot_opp > 0.0 {
+                    master_face.swap(1, 2);
+                    cross = [-cross[0], -cross[1], -cross[2]];
+                }
+            }
+            let area =
+                0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+            total_area += area;
+            let c = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            tri_centroids.push((master_face, c));
+        }
+        if tri_centroids.is_empty() {
+            continue;
+        }
+        let area_per_node = (total_area / (slave_nodes.len() as f64)).max(1e-3);
+        let friction_coeff = match item.mode {
+            SimContactMode::Frictionless => 0.0,
+            SimContactMode::Frictional => item.friction_coeff.max(0.0),
+            SimContactMode::Bonded => 10.0,
+        };
+        let k_n = match item.mode {
+            SimContactMode::Bonded => item.normal_stiffness_n_per_mm.max(1e5),
+            _ => item.normal_stiffness_n_per_mm.max(1.0),
+        };
+        for s_node in slave_nodes {
+            let Some(&sp) = tet_mesh.nodes.get(s_node) else {
+                continue;
+            };
+            let best = tri_centroids
+                .iter()
+                .filter(|(m, _)| m[0] != s_node && m[1] != s_node && m[2] != s_node)
+                .min_by(|(_, c1), (_, c2)| {
+                    let d1 =
+                        (sp[0] - c1[0]).powi(2) + (sp[1] - c1[1]).powi(2) + (sp[2] - c1[2]).powi(2);
+                    let d2 =
+                        (sp[0] - c2[0]).powi(2) + (sp[1] - c2[1]).powi(2) + (sp[2] - c2[2]).powi(2);
+                    d1.total_cmp(&d2)
+                });
+            if let Some(&(master_face, _mc)) = best {
+                pairs.push(ContactPairSpec {
+                    slave_node: s_node,
+                    master_face,
+                    normal_stiffness_n_per_mm: k_n,
+                    friction_coeff,
+                    contact_area_mm2: area_per_node,
+                });
+            }
+        }
+    }
+    pairs
+}
+
+fn prepare_bolt_preload_mesh_and_specs(
+    setup: &SimSetupState,
+    tet_mesh: &TetMesh,
+    solid: &KernelSolid,
+    imprint: Option<&AnalysisImprintMap>,
+    bc: &DirichletBc,
+) -> Result<(TetMesh, Vec<BoltPreloadSpec>), AppError> {
+    let mut work_mesh = tet_mesh.clone();
+    let active_bolts: Vec<SimBoltPreloadItem> = setup
+        .bolt_preloads
+        .iter()
+        .filter(|b| b.enabled)
+        .cloned()
+        .collect();
+    let effective_bolts = if active_bolts.is_empty() {
+        let fallback_label = if setup.load_set.trim().is_empty() {
+            "Z-max".to_owned()
+        } else {
+            setup.load_set.clone()
+        };
+        vec![SimBoltPreloadItem {
+            target: SimTargetRegion::Faces(vec![fallback_label]),
+            ..SimBoltPreloadItem::default()
+        }]
+    } else {
+        active_bolts
+    };
+
+    let (bmin, bmax) = mesh_aabb(&work_mesh.nodes).unwrap_or(([0.0; 3], [1.0; 3]));
+    let mesh_mid = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+
+    let mut specs = Vec::with_capacity(effective_bolts.len());
+    for bolt in effective_bolts {
+        let tgt = target_geometry_for_region(&bolt.target, solid, &work_mesh, imprint).ok();
+        let (centroid, face_normal) = tgt.as_ref().map_or((mesh_mid, [0.0, 0.0, 1.0]), |t| {
+            target_centroid_and_normal(t, &work_mesh, imprint, solid)
+        });
+        let axis = normalize_vec3(bolt.bolt_axis.unwrap_or(face_normal), [0.0, 0.0, 1.0]);
+
+        let mut upper_elems = Vec::new();
+        let mut lower_elems = Vec::new();
+        let mut cut_origin = centroid;
+        for attempt in 0..2 {
+            if attempt == 1 {
+                cut_origin = mesh_mid;
+            }
+            upper_elems.clear();
+            lower_elems.clear();
+            for (ei, elem) in work_mesh.elements.iter().enumerate() {
+                let mut ec = [0.0_f64; 3];
+                let cnt = elem.len().max(1) as f64;
+                for &ni in elem {
+                    if let Some(&p) = work_mesh.nodes.get(ni) {
+                        ec[0] += p[0] / cnt;
+                        ec[1] += p[1] / cnt;
+                        ec[2] += p[2] / cnt;
+                    }
+                }
+                let proj = (ec[0] - cut_origin[0]) * axis[0]
+                    + (ec[1] - cut_origin[1]) * axis[1]
+                    + (ec[2] - cut_origin[2]) * axis[2];
+                if proj >= 0.0 {
+                    upper_elems.push(ei);
+                } else {
+                    lower_elems.push(ei);
+                }
+            }
+            if !upper_elems.is_empty() && !lower_elems.is_empty() {
+                break;
+            }
+        }
+
+        if upper_elems.is_empty() || lower_elems.is_empty() {
+            return Err(AppError::Render(
+                "Bolt preload requires a mesh with at least 2 elements across the bolt cut plane"
+                    .to_string(),
+            ));
+        }
+
+        let mut upper_nodes = BTreeSet::new();
+        let mut lower_nodes = BTreeSet::new();
+        for &ei in &upper_elems {
+            upper_nodes.extend(work_mesh.elements[ei].iter().copied());
+        }
+        for &ei in &lower_elems {
+            lower_nodes.extend(work_mesh.elements[ei].iter().copied());
+        }
+
+        let mut split_map: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut split_node_pairs: Vec<(usize, usize)> = Vec::new();
+        for &v in upper_nodes.intersection(&lower_nodes) {
+            if bc.nodes.contains(&v) {
+                continue;
+            }
+            if let Some(&pos) = work_mesh.nodes.get(v) {
+                let v_upper = work_mesh.nodes.len();
+                work_mesh.nodes.push(pos);
+                split_map.insert(v, v_upper);
+                split_node_pairs.push((v_upper, v));
+            }
+        }
+        if split_node_pairs.is_empty() {
+            return Err(AppError::Render(
+                "Bolt preload cut plane produced zero free split node pairs".to_string(),
+            ));
+        }
+
+        for &ei in &upper_elems {
+            for ni in &mut work_mesh.elements[ei] {
+                if let Some(&v_upper) = split_map.get(ni) {
+                    *ni = v_upper;
+                }
+            }
+        }
+
+        specs.push(BoltPreloadSpec {
+            pretension_force_n: bolt.preload_force_n.max(1.0),
+            bolt_axis: axis,
+            split_node_pairs,
+            lock_stiffness_n_per_mm: bolt.lock_stiffness_n_per_mm.max(1.0),
+        });
+    }
+
+    Ok((work_mesh, specs))
+}
+
+fn average_element_tensors_to_nodes(
+    n_nodes: usize,
+    elements: &[Vec<usize>],
+    elem_tensors: &[[f64; 6]],
+) -> Vec<[f64; 6]> {
+    let mut sums = vec![[0.0_f64; 6]; n_nodes];
+    let mut counts = vec![0_usize; n_nodes];
+    for (elem, &tensor) in elements.iter().zip(elem_tensors.iter()) {
+        for &ni in elem {
+            if ni < n_nodes {
+                for k in 0..6 {
+                    sums[ni][k] += tensor[k];
+                }
+                counts[ni] += 1;
+            }
+        }
+    }
+    for (sum, &c) in sums.iter_mut().zip(counts.iter()) {
+        if c > 0 {
+            let inv = 1.0 / (c as f64);
+            for v in sum.iter_mut() {
+                *v *= inv;
+            }
+        }
+    }
+    sums
+}
+
+fn average_element_scalars_to_nodes(
+    n_nodes: usize,
+    elements: &[Vec<usize>],
+    elem_scalars: &[f64],
+) -> Vec<f64> {
+    let mut sums = vec![0.0_f64; n_nodes];
+    let mut counts = vec![0_usize; n_nodes];
+    for (elem, &val) in elements.iter().zip(elem_scalars.iter()) {
+        for &ni in elem {
+            if ni < n_nodes {
+                sums[ni] += val;
+                counts[ni] += 1;
+            }
+        }
+    }
+    for (sum, &c) in sums.iter_mut().zip(counts.iter()) {
+        if c > 0 {
+            *sum /= c as f64;
+        }
+    }
+    sums
 }
 
 #[inline]

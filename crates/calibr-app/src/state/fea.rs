@@ -1,9 +1,12 @@
 //! `StudioState` FEA preparation and Sim workspace actions.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use calibr::sim::{LoadCsys, StressProbeResult, compute_nodal_fos, probe_point_stress};
+use calibr::sim::{
+    ContactStatus, LoadCsys, StressProbeResult, TetMesh, compute_nodal_fos, probe_point_stress,
+};
 use calibr::view::{FeaPlotMode, OverlayMesh3d, ScalarColorbar, ThemeMode};
 
 use super::fea_solve::{
@@ -11,10 +14,10 @@ use super::fea_solve::{
     max_principal_stress_mpa, von_mises_stress_mpa,
 };
 use super::{
-    ComputeRevisionStamp, FeaSolveInput, FeaSolveOutput, InspectorPanel, SimCollectorTarget,
-    SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshInput, SimMeshOutput, SimSupportItem,
-    SimSupportKind, SimTargetRegion, StudioState, execute_fea_solve, execute_sim_mesh,
-    extract_face_boundary_box,
+    ComputeRevisionStamp, FeaSolveInput, FeaSolveOutput, InspectorPanel, SimBoltPreloadItem,
+    SimCollectorTarget, SimContactItem, SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshInput,
+    SimMeshOutput, SimStudyKind, SimSupportItem, SimSupportKind, SimTargetRegion, SimThermalBcItem,
+    SimThermalBcKind, StudioState, execute_fea_solve, execute_sim_mesh, extract_face_boundary_box,
 };
 use crate::error::AppError;
 
@@ -40,29 +43,54 @@ impl StudioState {
             ));
         }
         self.sim_setup.reconcile_legacy_sync();
-        let has_active_support = self
-            .sim_setup
-            .supports
-            .iter()
-            .any(|s| s.enabled && !s.target.is_empty());
-        if !has_active_support {
-            let msg = "Select a Fixed Support face in SimSetup before running FEA".to_string();
-            self.active_sim_collector = Some(SimCollectorTarget::Fixed);
-            self.inspector = InspectorPanel::SimSetup;
-            self.toast = Some((true, msg.clone()));
-            return Err(AppError::Cli(msg));
-        }
-        let has_active_load = self.sim_setup.loads.iter().any(|l| {
-            l.enabled
-                && (matches!(l.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal)
-                    || !l.target.is_empty())
-        });
-        if !has_active_load {
-            let msg = "Select a Load face in SimSetup before running FEA".to_string();
-            self.active_sim_collector = Some(SimCollectorTarget::Load);
-            self.inspector = InspectorPanel::SimSetup;
-            self.toast = Some((true, msg.clone()));
-            return Err(AppError::Cli(msg));
+        if self.sim_setup.study_kind == SimStudyKind::Thermal {
+            let has_thermal_bc = self
+                .sim_setup
+                .thermal_bcs
+                .iter()
+                .any(|t| t.enabled && !t.target.is_empty());
+            let has_legacy_faces = !self.sim_setup.fixed_set.trim().is_empty()
+                || !self.sim_setup.load_set.trim().is_empty();
+            if !has_thermal_bc && !has_legacy_faces {
+                let msg =
+                    "Add a Thermal BC or select a face in SimSetup before running Thermal FEA"
+                        .to_string();
+                self.active_sim_collector = Some(SimCollectorTarget::ThermalBc);
+                self.inspector = InspectorPanel::SimSetup;
+                self.toast = Some((true, msg.clone()));
+                return Err(AppError::Cli(msg));
+            }
+        } else {
+            let has_active_support = self
+                .sim_setup
+                .supports
+                .iter()
+                .any(|s| s.enabled && !s.target.is_empty());
+            if !has_active_support {
+                let msg = "Select a Fixed Support face in SimSetup before running FEA".to_string();
+                self.active_sim_collector = Some(SimCollectorTarget::Fixed);
+                self.inspector = InspectorPanel::SimSetup;
+                self.toast = Some((true, msg.clone()));
+                return Err(AppError::Cli(msg));
+            }
+            let has_active_load = self.sim_setup.loads.iter().any(|l| {
+                l.enabled
+                    && (matches!(l.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal)
+                        || !l.target.is_empty())
+            });
+            let has_active_bolt = self.sim_setup.study_kind == SimStudyKind::BoltPreload
+                && self
+                    .sim_setup
+                    .bolt_preloads
+                    .iter()
+                    .any(|b| b.enabled && !b.target.is_empty());
+            if !has_active_load && !has_active_bolt {
+                let msg = "Select a Load face in SimSetup before running FEA".to_string();
+                self.active_sim_collector = Some(SimCollectorTarget::Load);
+                self.inspector = InspectorPanel::SimSetup;
+                self.toast = Some((true, msg.clone()));
+                return Err(AppError::Cli(msg));
+            }
         }
         if self.last_eval.is_none() {
             if !self.history.doc.features().is_empty() {
@@ -138,9 +166,52 @@ impl StudioState {
         self.sim_setup.modal_frequencies_hz = output.modal_frequencies_hz;
         self.sim_setup.h_adaptive_steps = output.h_adaptive_steps;
         self.sim_setup.possible_singularity = output.possible_singularity;
+        self.sim_setup.thermal_min_temp_c = output.thermal_min_temp_c;
+        self.sim_setup.thermal_max_temp_c = output.thermal_max_temp_c;
+        self.sim_setup.last_temperatures_c = output.temperatures_c.unwrap_or_default();
+        self.sim_setup.simp_densities = output.simp_densities;
+        self.sim_setup.simp_initial_compliance = output.simp_initial_compliance;
+        self.sim_setup.simp_final_compliance = output.simp_final_compliance;
+        self.sim_setup.simp_iterations = output.simp_iterations;
+        self.sim_setup.contact_pair_results = output.contact_pair_results;
+        self.sim_setup.contact_iterations = output.contact_iterations;
+        self.sim_setup.contact_converged = output.contact_converged;
+        self.sim_setup.bolt_closure_mm = output.bolt_closure_mm;
+        self.sim_setup.bolt_final_axial_force_n = output.bolt_final_axial_force_n;
+        self.sim_setup.flange_clamping_force_n = output.flange_clamping_force_n;
+        self.sim_setup.flange_separated = output.flange_separated;
+        self.sim_setup.nodal_plastic_strain = output.nodal_plastic_strain;
+        self.sim_setup.max_plastic_strain = output.max_plastic_strain;
+        self.sim_setup.elastoplastic_converged = output.elastoplastic_converged;
         self.sim_setup.last_fea_mesh = Some(Arc::clone(&output.mesh));
         self.sim_setup.last_fea_result = output.static_result.clone();
         self.sim_setup.last_probe = None;
+
+        if output.study_title == "Thermal" {
+            self.sim_setup.plot_mode = FeaPlotMode::Temperature;
+        } else if output.study_title == "SIMP Topology" {
+            self.sim_setup.plot_mode = FeaPlotMode::Density;
+        } else if output.study_title == "Elastoplastic"
+            && self
+                .sim_setup
+                .max_plastic_strain
+                .is_some_and(|eps| eps > 0.0)
+        {
+            self.sim_setup.plot_mode = FeaPlotMode::PlasticStrain;
+        } else if matches!(
+            self.sim_setup.plot_mode,
+            FeaPlotMode::Temperature | FeaPlotMode::Density | FeaPlotMode::PlasticStrain
+        ) {
+            let valid_for_output = match self.sim_setup.plot_mode {
+                FeaPlotMode::Temperature => !self.sim_setup.last_temperatures_c.is_empty(),
+                FeaPlotMode::Density => !self.sim_setup.simp_densities.is_empty(),
+                FeaPlotMode::PlasticStrain => !self.sim_setup.nodal_plastic_strain.is_empty(),
+                _ => true,
+            };
+            if !valid_for_output {
+                self.sim_setup.plot_mode = FeaPlotMode::VonMises;
+            }
+        }
 
         let n_elems = output.mesh.elements.len();
         let peak_metric = if let Some(ref static_res) = output.static_result {
@@ -156,6 +227,21 @@ impl StudioState {
                 format!(" · BLF {blf:.2}")
             } else if !self.sim_setup.h_adaptive_steps.is_empty() {
                 format!(" · {} passes", self.sim_setup.h_adaptive_steps.len())
+            } else if let Some(comp) = self.sim_setup.simp_final_compliance {
+                format!(" · Compliance {comp:.2}")
+            } else if let Some(max_ep) = self.sim_setup.max_plastic_strain {
+                format!(" · Max εp {max_ep:.4}")
+            } else if let Some(f_bolt) = self.sim_setup.bolt_final_axial_force_n.first() {
+                format!(" · Bolt {f_bolt:.0} N")
+            } else if let Some(conv) = self.sim_setup.contact_converged {
+                if conv {
+                    format!(
+                        " · {} contact pairs",
+                        self.sim_setup.contact_pair_results.len()
+                    )
+                } else {
+                    " · Contact unconverged".to_string()
+                }
             } else {
                 String::new()
             };
@@ -167,6 +253,19 @@ impl StudioState {
                 ),
             ));
             peak_vm
+        } else if !self.sim_setup.last_temperatures_c.is_empty() {
+            self.apply_fea_post_settings();
+            let tmin = self.sim_setup.thermal_min_temp_c.unwrap_or(0.0);
+            let tmax = self.sim_setup.thermal_max_temp_c.unwrap_or(0.0);
+            self.sketch_dof_label = format!("Thermal · {tmin:.1}..{tmax:.1} °C");
+            self.toast = Some((
+                false,
+                format!(
+                    "Thermal FEA converged ({}): {tmin:.1}..{tmax:.1} °C · {n_elems} {}",
+                    output.backend_label, output.elem_tag
+                ),
+            ));
+            tmax as f32
         } else {
             // Modal study: contour first mode shape displacement amplitude.
             let mode_vals: Vec<f32> = output
@@ -269,10 +368,85 @@ impl StudioState {
         self.scene.fea_post.iso_clip_enabled = self.sim_setup.iso_clip_enabled;
         self.scene.fea_post.iso_clip_min = self.sim_setup.iso_clip_min;
 
-        let (Some(mesh), Some(res)) = (
-            self.sim_setup.last_fea_mesh.clone(),
-            self.sim_setup.last_fea_result.clone(),
-        ) else {
+        let Some(mesh) = self.sim_setup.last_fea_mesh.clone() else {
+            self.bump_scene_revision();
+            return;
+        };
+
+        if self.sim_setup.plot_mode == FeaPlotMode::Temperature
+            && self.sim_setup.last_temperatures_c.len() == mesh.nodes.len()
+        {
+            let vals: Vec<f32> = self
+                .sim_setup
+                .last_temperatures_c
+                .iter()
+                .map(|&t| t as f32)
+                .collect();
+            let lo = vals.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = vals
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max)
+                .max(lo + 1e-3);
+            self.sim_setup.min_fos = None;
+            map_nodal_scalars_to_scene_bodies(&mut self.scene, &mesh.nodes, &vals);
+            self.scene.scalar_legend = Some(ScalarColorbar {
+                title: "TEMPERATURE".to_string(),
+                unit: "°C".to_string(),
+                min_val: lo,
+                max_val: hi,
+                safety_factor: None,
+            });
+            self.bump_scene_revision();
+            return;
+        }
+
+        if self.sim_setup.plot_mode == FeaPlotMode::Density
+            && self.sim_setup.simp_densities.len() == mesh.elements.len()
+        {
+            let nodal = average_elem_density_to_nodes(
+                mesh.nodes.len(),
+                &mesh.elements,
+                &self.sim_setup.simp_densities,
+            );
+            let vals: Vec<f32> = nodal.into_iter().map(|d| d as f32).collect();
+            self.sim_setup.min_fos = None;
+            map_nodal_scalars_to_scene_bodies(&mut self.scene, &mesh.nodes, &vals);
+            self.scene.scalar_legend = Some(ScalarColorbar {
+                title: "SIMP DENSITY".to_string(),
+                unit: "ρ".to_string(),
+                min_val: 0.0,
+                max_val: 1.0,
+                safety_factor: None,
+            });
+            self.rebuild_fea_overlay_glyphs();
+            self.bump_scene_revision();
+            return;
+        }
+
+        if self.sim_setup.plot_mode == FeaPlotMode::PlasticStrain
+            && self.sim_setup.nodal_plastic_strain.len() == mesh.nodes.len()
+        {
+            let vals: Vec<f32> = self
+                .sim_setup
+                .nodal_plastic_strain
+                .iter()
+                .map(|&e| e as f32)
+                .collect();
+            let hi = vals.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
+            map_nodal_scalars_to_scene_bodies(&mut self.scene, &mesh.nodes, &vals);
+            self.scene.scalar_legend = Some(ScalarColorbar {
+                title: "PLASTIC STRAIN".to_string(),
+                unit: "εp".to_string(),
+                min_val: 0.0,
+                max_val: hi,
+                safety_factor: None,
+            });
+            self.bump_scene_revision();
+            return;
+        }
+
+        let Some(res) = self.sim_setup.last_fea_result.clone() else {
             self.bump_scene_revision();
             return;
         };
@@ -352,6 +526,24 @@ impl StudioState {
                         unit: "MPa".to_string(),
                         min_val: lo,
                         max_val: hi,
+                        safety_factor: sf_badge,
+                    },
+                )
+            }
+            FeaPlotMode::Temperature | FeaPlotMode::Density | FeaPlotMode::PlasticStrain => {
+                let vals: Vec<f32> = res
+                    .nodal_stress_mpa
+                    .iter()
+                    .map(|&s| von_mises_stress_mpa(s) as f32)
+                    .collect();
+                let peak = vals.iter().copied().fold(0.0_f32, f32::max);
+                (
+                    vals,
+                    ScalarColorbar {
+                        title: "VON MISES".to_string(),
+                        unit: "MPa".to_string(),
+                        min_val: 0.0,
+                        max_val: peak.max(1e-3),
                         safety_factor: sf_badge,
                     },
                 )
@@ -642,6 +834,126 @@ impl StudioState {
         Ok(())
     }
 
+    /// Assigns a viewport-picked `(body_id, face_index)` onto `sim_setup.thermal_bcs[active_thermal_bc_idx]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `(body_id, face_index)` does not match an evaluated face.
+    pub fn sim_assign_picked_face_to_thermal_bc(
+        &mut self,
+        body_id: u64,
+        face_index: u32,
+    ) -> Result<(), AppError> {
+        self.select_face(body_id, face_index, false)?;
+        let label = format!("Face {face_index} (Body {body_id})");
+        if self.sim_setup.thermal_bcs.is_empty() {
+            let id = self.sim_setup.next_thermal_bc_id();
+            self.sim_setup.thermal_bcs.push(SimThermalBcItem {
+                id,
+                name: format!("Thermal BC {id}"),
+                target: SimTargetRegion::Faces(vec![label.clone()]),
+                ..SimThermalBcItem::default()
+            });
+            self.sim_setup.active_thermal_bc_idx = 0;
+        } else {
+            let idx = self
+                .sim_setup
+                .active_thermal_bc_idx
+                .min(self.sim_setup.thermal_bcs.len() - 1);
+            self.sim_setup.thermal_bcs[idx]
+                .target
+                .set_primary_face(label.clone());
+        }
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        self.toast = Some((false, format!("Assigned thermal BC face: {label}")));
+        self.active_sim_collector = None;
+        self.bump_sketch_revision();
+        Ok(())
+    }
+
+    /// Assigns a viewport-picked `(body_id, face_index)` onto `sim_setup.contacts[active_contact_idx]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `(body_id, face_index)` does not match an evaluated face.
+    pub fn sim_assign_picked_face_to_contact(
+        &mut self,
+        body_id: u64,
+        face_index: u32,
+        is_master: bool,
+    ) -> Result<(), AppError> {
+        self.select_face(body_id, face_index, false)?;
+        let label = format!("Face {face_index} (Body {body_id})");
+        if self.sim_setup.contacts.is_empty() {
+            let id = self.sim_setup.next_contact_id();
+            self.sim_setup.contacts.push(SimContactItem {
+                id,
+                name: format!("Contact {id}"),
+                ..SimContactItem::default()
+            });
+            self.sim_setup.active_contact_idx = 0;
+        }
+        let idx = self
+            .sim_setup
+            .active_contact_idx
+            .min(self.sim_setup.contacts.len() - 1);
+        if is_master {
+            self.sim_setup.contacts[idx]
+                .master_target
+                .set_primary_face(label.clone());
+        } else {
+            self.sim_setup.contacts[idx]
+                .slave_target
+                .set_primary_face(label.clone());
+        }
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        let side = if is_master { "master" } else { "slave" };
+        self.toast = Some((false, format!("Assigned contact {side} face: {label}")));
+        self.active_sim_collector = None;
+        self.bump_sketch_revision();
+        Ok(())
+    }
+
+    /// Assigns a viewport-picked `(body_id, face_index)` onto `sim_setup.bolt_preloads[active_bolt_idx]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `(body_id, face_index)` does not match an evaluated face.
+    pub fn sim_assign_picked_face_to_bolt(
+        &mut self,
+        body_id: u64,
+        face_index: u32,
+    ) -> Result<(), AppError> {
+        self.select_face(body_id, face_index, false)?;
+        let label = format!("Face {face_index} (Body {body_id})");
+        if self.sim_setup.bolt_preloads.is_empty() {
+            let id = self.sim_setup.next_bolt_id();
+            self.sim_setup.bolt_preloads.push(SimBoltPreloadItem {
+                id,
+                name: format!("Bolt {id}"),
+                target: SimTargetRegion::Faces(vec![label.clone()]),
+                ..SimBoltPreloadItem::default()
+            });
+            self.sim_setup.active_bolt_idx = 0;
+        } else {
+            let idx = self
+                .sim_setup
+                .active_bolt_idx
+                .min(self.sim_setup.bolt_preloads.len() - 1);
+            self.sim_setup.bolt_preloads[idx]
+                .target
+                .set_primary_face(label.clone());
+        }
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        self.toast = Some((false, format!("Assigned bolt preload face: {label}")));
+        self.active_sim_collector = None;
+        self.bump_sketch_revision();
+        Ok(())
+    }
+
     /// Prepares a self-contained `Send + 'static` [`SimMeshInput`] snapshot for synchronous or
     /// background tetrahedral meshing and claims `sim_setup.is_solving` under a fresh [`ComputeRevisionStamp`].
     ///
@@ -839,8 +1151,269 @@ impl StudioState {
             }
         }
 
+        if matches!(
+            self.sim_setup.study_kind,
+            SimStudyKind::Thermal | SimStudyKind::ThermoMech
+        ) {
+            let thermal_bcs = self.sim_setup.thermal_bcs.clone();
+            for tbc in &thermal_bcs {
+                if !tbc.enabled || tbc.target.is_empty() {
+                    continue;
+                }
+                let target = resolve_glyph_target(&self.scene, &tbc.target, (bmin, bmax), false);
+                let (tint, frame) = match tbc.kind {
+                    SimThermalBcKind::FixedTemp => {
+                        if tbc.temperature_c >= 30.0 {
+                            ([0.96, 0.28, 0.16, 0.34], [0.98, 0.34, 0.18, 0.96])
+                        } else {
+                            ([0.16, 0.56, 0.96, 0.34], [0.22, 0.64, 0.98, 0.96])
+                        }
+                    }
+                    SimThermalBcKind::HeatFlux => {
+                        ([0.98, 0.54, 0.12, 0.34], [0.98, 0.62, 0.16, 0.96])
+                    }
+                    SimThermalBcKind::Convection => {
+                        ([0.16, 0.80, 0.84, 0.34], [0.20, 0.86, 0.90, 0.96])
+                    }
+                };
+                emit_target_tint_and_frame(
+                    &mut self.scene.overlay_meshes,
+                    &target,
+                    tint,
+                    frame,
+                    arrow_len,
+                );
+            }
+        }
+
+        if self.sim_setup.study_kind == SimStudyKind::Simp
+            && let Some(ref mesh) = self.sim_setup.last_fea_mesh
+            && self.sim_setup.simp_densities.len() == mesh.elements.len()
+            && let Some(simp_mesh) = build_simp_threshold_overlay_mesh(
+                mesh,
+                &self.sim_setup.simp_densities,
+                self.sim_setup.simp_config.density_threshold,
+            )
+        {
+            self.scene.overlay_meshes.push(simp_mesh);
+        }
+
+        if self.sim_setup.study_kind == SimStudyKind::Contact {
+            let contacts = self.sim_setup.contacts.clone();
+            for contact in &contacts {
+                if !contact.enabled {
+                    continue;
+                }
+                if !contact.master_target.is_empty() {
+                    let tgt = resolve_glyph_target(
+                        &self.scene,
+                        &contact.master_target,
+                        (bmin, bmax),
+                        false,
+                    );
+                    emit_target_tint_and_frame(
+                        &mut self.scene.overlay_meshes,
+                        &tgt,
+                        [0.16, 0.68, 0.96, 0.30],
+                        [0.20, 0.74, 0.98, 0.94],
+                        arrow_len,
+                    );
+                }
+                if !contact.slave_target.is_empty() {
+                    let tgt = resolve_glyph_target(
+                        &self.scene,
+                        &contact.slave_target,
+                        (bmin, bmax),
+                        false,
+                    );
+                    let (tint, frame) = if !self.sim_setup.contact_pair_results.is_empty() {
+                        let any_stick = self
+                            .sim_setup
+                            .contact_pair_results
+                            .iter()
+                            .any(|r| r.status == ContactStatus::Stick);
+                        let any_slip = self
+                            .sim_setup
+                            .contact_pair_results
+                            .iter()
+                            .any(|r| r.status == ContactStatus::Slip);
+                        if any_stick {
+                            ([0.16, 0.80, 0.42, 0.34], [0.18, 0.86, 0.46, 0.96])
+                        } else if any_slip {
+                            ([0.96, 0.68, 0.16, 0.34], [0.98, 0.74, 0.18, 0.96])
+                        } else {
+                            ([0.92, 0.22, 0.22, 0.34], [0.96, 0.26, 0.26, 0.96])
+                        }
+                    } else {
+                        ([0.86, 0.30, 0.90, 0.30], [0.90, 0.36, 0.94, 0.94])
+                    };
+                    emit_target_tint_and_frame(
+                        &mut self.scene.overlay_meshes,
+                        &tgt,
+                        tint,
+                        frame,
+                        arrow_len,
+                    );
+                }
+            }
+        }
+
+        if self.sim_setup.study_kind == SimStudyKind::BoltPreload {
+            let bolts = self.sim_setup.bolt_preloads.clone();
+            for bolt in &bolts {
+                if !bolt.enabled || bolt.target.is_empty() {
+                    continue;
+                }
+                let tgt = resolve_glyph_target(&self.scene, &bolt.target, (bmin, bmax), false);
+                let bolt_col = if self.sim_setup.flange_separated == Some(true) {
+                    [0.94, 0.24, 0.22, 0.96]
+                } else {
+                    [0.98, 0.64, 0.14, 0.96]
+                };
+                emit_target_tint_and_frame(
+                    &mut self.scene.overlay_meshes,
+                    &tgt,
+                    [bolt_col[0], bolt_col[1], bolt_col[2], 0.28],
+                    bolt_col,
+                    arrow_len,
+                );
+                let ax = bolt.bolt_axis.unwrap_or(tgt.normal);
+                let len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2])
+                    .sqrt()
+                    .max(1e-9);
+                let u = [ax[0] / len, ax[1] / len, ax[2] / len];
+                let mut builder = OverlayMeshBuilder::default();
+                let a_len = arrow_len * 0.75;
+                let tip_a = tgt.centroid;
+                let tail_a = [
+                    tip_a[0] + u[0] * a_len,
+                    tip_a[1] + u[1] * a_len,
+                    tip_a[2] + u[2] * a_len,
+                ];
+                let neg_u = [-u[0], -u[1], -u[2]];
+                builder.push_arrow(tail_a, tip_a, neg_u, a_len, true);
+                let tail_b = [
+                    tip_a[0] - u[0] * a_len,
+                    tip_a[1] - u[1] * a_len,
+                    tip_a[2] - u[2] * a_len,
+                ];
+                builder.push_arrow(tail_b, tip_a, u, a_len, true);
+                if !builder.indices.is_empty() {
+                    self.scene.overlay_meshes.push(builder.into_mesh(bolt_col));
+                }
+            }
+        }
+
         self.bump_scene_revision();
     }
+}
+
+fn average_elem_density_to_nodes(
+    n_nodes: usize,
+    elements: &[Vec<usize>],
+    densities: &[f64],
+) -> Vec<f64> {
+    let mut sums = vec![0.0_f64; n_nodes];
+    let mut counts = vec![0_usize; n_nodes];
+    for (elem, &rho) in elements.iter().zip(densities.iter()) {
+        for &ni in elem {
+            if ni < n_nodes {
+                sums[ni] += rho;
+                counts[ni] += 1;
+            }
+        }
+    }
+    for ni in 0..n_nodes {
+        if counts[ni] > 0 {
+            sums[ni] /= counts[ni] as f64;
+        }
+    }
+    sums
+}
+
+fn build_simp_threshold_overlay_mesh(
+    mesh: &TetMesh,
+    densities: &[f64],
+    threshold: f64,
+) -> Option<OverlayMesh3d> {
+    let thresh = if threshold.is_finite() {
+        threshold.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let mut face_map: BTreeMap<[usize; 3], ([usize; 3], usize)> = BTreeMap::new();
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        if elem.len() < 4 {
+            continue;
+        }
+        let rho = densities.get(ei).copied().unwrap_or(0.0);
+        if rho < thresh {
+            continue;
+        }
+        let c = [elem[0], elem[1], elem[2], elem[3]];
+        let tris = [
+            [c[0], c[2], c[1]],
+            [c[0], c[1], c[3]],
+            [c[0], c[3], c[2]],
+            [c[1], c[2], c[3]],
+        ];
+        for tri in tris {
+            let mut key = tri;
+            key.sort_unstable();
+            face_map
+                .entry(key)
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert((tri, 1));
+        }
+    }
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    for (_, (tri, count)) in face_map {
+        if count != 1 {
+            continue;
+        }
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            mesh.nodes.get(tri[0]),
+            mesh.nodes.get(tri[1]),
+            mesh.nodes.get(tri[2]),
+        ) else {
+            continue;
+        };
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        if len <= 1e-12 {
+            continue;
+        }
+        let n = [
+            (cross[0] / len) as f32,
+            (cross[1] / len) as f32,
+            (cross[2] / len) as f32,
+        ];
+        let Ok(base) = u32::try_from(positions.len()) else {
+            break;
+        };
+        positions.push(p0);
+        positions.push(p1);
+        positions.push(p2);
+        normals.push(n);
+        normals.push(n);
+        normals.push(n);
+        indices.push([base, base + 1, base + 2]);
+    }
+    (!indices.is_empty()).then_some(OverlayMesh3d {
+        positions,
+        normals,
+        indices,
+        color: [0.14, 0.78, 0.68, 0.78],
+    })
 }
 
 enum GlyphPatch {

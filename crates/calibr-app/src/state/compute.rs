@@ -62,19 +62,19 @@ pub(crate) enum ComputeJobKind {
 #[derive(Debug)]
 pub(crate) enum PreparedComputeJob {
     SimGenerateMesh {
-        input: SimMeshInput,
+        input: Box<SimMeshInput>,
         stamp: ComputeRevisionStamp,
     },
     SimRunFea {
-        input: FeaSolveInput,
+        input: Box<FeaSolveInput>,
         stamp: ComputeRevisionStamp,
     },
     DesignStudyRun {
-        input: DesignStudyInput,
+        input: Box<DesignStudyInput>,
         stamp: ComputeRevisionStamp,
     },
     RenderStudioRun {
-        input: RenderJobInput,
+        input: Box<RenderJobInput>,
         stamp: ComputeRevisionStamp,
     },
     CamGenerate {
@@ -167,21 +167,21 @@ pub(crate) fn execute_compute_job(job: PreparedComputeJob) -> ComputeJobOutcome 
         PreparedComputeJob::SimGenerateMesh { input, stamp } => {
             ComputeJobOutcome::SimGenerateMesh {
                 stamp,
-                result: execute_sim_mesh(input),
+                result: execute_sim_mesh(*input),
             }
         }
         PreparedComputeJob::SimRunFea { input, stamp } => ComputeJobOutcome::SimRunFea {
             stamp,
-            result: execute_fea_solve(input).map(Box::new),
+            result: execute_fea_solve(*input).map(Box::new),
         },
         PreparedComputeJob::DesignStudyRun { input, stamp } => ComputeJobOutcome::DesignStudyRun {
             stamp,
-            result: execute_design_study(input),
+            result: execute_design_study(*input),
         },
         PreparedComputeJob::RenderStudioRun { input, stamp } => {
             ComputeJobOutcome::RenderStudioRun {
                 stamp,
-                result: execute_path_trace_render(input),
+                result: execute_path_trace_render(*input),
             }
         }
         PreparedComputeJob::CamGenerate {
@@ -282,20 +282,21 @@ impl StudioState {
     /// actions synchronously and snapshotting heavy compute actions for `spawn_blocking`.
     pub(crate) fn prepare_live_action(&mut self, action: &StudioAction) -> PreparedLiveAction {
         match action {
-            StudioAction::SimGenerateMesh => {
-                match self.prepare_sim_mesh_input() {
-                    Ok((input, stamp)) => PreparedLiveAction::Offloaded(Box::new(
-                        PreparedComputeJob::SimGenerateMesh { input, stamp },
-                    )),
-                    Err(err) => PreparedLiveAction::Immediate(Box::new(Err(err.to_string()))),
+            StudioAction::SimGenerateMesh => match self.prepare_sim_mesh_input() {
+                Ok((input, stamp)) => {
+                    PreparedLiveAction::Offloaded(Box::new(PreparedComputeJob::SimGenerateMesh {
+                        input: Box::new(input),
+                        stamp,
+                    }))
                 }
-            }
+                Err(err) => PreparedLiveAction::Immediate(Box::new(Err(err.to_string()))),
+            },
             StudioAction::SimRunFea => {
                 let cancel = Some(Arc::new(AtomicBool::new(false)));
                 match self.prepare_fea_solve_input_stamped(cancel) {
                     Ok((input, stamp)) => {
                         PreparedLiveAction::Offloaded(Box::new(PreparedComputeJob::SimRunFea {
-                            input,
+                            input: Box::new(input),
                             stamp,
                         }))
                     }
@@ -309,7 +310,10 @@ impl StudioState {
                 let cancel = Some(Arc::new(AtomicBool::new(false)));
                 match self.prepare_design_study_input_stamped(cancel) {
                     Ok((input, stamp)) => PreparedLiveAction::Offloaded(Box::new(
-                        PreparedComputeJob::DesignStudyRun { input, stamp },
+                        PreparedComputeJob::DesignStudyRun {
+                            input: Box::new(input),
+                            stamp,
+                        },
                     )),
                     Err(err) => PreparedLiveAction::Immediate(Box::new(Err(err))),
                 }
@@ -331,7 +335,10 @@ impl StudioState {
                 };
                 match self.prepare_render_job_input_stamped(confined) {
                     Ok((input, stamp)) => PreparedLiveAction::Offloaded(Box::new(
-                        PreparedComputeJob::RenderStudioRun { input, stamp },
+                        PreparedComputeJob::RenderStudioRun {
+                            input: Box::new(input),
+                            stamp,
+                        },
                     )),
                     Err(err) => PreparedLiveAction::Immediate(Box::new(Err(err))),
                 }

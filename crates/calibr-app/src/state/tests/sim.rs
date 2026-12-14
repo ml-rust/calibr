@@ -1,14 +1,15 @@
 //! Simulation and FEA state tests.
 
-use calibr::model::BodyId;
+use calibr::model::{BodyId, CstDocument};
 use calibr::view::{FeaPlotMode, ShadingMode};
 use calibr_axp::StudioAction;
 
+use crate::document::CommandHistory;
 use crate::error::AppError;
 use crate::state::fea_solve::select_boundary_nodes_with_box;
 use crate::state::{
     InspectorPanel, SimCollectorTarget, SimSetupState, StudioState, WorkspaceMode,
-    extract_face_boundary_box,
+    extract_face_boundary_box, face_geometry_metrics,
 };
 
 #[test]
@@ -1200,5 +1201,228 @@ fn multi_glyph_rebuild_fea_overlay_glyphs_renders_all_support_and_load_kinds()
     state.sim_setup.loads[8].enabled = false;
     state.rebuild_fea_overlay_glyphs();
     assert_eq!(state.colored_callouts.len(), 8);
+    Ok(())
+}
+
+#[test]
+fn fea_f3_through_f6_studies_solve_with_real_solvers_and_populate_post_state()
+-> Result<(), AppError> {
+    use crate::state::{
+        SimBoltPreloadItem, SimContactItem, SimContactMode, SimStudyKind, SimSupportItem,
+        SimSupportKind, SimTargetRegion, SimThermalBcItem, SimThermalBcKind,
+    };
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
+
+    // 1. F3: Thermal conduction + Robin convection cooling at T_ambient = 20 C
+    state.dispatch_action(&StudioAction::SimSetStudyKind {
+        kind: "thermal".to_owned(),
+    })?;
+    assert_eq!(state.sim_setup.study_kind, SimStudyKind::Thermal);
+    state.sim_setup.thermal_bcs = vec![
+        SimThermalBcItem {
+            id: 1,
+            name: "Hot".to_owned(),
+            enabled: true,
+            kind: SimThermalBcKind::FixedTemp,
+            target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+            temperature_c: 95.0,
+            ..SimThermalBcItem::default()
+        },
+        SimThermalBcItem {
+            id: 2,
+            name: "Ambient Cooling".to_owned(),
+            enabled: true,
+            kind: SimThermalBcKind::Convection,
+            target: SimTargetRegion::Faces(vec!["X-min".to_owned()]),
+            temperature_c: 20.0,
+            convection_h_w_m2k: 500.0,
+            ..SimThermalBcItem::default()
+        },
+    ];
+    let _ = state.run_live_fea()?;
+    assert_eq!(state.sim_setup.plot_mode, FeaPlotMode::Temperature);
+    assert!(
+        state
+            .sim_setup
+            .thermal_min_temp_c
+            .is_some_and(|t| (20.0..94.9).contains(&t)),
+        "expected Robin convection at 20 C to cool below 95 C, got {:?}",
+        state.sim_setup.thermal_min_temp_c
+    );
+    assert!(
+        state
+            .sim_setup
+            .thermal_max_temp_c
+            .is_some_and(|t| (t - 95.0).abs() < 1e-3)
+    );
+    assert_eq!(
+        state.scene.scalar_legend.as_ref().map(|l| l.title.as_str()),
+        Some("TEMPERATURE")
+    );
+
+    // 2. F4: SIMP Topology optimization
+    state.dispatch_action(&StudioAction::SimSetStudyKind {
+        kind: "simp".to_owned(),
+    })?;
+    assert_eq!(state.sim_setup.study_kind, SimStudyKind::Simp);
+    state.sim_setup.simp_config.volume_fraction = 0.5;
+    state.sim_setup.simp_config.max_iterations = 6;
+    state.sim_setup.simp_config.density_threshold = 0.4;
+    let _ = state.run_live_fea()?;
+    assert_eq!(state.sim_setup.plot_mode, FeaPlotMode::Density);
+    assert!(!state.sim_setup.simp_densities.is_empty());
+    assert!(
+        state
+            .sim_setup
+            .simp_final_compliance
+            .is_some_and(|c| c > 0.0)
+    );
+    assert!(
+        !state.scene.overlay_meshes.is_empty(),
+        "SIMP must emit density-thresholded 3D overlay mesh"
+    );
+
+    // 3. F5a: Contact across opposing C-slot faces (verifies outward master normals & plot reset)
+    let c_slot_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "active_config 1\n",
+        "body 1 \"C-Slot\"\n",
+        "feature 1 extrude \"C-Profile\" body=1 {\n",
+        "    plane = xz\n",
+        "    points = [[0 mm, 0 mm], [40 mm, 0 mm], [40 mm, 10 mm], [10 mm, 10 mm], [10 mm, 14 mm], [40 mm, 14 mm], [40 mm, 24 mm], [0 mm, 24 mm]]\n",
+        "    distance = 12 mm\n",
+        "    symmetric = true\n",
+        "}\n",
+        "config 1 \"6061-T6\" {\n",
+        "    material = \"6061-T6\"\n",
+        "}\n",
+    );
+    let mut contact_state = StudioState::default();
+    let doc = CstDocument::parse(c_slot_cst)?;
+    contact_state.history = CommandHistory::new(doc, 128);
+    let _ = contact_state.evaluate_and_sync_scene()?;
+    let eval = contact_state
+        .last_eval
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing C-Slot eval".to_owned()))?;
+    let body = eval
+        .bodies
+        .values()
+        .next()
+        .ok_or_else(|| AppError::Render("missing C-Slot body".to_owned()))?;
+    let mut slot_floor = None;
+    let mut slot_ceiling = None;
+    for fid in body.solid.face_ids() {
+        let label = format!("Face {} (Body {})", fid.index(), body.id.0);
+        if let Some(geom) = face_geometry_metrics(&contact_state.scene, &label) {
+            if geom.normal[2] > 0.9 && geom.centroid[2] < 20.0 {
+                slot_floor = Some(label);
+            } else if geom.normal[2] < -0.9 && geom.centroid[2] > 5.0 {
+                slot_ceiling = Some(label);
+            }
+        }
+    }
+    let slot_floor = slot_floor.ok_or_else(|| AppError::Render("missing slot floor".to_owned()))?;
+    let slot_ceiling =
+        slot_ceiling.ok_or_else(|| AppError::Render("missing slot ceiling".to_owned()))?;
+    contact_state.sim_set_fixed_support(Some("X-min"), None)?;
+    contact_state.sim_set_load(Some([0.0, 0.0, -200.0]), Some("Z-max"), None)?;
+    contact_state.dispatch_action(&StudioAction::SimSetStudyKind {
+        kind: "contact".to_owned(),
+    })?;
+    assert_eq!(contact_state.sim_setup.study_kind, SimStudyKind::Contact);
+    contact_state.sim_setup.plot_mode = FeaPlotMode::Density;
+    contact_state.sim_setup.contacts = vec![SimContactItem {
+        id: 1,
+        name: "Slot Contact".to_owned(),
+        enabled: true,
+        mode: SimContactMode::Frictional,
+        master_target: SimTargetRegion::Faces(vec![slot_floor]),
+        slave_target: SimTargetRegion::Faces(vec![slot_ceiling]),
+        friction_coeff: 0.2,
+        normal_stiffness_n_per_mm: 5_000.0,
+    }];
+    let contact_vm = contact_state.run_live_fea()?;
+    assert!(contact_vm.is_finite() && contact_vm > 0.0);
+    assert_eq!(contact_state.sim_setup.plot_mode, FeaPlotMode::VonMises);
+    assert_eq!(contact_state.sim_setup.contact_converged, Some(true));
+    assert!(!contact_state.sim_setup.contact_pair_results.is_empty());
+
+    // 4. F5b: Bolt Preload (both ends restrained so pretension pulls lower & upper halves toward cut)
+    state.dispatch_action(&StudioAction::SimSetStudyKind {
+        kind: "bolt_preload".to_owned(),
+    })?;
+    assert_eq!(state.sim_setup.study_kind, SimStudyKind::BoltPreload);
+    let prev_supports = state.sim_setup.supports.clone();
+    state.sim_setup.supports.push(SimSupportItem {
+        id: 99,
+        name: "Clamp X-max".to_owned(),
+        enabled: true,
+        kind: SimSupportKind::Fixed,
+        target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+        ..SimSupportItem::default()
+    });
+    state.sim_set_load(Some([0.0, 0.0, -500.0]), Some("Z-max"), None)?;
+    state.sim_setup.bolt_preloads = vec![SimBoltPreloadItem {
+        id: 1,
+        name: "M6 Bolt".to_owned(),
+        enabled: true,
+        target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+        preload_force_n: 4_000.0,
+        bolt_axis: Some([1.0, 0.0, 0.0]),
+        lock_stiffness_n_per_mm: 1_000_000.0,
+    }];
+    let bolt_vm = state.run_live_fea()?;
+    assert!(bolt_vm.is_finite() && bolt_vm > 0.0);
+    assert!(
+        state
+            .sim_setup
+            .bolt_final_axial_force_n
+            .first()
+            .is_some_and(|&f| f > 0.0)
+    );
+    assert!(
+        state
+            .sim_setup
+            .bolt_closure_mm
+            .first()
+            .is_some_and(|&d| d.is_finite() && d > 0.0)
+    );
+    state.sim_setup.supports = prev_supports;
+    state.sim_setup.sync_items_to_legacy();
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
+
+    // 5. F6: Elastoplastic J2
+    state.dispatch_action(&StudioAction::SimSetStudyKind {
+        kind: "elastoplastic".to_owned(),
+    })?;
+    assert_eq!(state.sim_setup.study_kind, SimStudyKind::Elastoplastic);
+    state.sim_setup.yield_mpa = 5.0; // Low yield so -1000 N on cantilever induces plastic flow
+    state.sim_setup.plastic_config.tangent_modulus_mpa = 2_000.0;
+    state.sim_setup.plastic_config.num_load_steps = 4;
+    let ep_vm = state.run_live_fea()?;
+    assert!(ep_vm.is_finite() && ep_vm > 0.0);
+    assert_eq!(state.sim_setup.elastoplastic_converged, Some(true));
+    assert!(
+        state
+            .sim_setup
+            .max_plastic_strain
+            .is_some_and(|eps| eps > 0.0)
+    );
+    assert_eq!(state.sim_setup.plot_mode, FeaPlotMode::PlasticStrain);
+
+    // 6. Switching back to Static resets stale PlasticStrain plot_mode to VonMises.
+    state.dispatch_action(&StudioAction::SimSetStudyKind {
+        kind: "static".to_owned(),
+    })?;
+    let static_vm = state.run_live_fea()?;
+    assert!(static_vm.is_finite() && static_vm > 0.0);
+    assert_eq!(state.sim_setup.plot_mode, FeaPlotMode::VonMises);
     Ok(())
 }

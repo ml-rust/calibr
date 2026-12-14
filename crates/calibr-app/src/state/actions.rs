@@ -2757,13 +2757,19 @@ impl StudioState {
                     "h_adaptive" => SimStudyKind::HAdaptive,
                     "orthotropic" => SimStudyKind::Orthotropic,
                     "thermo_mech" => SimStudyKind::ThermoMech,
+                    "thermal" => SimStudyKind::Thermal,
+                    "simp" => SimStudyKind::Simp,
+                    "contact" => SimStudyKind::Contact,
+                    "bolt_preload" => SimStudyKind::BoltPreload,
+                    "elastoplastic" => SimStudyKind::Elastoplastic,
                     other => {
                         return Err(AppError::Cli(format!(
-                            "unknown FEA study kind '{other}'; expected static, modal, buckling, h_adaptive, orthotropic, or thermo_mech"
+                            "unknown FEA study kind '{other}'; expected static, modal, buckling, h_adaptive, orthotropic, thermo_mech, thermal, simp, contact, bolt_preload, or elastoplastic"
                         )));
                     }
                 };
                 self.sim_setup.study_kind = study;
+                self.update_sim_overlay_arrows();
                 self.bump_sketch_revision();
                 (
                     format!("Set FEA study kind to {}", study.label()),
@@ -2776,9 +2782,12 @@ impl StudioState {
                     "von_mises" => FeaPlotMode::VonMises,
                     "displacement" => FeaPlotMode::Displacement,
                     "fos" => FeaPlotMode::FactorOfSafety,
+                    "temperature" => FeaPlotMode::Temperature,
+                    "density" => FeaPlotMode::Density,
+                    "plastic_strain" => FeaPlotMode::PlasticStrain,
                     other => {
                         return Err(AppError::Cli(format!(
-                            "unknown FEA plot mode '{other}'; expected von_mises, displacement, or fos"
+                            "unknown FEA plot mode '{other}'; expected von_mises, displacement, fos, temperature, density, or plastic_strain"
                         )));
                     }
                 };

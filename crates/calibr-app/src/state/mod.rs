@@ -49,9 +49,11 @@ pub use copilot_types::{
 };
 #[cfg(any(test, feature = "video-export"))]
 pub(crate) use fea_solve::face_anchor_and_normal;
+#[cfg(test)]
+pub(crate) use fea_solve::face_geometry_metrics;
 pub(crate) use fea_solve::{
-    FeaSolveInput, FeaSolveOutput, SimMeshInput, SimMeshOutput, build_bcs_and_loads_for_mesh,
-    execute_fea_solve, execute_sim_mesh, extract_face_boundary_box,
+    FeaSolveInput, FeaSolveOutput, SimMeshInput, SimMeshOutput, build_bcs_and_loads_for_candidate,
+    execute_fea_solve, execute_sim_mesh, extract_face_anchor_for_set, extract_face_boundary_box,
 };
 pub use palette::{default_palette_items, palette_items_for_profile};
 pub use part_types::{
@@ -62,9 +64,10 @@ pub use part_types::{
 pub use sheet_metal::build_flat_pattern_dxf_string;
 pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{
-    DesignTableModalState, MaterialCatalogEntry, MaterialLibraryModalState, SimCollectorTarget,
-    SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshControlItem, SimSetupState, SimStudyKind,
-    SimSupportItem, SimSupportKind, SimTargetRegion,
+    DesignTableModalState, MaterialCatalogEntry, MaterialLibraryModalState, SimBoltPreloadItem,
+    SimCollectorTarget, SimContactItem, SimContactMode, SimLoadDirection, SimLoadItem, SimLoadKind,
+    SimMeshControlItem, SimPlasticConfig, SimSetupState, SimSimpConfig, SimStudyKind,
+    SimSupportItem, SimSupportKind, SimTargetRegion, SimThermalBcItem, SimThermalBcKind,
 };
 pub(crate) use sketch::{sketch_constraint_glyph_hits_parts, sketch_dim_callout_hits_parts};
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};

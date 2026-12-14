@@ -179,6 +179,21 @@ impl StudioState {
                     SimCollectorTarget::Load => {
                         self.sim_assign_picked_face_to_load(face_hit.body_id.0, face_id.index())
                     }
+                    SimCollectorTarget::ThermalBc => self
+                        .sim_assign_picked_face_to_thermal_bc(face_hit.body_id.0, face_id.index()),
+                    SimCollectorTarget::ContactMaster => self.sim_assign_picked_face_to_contact(
+                        face_hit.body_id.0,
+                        face_id.index(),
+                        true,
+                    ),
+                    SimCollectorTarget::ContactSlave => self.sim_assign_picked_face_to_contact(
+                        face_hit.body_id.0,
+                        face_id.index(),
+                        false,
+                    ),
+                    SimCollectorTarget::BoltPreload => {
+                        self.sim_assign_picked_face_to_bolt(face_hit.body_id.0, face_id.index())
+                    }
                 };
                 if res.is_ok() {
                     self.active_sim_collector = None;

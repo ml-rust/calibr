@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use calibr::sim::{
-    BearingProfile, ElementOrder, ForceDistribution, HAdaptiveStep, LoadCsys, RemoteCoupling,
-    StaticFeaResult, StressProbeResult, TetMesh, TorqueCoupling,
+    BearingProfile, ContactPairResult, ElementOrder, ForceDistribution, HAdaptiveStep, LoadCsys,
+    RemoteCoupling, StaticFeaResult, StressProbeResult, TetMesh, TorqueCoupling,
 };
 use calibr::view::FeaPlotMode;
 use matlr::{ElasticLaw, FailureCriterion, MaterialCategory, MaterialRegistry, SolidMaterial};
@@ -36,17 +36,32 @@ pub enum SimStudyKind {
     Orthotropic,
     /// Weakly coupled steady-state thermo-mechanical stress study.
     ThermoMech,
+    /// Steady-state isotropic thermal conduction study.
+    Thermal,
+    /// SIMP density-based topology optimization study.
+    Simp,
+    /// Multi-body or surface contact static study with Coulomb friction.
+    Contact,
+    /// Two-step bolt preload and flange separation static study.
+    BoltPreload,
+    /// Incremental J2 von Mises bilinear elastoplasticity study.
+    Elastoplastic,
 }
 
 impl SimStudyKind {
-    /// All 6 FEA study kinds in canonical selector order.
-    pub const ALL: [Self; 6] = [
+    /// All 11 FEA study kinds in canonical selector order.
+    pub const ALL: [Self; 11] = [
         Self::Static,
         Self::Modal,
         Self::Buckling,
         Self::HAdaptive,
         Self::Orthotropic,
         Self::ThermoMech,
+        Self::Thermal,
+        Self::Simp,
+        Self::Contact,
+        Self::BoltPreload,
+        Self::Elastoplastic,
     ];
 
     /// Compact selector chip label.
@@ -59,6 +74,29 @@ impl SimStudyKind {
             Self::HAdaptive => "h-Adaptive",
             Self::Orthotropic => "Orthotropic",
             Self::ThermoMech => "Thermo-Mech",
+            Self::Thermal => "Thermal",
+            Self::Simp => "SIMP Topology",
+            Self::Contact => "Contact",
+            Self::BoltPreload => "Bolt Preload",
+            Self::Elastoplastic => "Elastoplastic",
+        }
+    }
+
+    /// Canonical snake_case slug.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Modal => "modal",
+            Self::Buckling => "buckling",
+            Self::HAdaptive => "h_adaptive",
+            Self::Orthotropic => "orthotropic",
+            Self::ThermoMech => "thermo_mech",
+            Self::Thermal => "thermal",
+            Self::Simp => "simp",
+            Self::Contact => "contact",
+            Self::BoltPreload => "bolt_preload",
+            Self::Elastoplastic => "elastoplastic",
         }
     }
 }
@@ -238,6 +276,319 @@ const fn default_bearing_force() -> f64 {
 
 const fn default_growth_rate() -> f64 {
     1.35
+}
+
+const fn default_thermal_temp_c() -> f64 {
+    65.0
+}
+
+const fn default_heat_flux_w_m2() -> f64 {
+    5000.0
+}
+
+const fn default_convection_h() -> f64 {
+    25.0
+}
+
+const fn default_friction_coeff() -> f64 {
+    0.2
+}
+
+const fn default_contact_stiffness() -> f64 {
+    10_000.0
+}
+
+const fn default_bolt_preload_n() -> f64 {
+    5_000.0
+}
+
+const fn default_bolt_lock_stiffness() -> f64 {
+    1_000_000.0
+}
+
+/// Thermal boundary condition formulation in [`SimSetupState`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum SimThermalBcKind {
+    /// Prescribed nodal temperature in degrees Celsius.
+    #[default]
+    FixedTemp,
+    /// Convective (Robin) film coefficient and ambient temperature.
+    Convection,
+    /// Normal surface heat flux in `W/m^2`.
+    HeatFlux,
+}
+
+impl SimThermalBcKind {
+    /// All 3 thermal BC kinds in canonical order.
+    pub const ALL: [Self; 3] = [Self::FixedTemp, Self::Convection, Self::HeatFlux];
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FixedTemp => "Fixed Temp",
+            Self::Convection => "Convection",
+            Self::HeatFlux => "Heat Flux",
+        }
+    }
+
+    /// Canonical snake_case slug.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::FixedTemp => "fixed_temp",
+            Self::Convection => "convection",
+            Self::HeatFlux => "heat_flux",
+        }
+    }
+}
+
+/// Single thermal boundary condition item for `Thermal` and `ThermoMech` studies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimThermalBcItem {
+    /// Unique thermal BC identifier.
+    pub id: u64,
+    /// Display name.
+    pub name: String,
+    /// Whether this BC participates in thermal solves.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Thermal BC formulation.
+    #[serde(default)]
+    pub kind: SimThermalBcKind,
+    /// Target boundary region.
+    #[serde(default)]
+    pub target: SimTargetRegion,
+    /// Prescribed temperature (`FixedTemp`) or ambient temperature (`Convection`) in `degC`.
+    #[serde(default = "default_thermal_temp_c")]
+    pub temperature_c: f64,
+    /// Normal surface heat flux in `W/m^2` (`HeatFlux`).
+    #[serde(default = "default_heat_flux_w_m2")]
+    pub heat_flux_w_m2: f64,
+    /// Convective film coefficient `h` in `W/(m^2*K)` (`Convection`).
+    #[serde(default = "default_convection_h")]
+    pub convection_h_w_m2k: f64,
+}
+
+impl Default for SimThermalBcItem {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "Thermal BC 1".to_owned(),
+            enabled: true,
+            kind: SimThermalBcKind::FixedTemp,
+            target: SimTargetRegion::default(),
+            temperature_c: default_thermal_temp_c(),
+            heat_flux_w_m2: default_heat_flux_w_m2(),
+            convection_h_w_m2k: default_convection_h(),
+        }
+    }
+}
+
+/// Configuration for SIMP density-based topology optimization in [`SimSetupState`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SimSimpConfig {
+    /// Target material volume fraction in `(0.0, 1.0]`.
+    pub volume_fraction: f64,
+    /// SIMP penalization exponent `p >= 1.0`.
+    pub penalty: f64,
+    /// Sensitivity filter radius in millimeters (`>= 0.0`).
+    pub filter_radius_mm: f64,
+    /// Maximum OC iterations (`>= 1`).
+    pub max_iterations: usize,
+    /// Relative density visibility threshold in `[0.0, 1.0]` for retained 3D elements.
+    pub density_threshold: f64,
+}
+
+impl Default for SimSimpConfig {
+    fn default() -> Self {
+        Self {
+            volume_fraction: 0.4,
+            penalty: 3.0,
+            filter_radius_mm: 4.0,
+            max_iterations: 20,
+            density_threshold: 0.5,
+        }
+    }
+}
+
+impl SimSimpConfig {
+    /// Converts into [`calibr::sim::SimpConfig`] clamped to valid solver bounds.
+    #[must_use]
+    pub fn to_solver_config(self) -> calibr::sim::SimpConfig {
+        calibr::sim::SimpConfig {
+            volume_fraction: if self.volume_fraction.is_finite() {
+                self.volume_fraction.clamp(0.05, 1.0)
+            } else {
+                0.4
+            },
+            penalty: if self.penalty.is_finite() {
+                self.penalty.clamp(1.0, 6.0)
+            } else {
+                3.0
+            },
+            filter_radius_mm: if self.filter_radius_mm.is_finite() {
+                self.filter_radius_mm.max(0.0)
+            } else {
+                4.0
+            },
+            max_iterations: self.max_iterations.clamp(1, 200),
+            tol: 1e-3,
+        }
+    }
+}
+
+/// Contact interface formulation in [`SimSetupState`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum SimContactMode {
+    /// Coulomb frictional contact (`mu > 0`).
+    #[default]
+    Frictional,
+    /// Frictionless unilateral contact (`mu = 0`).
+    Frictionless,
+    /// High-friction bonded penalty tie.
+    Bonded,
+}
+
+impl SimContactMode {
+    /// All 3 contact modes in canonical order.
+    pub const ALL: [Self; 3] = [Self::Frictional, Self::Frictionless, Self::Bonded];
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Frictional => "Frictional",
+            Self::Frictionless => "Frictionless",
+            Self::Bonded => "Bonded",
+        }
+    }
+
+    /// Canonical snake_case slug.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Frictional => "frictional",
+            Self::Frictionless => "frictionless",
+            Self::Bonded => "bonded",
+        }
+    }
+}
+
+/// Master/slave surface contact pair specification in [`SimSetupState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimContactItem {
+    /// Unique contact item identifier.
+    pub id: u64,
+    /// Display name.
+    pub name: String,
+    /// Whether this contact pair participates in `Contact` solves.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Contact formulation (`Frictional`, `Frictionless`, `Bonded`).
+    #[serde(default)]
+    pub mode: SimContactMode,
+    /// Master face collector target.
+    #[serde(default)]
+    pub master_target: SimTargetRegion,
+    /// Slave face collector target.
+    #[serde(default)]
+    pub slave_target: SimTargetRegion,
+    /// Coulomb friction coefficient (`mu >= 0`).
+    #[serde(default = "default_friction_coeff")]
+    pub friction_coeff: f64,
+    /// Normal penalty stiffness `k_n` in `N/mm` (`> 0`).
+    #[serde(default = "default_contact_stiffness")]
+    pub normal_stiffness_n_per_mm: f64,
+}
+
+impl Default for SimContactItem {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "Contact 1".to_owned(),
+            enabled: true,
+            mode: SimContactMode::Frictional,
+            master_target: SimTargetRegion::default(),
+            slave_target: SimTargetRegion::default(),
+            friction_coeff: default_friction_coeff(),
+            normal_stiffness_n_per_mm: default_contact_stiffness(),
+        }
+    }
+}
+
+/// Pretension bolt specification in [`SimSetupState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimBoltPreloadItem {
+    /// Unique bolt preload identifier.
+    pub id: u64,
+    /// Display name.
+    pub name: String,
+    /// Whether this bolt participates in `BoltPreload` solves.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Target bolt face or cylindrical bore collector.
+    #[serde(default)]
+    pub target: SimTargetRegion,
+    /// Axial bolt pretension force in Newtons (`> 0`).
+    #[serde(default = "default_bolt_preload_n")]
+    pub preload_force_n: f64,
+    /// Optional explicit unit bolt axis (`None` infers from target face normal or cylinder axis).
+    #[serde(default)]
+    pub bolt_axis: Option<[f64; 3]>,
+    /// Kinematic locking penalty stiffness in `N/mm` (`> 0`).
+    #[serde(default = "default_bolt_lock_stiffness")]
+    pub lock_stiffness_n_per_mm: f64,
+}
+
+impl Default for SimBoltPreloadItem {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "Bolt 1".to_owned(),
+            enabled: true,
+            target: SimTargetRegion::default(),
+            preload_force_n: default_bolt_preload_n(),
+            bolt_axis: None,
+            lock_stiffness_n_per_mm: default_bolt_lock_stiffness(),
+        }
+    }
+}
+
+/// J2 von Mises bilinear elastoplastic material parameters in [`SimSetupState`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SimPlasticConfig {
+    /// Post-yield uniaxial tangent modulus `E_t` in MPa (`0 <= E_t < E`).
+    pub tangent_modulus_mpa: f64,
+    /// Number of equal incremental Newton-Raphson load steps (`>= 1`).
+    pub num_load_steps: usize,
+}
+
+impl Default for SimPlasticConfig {
+    fn default() -> Self {
+        Self {
+            tangent_modulus_mpa: 1_500.0,
+            num_load_steps: 6,
+        }
+    }
+}
+
+impl SimPlasticConfig {
+    /// Computes isotropic linear plastic hardening modulus `H = E * E_t / (E - E_t)` in MPa.
+    #[must_use]
+    pub fn hardening_modulus_mpa(self, youngs_modulus_mpa: f64) -> f64 {
+        let e = youngs_modulus_mpa.max(1.0);
+        let et = if self.tangent_modulus_mpa.is_finite() {
+            self.tangent_modulus_mpa.clamp(0.0, e * 0.99)
+        } else {
+            0.0
+        };
+        e * et / (e - et)
+    }
 }
 
 /// Geometric target region for a structural support, load, or mesh control item.
@@ -841,6 +1192,14 @@ pub enum SimCollectorTarget {
     Fixed,
     /// Structural load application face collector (`sim_setup.load_set`).
     Load,
+    /// Thermal boundary condition face collector (`sim_setup.thermal_bcs[active_thermal_bc_idx]`).
+    ThermalBc,
+    /// Contact master face collector (`sim_setup.contacts[active_contact_idx].master_target`).
+    ContactMaster,
+    /// Contact slave face collector (`sim_setup.contacts[active_contact_idx].slave_target`).
+    ContactSlave,
+    /// Bolt preload face collector (`sim_setup.bolt_preloads[active_bolt_idx].target`).
+    BoltPreload,
 }
 
 /// Configurable structural simulation setup parameters and live post-processing state for FEA.
@@ -970,6 +1329,81 @@ pub struct SimSetupState {
     /// When `true`, clicking a 3D body in the viewport probes exact stress, displacement, and FOS.
     #[serde(default)]
     pub probe_mode: bool,
+    /// Thermal boundary condition items for `Thermal` and `ThermoMech` studies.
+    #[serde(default)]
+    pub thermal_bcs: Vec<SimThermalBcItem>,
+    /// Currently selected index into [`Self::thermal_bcs`].
+    #[serde(default)]
+    pub active_thermal_bc_idx: usize,
+    /// Minimum nodal temperature (`degC`) from the most recent thermal solve.
+    #[serde(default)]
+    pub thermal_min_temp_c: Option<f64>,
+    /// Maximum nodal temperature (`degC`) from the most recent thermal solve.
+    #[serde(default)]
+    pub thermal_max_temp_c: Option<f64>,
+    /// Cached nodal temperatures (`degC`) from the most recent thermal solve.
+    #[serde(skip)]
+    pub last_temperatures_c: Vec<f64>,
+    /// SIMP topology optimization parameters.
+    #[serde(default)]
+    pub simp_config: SimSimpConfig,
+    /// Final per-element relative densities from the most recent SIMP solve.
+    #[serde(skip)]
+    pub simp_densities: Vec<f64>,
+    /// Initial compliance (`N*mm`) from the most recent SIMP solve.
+    #[serde(default)]
+    pub simp_initial_compliance: Option<f64>,
+    /// Final compliance (`N*mm`) from the most recent SIMP solve.
+    #[serde(default)]
+    pub simp_final_compliance: Option<f64>,
+    /// Iteration count from the most recent SIMP solve.
+    #[serde(default)]
+    pub simp_iterations: Option<usize>,
+    /// Contact interface pairs for `Contact` studies.
+    #[serde(default)]
+    pub contacts: Vec<SimContactItem>,
+    /// Currently selected index into [`Self::contacts`].
+    #[serde(default)]
+    pub active_contact_idx: usize,
+    /// Per-pair contact status and forces from the most recent `Contact` or `BoltPreload` solve.
+    #[serde(default)]
+    pub contact_pair_results: Vec<ContactPairResult>,
+    /// Active-set iteration count from the most recent `Contact` solve.
+    #[serde(default)]
+    pub contact_iterations: Option<usize>,
+    /// Convergence flag from the most recent `Contact` solve.
+    #[serde(default)]
+    pub contact_converged: Option<bool>,
+    /// Bolt preload specifications for `BoltPreload` studies.
+    #[serde(default)]
+    pub bolt_preloads: Vec<SimBoltPreloadItem>,
+    /// Currently selected index into [`Self::bolt_preloads`].
+    #[serde(default)]
+    pub active_bolt_idx: usize,
+    /// Axial pretension closure in mm per bolt from Step 1.
+    #[serde(default)]
+    pub bolt_closure_mm: Vec<f64>,
+    /// Final axial bolt tension in Newtons per bolt after Step 2.
+    #[serde(default)]
+    pub bolt_final_axial_force_n: Vec<f64>,
+    /// Residual flange clamping force in Newtons after Step 2.
+    #[serde(default)]
+    pub flange_clamping_force_n: Option<f64>,
+    /// `true` when flange contact pairs separated under service loads.
+    #[serde(default)]
+    pub flange_separated: Option<bool>,
+    /// Elastoplastic bilinear J2 hardening settings.
+    #[serde(default)]
+    pub plastic_config: SimPlasticConfig,
+    /// Maximum accumulated equivalent plastic strain from the most recent `Elastoplastic` solve.
+    #[serde(default)]
+    pub max_plastic_strain: Option<f64>,
+    /// Cached nodal equivalent plastic strain from the most recent `Elastoplastic` solve.
+    #[serde(skip)]
+    pub nodal_plastic_strain: Vec<f64>,
+    /// Newton-Raphson convergence flag from the most recent `Elastoplastic` solve.
+    #[serde(default)]
+    pub elastoplastic_converged: Option<bool>,
 }
 
 impl PartialEq for SimSetupState {
@@ -1015,6 +1449,28 @@ impl PartialEq for SimSetupState {
             && self.possible_singularity == other.possible_singularity
             && self.last_probe == other.last_probe
             && self.probe_mode == other.probe_mode
+            && self.thermal_bcs == other.thermal_bcs
+            && self.active_thermal_bc_idx == other.active_thermal_bc_idx
+            && self.thermal_min_temp_c == other.thermal_min_temp_c
+            && self.thermal_max_temp_c == other.thermal_max_temp_c
+            && self.simp_config == other.simp_config
+            && self.simp_initial_compliance == other.simp_initial_compliance
+            && self.simp_final_compliance == other.simp_final_compliance
+            && self.simp_iterations == other.simp_iterations
+            && self.contacts == other.contacts
+            && self.active_contact_idx == other.active_contact_idx
+            && self.contact_pair_results == other.contact_pair_results
+            && self.contact_iterations == other.contact_iterations
+            && self.contact_converged == other.contact_converged
+            && self.bolt_preloads == other.bolt_preloads
+            && self.active_bolt_idx == other.active_bolt_idx
+            && self.bolt_closure_mm == other.bolt_closure_mm
+            && self.bolt_final_axial_force_n == other.bolt_final_axial_force_n
+            && self.flange_clamping_force_n == other.flange_clamping_force_n
+            && self.flange_separated == other.flange_separated
+            && self.plastic_config == other.plastic_config
+            && self.max_plastic_strain == other.max_plastic_strain
+            && self.elastoplastic_converged == other.elastoplastic_converged
     }
 }
 
@@ -1065,6 +1521,39 @@ impl SimSetupState {
         self.mesh_controls
             .iter()
             .map(|m| m.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Returns the next unused thermal BC item identifier (`>= 1`).
+    #[must_use]
+    pub fn next_thermal_bc_id(&self) -> u64 {
+        self.thermal_bcs
+            .iter()
+            .map(|t| t.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Returns the next unused contact item identifier (`>= 1`).
+    #[must_use]
+    pub fn next_contact_id(&self) -> u64 {
+        self.contacts
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Returns the next unused bolt preload item identifier (`>= 1`).
+    #[must_use]
+    pub fn next_bolt_id(&self) -> u64 {
+        self.bolt_preloads
+            .iter()
+            .map(|b| b.id)
             .max()
             .unwrap_or(0)
             .saturating_add(1)
@@ -1320,6 +1809,31 @@ impl SimSetupState {
             last_fea_result: None,
             last_probe: None,
             probe_mode: false,
+            thermal_bcs: Vec::new(),
+            active_thermal_bc_idx: 0,
+            thermal_min_temp_c: None,
+            thermal_max_temp_c: None,
+            last_temperatures_c: Vec::new(),
+            simp_config: SimSimpConfig::default(),
+            simp_densities: Vec::new(),
+            simp_initial_compliance: None,
+            simp_final_compliance: None,
+            simp_iterations: None,
+            contacts: Vec::new(),
+            active_contact_idx: 0,
+            contact_pair_results: Vec::new(),
+            contact_iterations: None,
+            contact_converged: None,
+            bolt_preloads: Vec::new(),
+            active_bolt_idx: 0,
+            bolt_closure_mm: Vec::new(),
+            bolt_final_axial_force_n: Vec::new(),
+            flange_clamping_force_n: None,
+            flange_separated: None,
+            plastic_config: SimPlasticConfig::default(),
+            max_plastic_strain: None,
+            nodal_plastic_strain: Vec::new(),
+            elastoplastic_converged: None,
         }
     }
 

@@ -319,6 +319,7 @@ pub fn VirtualTree(props: VirtualTreeProps) -> Element {
                             Some("ok") => "virtual-tree-badge is-ok",
                             Some("warn") => "virtual-tree-badge is-warn",
                             Some("err") => "virtual-tree-badge is-err",
+                            Some("count") => "virtual-tree-badge is-count",
                             _ => "virtual-tree-badge",
                         };
                         rsx! {

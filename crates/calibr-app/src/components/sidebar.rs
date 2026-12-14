@@ -92,6 +92,7 @@ pub fn Sidebar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut selected_param = use_signal(|| None::<String>);
+    let mut show_add_param = use_signal(|| false);
     let mut new_param_name = use_signal(String::new);
     let mut new_param_expr = use_signal(String::new);
 
@@ -694,7 +695,7 @@ pub fn Sidebar() -> Element {
                                 let (badge, badge_tone) = if !body.visible {
                                     (Some("OFF".to_owned()), Some("warn".to_owned()))
                                 } else if !child_features.is_empty() {
-                                    (Some(child_features.len().to_string()), None)
+                                    (Some(child_features.len().to_string()), Some("count".to_owned()))
                                 } else {
                                     (None, None)
                                 };
@@ -824,60 +825,20 @@ pub fn Sidebar() -> Element {
                             }
                         }
                     }
-                    div { class: "params-add-row",
-                        input {
-                            id: "sidebar.params.new_name",
-                            class: "field-input params-name-input",
-                            r#type: "text",
-                            placeholder: "name",
-                            value: "{new_param_name}",
-                            onfocus: move |_| {
-                                state.write().text_input_focused = true;
-                            },
-                            onblur: move |_| {
-                                state.write().text_input_focused = false;
-                            },
-                            oninput: move |evt: FormEvent| {
-                                new_param_name.set(evt.value());
-                            },
-                        }
-                        input {
-                            id: "sidebar.params.new_expr",
-                            class: "field-input params-expr-input",
-                            r#type: "text",
-                            placeholder: "10 mm",
-                            value: "{new_param_expr}",
-                            onfocus: move |_| {
-                                state.write().text_input_focused = true;
-                            },
-                            onblur: move |_| {
-                                state.write().text_input_focused = false;
-                            },
-                            oninput: move |evt: FormEvent| {
-                                new_param_expr.set(evt.value());
-                            },
-                        }
+                    div { class: "params-actions-row",
                         button {
                             id: "sidebar.params.add",
                             class: "secondary-btn compact-btn",
-                            title: "Add parameter",
-                            onclick: move |_| {
-                                let name = new_param_name.read().trim().to_owned();
-                                let expr = new_param_expr.read().trim().to_owned();
-                                let mut app = state.write();
-                                match app.add_param(&name, &expr) {
-                                    Ok(()) => {
-                                        new_param_name.set(String::new());
-                                        new_param_expr.set(String::new());
-                                        selected_param.set(Some(name));
-                                    }
-                                    Err(err) => {
-                                        app.toast = Some((true, format!("{err}")));
-                                    }
-                                }
-                                sync_bridge(&bridge.read(), &app);
+                            title: if *show_add_param.read() {
+                                "Hide new parameter inputs"
+                            } else {
+                                "Add parameter"
                             },
-                            "+ Add"
+                            onclick: move |_| {
+                                let next = !*show_add_param.read();
+                                show_add_param.set(next);
+                            },
+                            if *show_add_param.read() { "Cancel" } else { "+ Add" }
                         }
                         button {
                             id: "sidebar.params.delete",
@@ -902,6 +863,75 @@ pub fn Sidebar() -> Element {
                                 sync_bridge(&bridge.read(), &app);
                             },
                             "Delete"
+                        }
+                    }
+                    if *show_add_param.read() {
+                        div { class: "params-add-row",
+                            div { class: "params-input-wrap params-name-input",
+                                input {
+                                    id: "sidebar.params.new_name",
+                                    class: "field-input",
+                                    r#type: "text",
+                                    placeholder: "Name",
+                                    value: "{new_param_name}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
+                                    oninput: move |evt: FormEvent| {
+                                        new_param_name.set(evt.value());
+                                    },
+                                }
+                                if new_param_name.read().is_empty() {
+                                    span { class: "input-placeholder-overlay", "Name" }
+                                }
+                            }
+                            div { class: "params-input-wrap params-expr-input",
+                                input {
+                                    id: "sidebar.params.new_expr",
+                                    class: "field-input",
+                                    r#type: "text",
+                                    placeholder: "Expr",
+                                    value: "{new_param_expr}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
+                                    oninput: move |evt: FormEvent| {
+                                        new_param_expr.set(evt.value());
+                                    },
+                                }
+                                if new_param_expr.read().is_empty() {
+                                    span { class: "input-placeholder-overlay", "Expr" }
+                                }
+                            }
+                            button {
+                                id: "sidebar.params.confirm",
+                                class: "primary-btn compact-btn",
+                                title: "Save parameter",
+                                onclick: move |_| {
+                                    let name = new_param_name.read().trim().to_owned();
+                                    let expr = new_param_expr.read().trim().to_owned();
+                                    let mut app = state.write();
+                                    match app.add_param(&name, &expr) {
+                                        Ok(()) => {
+                                            new_param_name.set(String::new());
+                                            new_param_expr.set(String::new());
+                                            selected_param.set(Some(name));
+                                            show_add_param.set(false);
+                                        }
+                                        Err(err) => {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Save"
+                            }
                         }
                     }
                     if params.is_empty() {

@@ -6364,7 +6364,20 @@
 }
 
 @media (max-width: 1599px) {
-  .tool-strip.sketch-ribbon .tool-btn,
+  .tool-strip.sketch-ribbon {
+    padding: 0 8px;
+  }
+
+  .tool-strip.sketch-ribbon .tool-divider {
+    margin: 0 2px;
+  }
+
+  .tool-strip.sketch-ribbon .tool-btn {
+    min-width: 40px;
+    padding: 4px 3px;
+    font-size: 10.5px;
+  }
+
   .tool-strip.part-ribbon .tool-btn {
     min-width: 44px;
     padding: 4px 4px;
@@ -6376,17 +6389,42 @@
     font-size: 10.5px;
   }
 
-  .tool-strip.sketch-ribbon .tool-btn.tool-btn-secondary,
-  .tool-strip.sketch-ribbon .tool-group.tool-group-secondary,
-  .tool-strip.sketch-ribbon .tool-divider.tool-divider-secondary,
-  .tool-strip.part-ribbon .tool-btn.tool-btn-secondary,
-  .tool-strip.part-ribbon .tool-group.tool-group-secondary,
-  .tool-strip.part-ribbon .tool-divider.tool-divider-secondary {
+  .tool-strip.sketch-ribbon .tool-strip-actions {
+    gap: 6px;
+    padding-left: 4px;
+  }
+
+  .tool-strip.sketch-ribbon .tool-btn-primary,
+  .tool-strip.sketch-ribbon .tool-btn-primary.tool-finish-sketch,
+  .tool-strip.sketch-ribbon .tool-btn.tool-cancel-sketch {
+    padding: 0 10px;
+    font-size: 11.5px;
+  }
+
+  .studio-body-3col .tool-strip.part-ribbon {
+    padding: 0 8px;
+    gap: 2px;
+  }
+
+  .studio-body-3col .tool-strip.part-ribbon .tool-group {
+    gap: 2px;
+  }
+
+  .studio-body-3col .tool-strip.part-ribbon .tool-divider {
+    margin: 0 4px;
+  }
+
+  .studio-body-3col .tool-strip.sketch-ribbon .tool-btn.tool-btn-secondary,
+  .studio-body-3col .tool-strip.sketch-ribbon .tool-group.tool-group-secondary,
+  .studio-body-3col .tool-strip.sketch-ribbon .tool-divider.tool-divider-secondary,
+  .studio-body-3col .tool-strip.part-ribbon .tool-btn.tool-btn-secondary,
+  .studio-body-3col .tool-strip.part-ribbon .tool-group.tool-group-secondary,
+  .studio-body-3col .tool-strip.part-ribbon .tool-divider.tool-divider-secondary {
     display: none;
   }
 
-  .tool-strip.sketch-ribbon .tool-btn.tool-sketch-more-btn,
-  .tool-strip.part-ribbon .tool-btn.tool-part-more-btn {
+  .studio-body-3col .tool-strip.sketch-ribbon .tool-btn.tool-sketch-more-btn,
+  .studio-body-3col .tool-strip.part-ribbon .tool-btn.tool-part-more-btn {
     display: inline-flex;
   }
 }
@@ -6408,6 +6446,22 @@
   .tool-strip.sketch-ribbon .tool-btn.tool-cancel-sketch {
     padding: 0 10px;
     font-size: 11.5px;
+  }
+}
+
+@media (max-width: 1024px) {
+  .tool-strip.sketch-ribbon .tool-btn.tool-btn-secondary,
+  .tool-strip.sketch-ribbon .tool-group.tool-group-secondary,
+  .tool-strip.sketch-ribbon .tool-divider.tool-divider-secondary,
+  .tool-strip.part-ribbon .tool-btn.tool-btn-secondary,
+  .tool-strip.part-ribbon .tool-group.tool-group-secondary,
+  .tool-strip.part-ribbon .tool-divider.tool-divider-secondary {
+    display: none;
+  }
+
+  .tool-strip.sketch-ribbon .tool-btn.tool-sketch-more-btn,
+  .tool-strip.part-ribbon .tool-btn.tool-part-more-btn {
+    display: inline-flex;
   }
 }
 

@@ -12,6 +12,26 @@ use super::overlays::{
     draw_overlay_polygon, fill_rect_px, stroke_rect_px,
 };
 
+fn sheet_aspect_ratio(size_label: &str) -> f32 {
+    let trimmed = size_label.trim();
+    if trimmed.eq_ignore_ascii_case("ANSI A")
+        || trimmed.eq_ignore_ascii_case("ANSIA")
+        || trimmed.eq_ignore_ascii_case("ANSI C")
+        || trimmed.eq_ignore_ascii_case("ANSIC")
+    {
+        279.4 / 215.9
+    } else if trimmed.eq_ignore_ascii_case("ANSI B")
+        || trimmed.eq_ignore_ascii_case("ANSIB")
+        || trimmed.eq_ignore_ascii_case("ANSI D")
+        || trimmed.eq_ignore_ascii_case("ANSID")
+    {
+        431.8 / 279.4
+    } else {
+        // ISO A-series landscape aspect ratio (420 x 297 mm, sqrt(2)).
+        420.0 / 297.0
+    }
+}
+
 pub(super) fn render_drawing_sheet_frame(
     sheet: &DrawingSheetRender,
     config: &RenderConfig,
@@ -37,24 +57,40 @@ pub(super) fn render_drawing_sheet_frame(
     let dim_col = [0.118_f32, 0.251, 0.588, 0.96]; // #1E4096
     let subtle_col = [0.58_f32, 0.63, 0.70, 0.85];
 
-    let top_m = 44.0_f32;
-    let side_m = 16.0_f32;
-    let bot_m = (16.0 + sheet.bottom_inset_px).min(h * 0.25);
+    let ui_scale = if w >= 1400.0 || h >= 1000.0 {
+        2.0_f32
+    } else {
+        1.0_f32
+    };
+    let top_m = (24.0 * ui_scale).min(h * 0.12);
+    let side_m = (24.0 * ui_scale).min(w * 0.12);
+    let bot_m = ((16.0 + sheet.bottom_inset_px) * ui_scale).min(h * 0.25);
 
-    let ox0 = side_m;
-    let oy0 = top_m;
-    let ox1 = (w - side_m).max(ox0 + 120.0);
-    let oy1 = (h - bot_m).max(oy0 + 120.0);
+    let avail_w = (w - 2.0 * side_m).max(1.0);
+    let avail_h = (h - top_m - bot_m).max(1.0);
+    let sheet_aspect = sheet_aspect_ratio(&sheet.sheet_size_label);
+    let (sheet_w, sheet_h) = if avail_w / avail_h > sheet_aspect {
+        (avail_h * sheet_aspect, avail_h)
+    } else {
+        (avail_w, avail_w / sheet_aspect)
+    };
 
-    // Outer ISO A3 sheet border (2px) + inner 1px drawing frame.
-    stroke_rect_px(&mut fb, ox0, oy0, ox1, oy1, ink, 2.0);
-    let ix0 = ox0 + 8.0;
-    let iy0 = oy0 + 8.0;
-    let ix1 = ox1 - 8.0;
-    let iy1 = oy1 - 8.0;
-    stroke_rect_px(&mut fb, ix0, iy0, ix1, iy1, ink, 1.0);
+    let ox0 = (0.5 * (w - sheet_w)).clamp(side_m, (w - side_m).max(side_m));
+    let ox1 = (ox0 + sheet_w).min(w - side_m).max(ox0 + 1.0);
+    let oy0 = (top_m + 0.5 * (avail_h - sheet_h)).clamp(top_m, (h - bot_m).max(top_m));
+    let oy1 = (oy0 + sheet_h).min(h - bot_m).max(oy0 + 1.0);
+
+    // Outer ISO sheet border + inner drawing frame.
+    stroke_rect_px(&mut fb, ox0, oy0, ox1, oy1, ink, 2.0 * ui_scale);
+    let frame_gap = (8.0 * ui_scale).min(0.1 * (ox1 - ox0).min(oy1 - oy0));
+    let ix0 = ox0 + frame_gap;
+    let iy0 = oy0 + frame_gap;
+    let ix1 = ox1 - frame_gap;
+    let iy1 = oy1 - frame_gap;
+    stroke_rect_px(&mut fb, ix0, iy0, ix1, iy1, ink, 1.0 * ui_scale);
 
     // Zone ticks along top/bottom/sides.
+    let tick_w = 0.9 * ui_scale;
     for i in 1..6 {
         let tx = ix0 + ((i as f32) / 6.0) * (ix1 - ix0);
         fb.draw_aa_line(AaLineArgs {
@@ -63,7 +99,7 @@ pub(super) fn render_drawing_sheet_frame(
             za: None,
             zb: None,
             color: subtle_col,
-            width: 0.9,
+            width: tick_w,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -75,7 +111,7 @@ pub(super) fn render_drawing_sheet_frame(
             za: None,
             zb: None,
             color: subtle_col,
-            width: 0.9,
+            width: tick_w,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -90,7 +126,7 @@ pub(super) fn render_drawing_sheet_frame(
             za: None,
             zb: None,
             color: subtle_col,
-            width: 0.9,
+            width: tick_w,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -102,7 +138,7 @@ pub(super) fn render_drawing_sheet_frame(
             za: None,
             zb: None,
             color: subtle_col,
-            width: 0.9,
+            width: tick_w,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -110,8 +146,8 @@ pub(super) fn render_drawing_sheet_frame(
         });
     }
 
-    let inner_w = (ix1 - ix0).max(100.0);
-    let inner_h = (iy1 - iy0).max(100.0);
+    let inner_w = (ix1 - ix0).max(1.0);
+    let inner_h = (iy1 - iy0).max(1.0);
 
     // Compute unified px_per_mm across all shared-scale orthographic views.
     let mut shared_scale = f64::INFINITY;
@@ -160,9 +196,9 @@ pub(super) fn render_drawing_sheet_frame(
     if !sheet.sheet_size_label.is_empty() {
         draw_bitmap_text(
             &sheet.sheet_size_label,
-            [ix0 + 8.0, iy0 + 6.0],
+            [ix0 + 8.0 * ui_scale, iy0 + 6.0 * ui_scale],
             subtle_col,
-            1.1,
+            1.1 * ui_scale,
             &mut fb,
         );
     }

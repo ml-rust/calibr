@@ -96,17 +96,6 @@ pub fn render_scene(
             apply_screen_space_ao(&mut fb.color, &fb.depth, fb.sw, fb.sh, ssao_radius, 0.35);
         }
     }
-    if !scene.overlay_meshes.is_empty() {
-        rasterize_overlay_meshes(
-            scene,
-            &vp,
-            scene.camera.eye,
-            key_dir,
-            fill_dir,
-            rim_dir,
-            &mut fb,
-        );
-    }
 
     // 2. Solid hatched section caps + cut boundary outlines.
     let mut all_cap_segments: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
@@ -208,6 +197,18 @@ pub fn render_scene(
                 depth_bias: 2.5e-4,
                 depth_mode,
             },
+            &mut fb,
+        );
+    }
+
+    if !scene.overlay_meshes.is_empty() {
+        rasterize_overlay_meshes(
+            scene,
+            &vp,
+            scene.camera.eye,
+            key_dir,
+            fill_dir,
+            rim_dir,
             &mut fb,
         );
     }
@@ -842,20 +843,16 @@ fn rasterize_overlay_meshes(
                                 n = scale3(n, -1.0);
                             }
                             let hemi = (0.5 + 0.5 * n[2]) as f32;
-                            let amb = 0.26 * (0.60 + 0.40 * hemi);
                             let ndotl_key = dot3(n, key_dir).max(0.0) as f32;
                             let ndotl_fill = dot3(n, fill_dir).max(0.0) as f32;
                             let ndotl_rim = dot3(n, rim_dir).max(0.0) as f32;
-                            let h_key = normalize_or(add3(key_dir, view_dir), n);
-                            let spec =
-                                (dot3(n, h_key).max(0.0) as f32).powf(32.0) * 0.22 * ndotl_key;
-                            let shade =
-                                amb + 0.72 * ndotl_key + 0.26 * ndotl_fill + 0.18 * ndotl_rim;
-                            let lit = [
-                                albedo[0] * shade + spec,
-                                albedo[1] * shade + spec,
-                                albedo[2] * shade + spec,
-                            ];
+                            let shade = (0.78
+                                + 0.08 * hemi
+                                + 0.16 * ndotl_key
+                                + 0.06 * ndotl_fill
+                                + 0.04 * ndotl_rim)
+                                .clamp(0.82, 1.04);
+                            let lit = [albedo[0] * shade, albedo[1] * shade, albedo[2] * shade];
                             if is_translucent {
                                 fb.blend_pixel(px, py, lit, alpha);
                             } else {

@@ -279,6 +279,8 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
         } else {
             phys_w
         };
+        let is_3col = left_open && sketch_state.has_docked_inspector();
+        let collapsed = w <= 1024 || (w <= 1599 && is_3col);
         let mut ids = vec![
             "tool.finish-sketch",
             "tool.cancel-sketch",
@@ -288,8 +290,10 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
             "tool.arc",
             "tool.dimension",
             "tool.constraint",
+            "tool.trim",
+            "tool.offset",
         ];
-        if w < 1600 {
+        if collapsed {
             ids.push("tool.sketch-more");
         } else {
             ids.push("tool.spline");
@@ -308,7 +312,7 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
                 "{w}x{h}@{scale} (left={left_open}): sketch tool '{id}' clipped right edge ({rect:?}, limit={inspector_left_phys})"
             );
         }
-        if w < 1600 {
+        if collapsed {
             let more_rect = renderer
                 .element_rect_physical("tool.sketch-more")
                 .ok_or_else(|| format!("missing tool.sketch-more at {w}x{h}@{scale}"))?;
@@ -319,7 +323,7 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
                 more_rect[0] + more_rect[2] <= cancel_rect[0] + 1.0,
                 "{w}x{h}@{scale} (left={left_open}): tool.sketch-more ({more_rect:?}) overlapped tool.cancel-sketch ({cancel_rect:?})"
             );
-            for collapsed in [
+            for collapsed_id in [
                 "tool.spline",
                 "tool.shapes",
                 "tool.construction",
@@ -328,20 +332,58 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
                 "tool.region",
             ] {
                 assert!(
-                    renderer.element_rect_physical(collapsed).is_none(),
-                    "{w}x{h}@{scale}: secondary sketch tool '{collapsed}' must collapse into tool.sketch-more"
+                    renderer.element_rect_physical(collapsed_id).is_none(),
+                    "{w}x{h}@{scale}: secondary sketch tool '{collapsed_id}' must collapse into tool.sketch-more"
                 );
             }
         } else {
             assert!(
                 renderer.element_rect_physical("tool.sketch-more").is_none(),
-                "{w}x{h}@{scale}: tool.sketch-more must be hidden at >= 1600px"
+                "{w}x{h}@{scale} (left={left_open}): tool.sketch-more must be hidden when not <= 1024px or 3-col compact"
             );
         }
     }
 
-    // Verify Model (Part) ribbon with Extrude Boss inspector open at 1280x720@2.0 (640px central
-    // region) fits core tools + tool.part-more with zero sliced secondary buttons.
+    // Verify Model (Part) ribbon in studio-body-left at 1280x720@2.0 (right inspector closed,
+    // 960px central region) displays all Model tools expanded with tool.part-more hidden.
+    let part_left_state = StudioState {
+        left_dock_open: true,
+        ..Default::default()
+    };
+    let part_left_renderer = PersistentStudioRenderer::new(&part_left_state, 1280, 720, 2.0)?;
+    for id in [
+        "tool.create-sketch",
+        "tool.extrude",
+        "tool.cut",
+        "tool.revolve",
+        "tool.hole",
+        "tool.fillet",
+        "tool.chamfer",
+        "tool.shell",
+        "tool.pattern",
+        "tool.mirror",
+        "tool.direct-edit",
+        "tool.export",
+    ] {
+        let rect = part_left_renderer
+            .element_rect_physical(id)
+            .ok_or_else(|| {
+                format!("missing {id} in studio-body-left Part ribbon at 1280x720@2.0")
+            })?;
+        assert!(
+            rect[0] >= 0.0 && rect[0] + rect[2] <= 2560.0 + 1.0,
+            "1280x720@2.0 (studio-body-left): Part tool '{id}' clipped right edge ({rect:?})"
+        );
+    }
+    assert!(
+        part_left_renderer
+            .element_rect_physical("tool.part-more")
+            .is_none(),
+        "1280x720@2.0 (studio-body-left): tool.part-more must be hidden when right inspector is closed"
+    );
+
+    // Verify Model (Part) ribbon with Extrude Boss inspector open at 1280x720@2.0 (640px 3-col
+    // central region) fits core tools + tool.part-more with zero sliced secondary buttons.
     let mut part_fb_state = StudioState {
         left_dock_open: true,
         ..Default::default()
@@ -358,6 +400,8 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
         "tool.hole",
         "tool.fillet",
         "tool.chamfer",
+        "tool.shell",
+        "tool.pattern",
         "tool.part-more",
     ] {
         let rect = part_fb_renderer
@@ -368,13 +412,7 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
             "1280x720@2.0: Part tool '{id}' clipped right edge ({rect:?}, limit={part_central_right_phys})"
         );
     }
-    for collapsed in [
-        "tool.shell",
-        "tool.pattern",
-        "tool.mirror",
-        "tool.direct-edit",
-        "tool.export",
-    ] {
+    for collapsed in ["tool.mirror", "tool.direct-edit", "tool.export"] {
         assert!(
             part_fb_renderer.element_rect_physical(collapsed).is_none(),
             "1280x720@2.0: secondary Part tool '{collapsed}' must collapse into tool.part-more"

@@ -11,8 +11,8 @@ use matlr::MaterialRegistry;
 use serde_json::json;
 
 use super::super::{
-    InspectorPanel, SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshControlItem, SimSupportItem,
-    SimSupportKind, StudioState, WorkspaceMode,
+    InspectorPanel, SimBrowserSelection, SimLoadDirection, SimLoadItem, SimLoadKind,
+    SimMeshControlItem, SimSetupTab, SimSupportItem, SimSupportKind, StudioState, WorkspaceMode,
 };
 use super::helpers::{
     canonical_export_format, cross3, norm3, parse_bool_flag, parse_copilot_playbook,
@@ -1392,7 +1392,12 @@ impl StudioState {
             }
             StudioAction::SimApplyMaterial { slug } => self.action_sim_apply_material(slug)?,
             StudioAction::SimGenerateMesh => self.action_sim_generate_mesh()?,
-            StudioAction::SimRunFea => self.action_sim_run_fea()?,
+            StudioAction::SimRunFea => {
+                let out = self.action_sim_run_fea()?;
+                self.sim_setup.selected_node = SimBrowserSelection::Results;
+                self.sim_setup.active_tab = SimSetupTab::Results;
+                out
+            }
             StudioAction::DesignStudyRefresh => self.action_design_study_refresh()?,
             StudioAction::DesignStudyRun => self.action_design_study_run()?,
             StudioAction::DesignStudyCancel => self.action_design_study_cancel()?,
@@ -1429,13 +1434,39 @@ impl StudioState {
                 face_set,
                 body_id,
                 face_index,
-            } => self.action_sim_set_fixed_support(face_set.as_deref(), *body_id, *face_index)?,
+            } => {
+                let out =
+                    self.action_sim_set_fixed_support(face_set.as_deref(), *body_id, *face_index)?;
+                if !self.sim_setup.supports.is_empty() {
+                    let idx = self
+                        .sim_setup
+                        .active_support_idx
+                        .min(self.sim_setup.supports.len() - 1);
+                    self.sim_setup.active_support_idx = idx;
+                    self.sim_setup.selected_node = SimBrowserSelection::Support(idx);
+                    self.sim_setup.active_tab = SimSetupTab::Setup;
+                }
+                out
+            }
             StudioAction::SimSetLoad {
                 force_n,
                 face_set,
                 body_id,
                 face_index,
-            } => self.action_sim_set_load(*force_n, face_set.as_deref(), *body_id, *face_index)?,
+            } => {
+                let out =
+                    self.action_sim_set_load(*force_n, face_set.as_deref(), *body_id, *face_index)?;
+                if !self.sim_setup.loads.is_empty() {
+                    let idx = self
+                        .sim_setup
+                        .active_load_idx
+                        .min(self.sim_setup.loads.len() - 1);
+                    self.sim_setup.active_load_idx = idx;
+                    self.sim_setup.selected_node = SimBrowserSelection::Load(idx);
+                    self.sim_setup.active_tab = SimSetupTab::Setup;
+                }
+                out
+            }
             StudioAction::SketchStart {
                 plane,
                 offset_mm,

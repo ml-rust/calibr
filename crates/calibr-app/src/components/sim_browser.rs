@@ -450,11 +450,16 @@ fn dispatch_fea_study_browser(
         let res = rx.await;
         let mut app = state.write();
         match res {
-            Ok(Ok(output)) => {
-                if let Err(err) = app.try_apply_fea_solve_output(output, stamp) {
+            Ok(Ok(output)) => match app.try_apply_fea_solve_output(output, stamp) {
+                Ok(true) => {
+                    app.sim_setup.selected_node = SimBrowserSelection::Results;
+                    app.sim_setup.active_tab = SimSetupTab::Results;
+                }
+                Ok(false) => {}
+                Err(err) => {
                     let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
                 }
-            }
+            },
             Ok(Err(err)) => {
                 let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
             }
@@ -474,6 +479,9 @@ fn dispatch_fea_study_browser(
     let mut app = state.write();
     if let Err(err) = app.run_live_fea() {
         app.toast = Some((true, format!("{err}")));
+    } else {
+        app.sim_setup.selected_node = SimBrowserSelection::Results;
+        app.sim_setup.active_tab = SimSetupTab::Results;
     }
     sync_bridge(&bridge.read(), &app);
 }
@@ -1551,9 +1559,12 @@ pub fn SimBrowser() -> Element {
                                     {
                                         let sup_idx = *idx;
                                         let sup_id = *sid;
+                                        let sup_enabled = *enabled;
                                         let is_sel = selected_node == SimBrowserSelection::Support(sup_idx);
                                         let row_id = format!("sim.browser.support.{sup_idx}");
                                         let row_id_mount = row_id.clone();
+                                        let eye_id = format!("sim.browser.support.{sup_idx}.eye");
+                                        let eye_id_mount = eye_id.clone();
                                         let more_id = format!("sim.browser.support.{sup_idx}.more");
                                         let more_id_mount = more_id.clone();
                                         let more_id_click = more_id.clone();
@@ -1565,10 +1576,17 @@ pub fn SimBrowser() -> Element {
                                         if is_sel {
                                             row_cls.push_str(" selected");
                                         }
-                                        if !*enabled {
+                                        if !sup_enabled {
                                             row_cls.push_str(" dimmed");
                                         }
-                                        let item_opts = item_more_options("Support", sup_idx, *enabled);
+                                        let eye_cls = if !sup_enabled {
+                                            "browser-icon-btn dimmed"
+                                        } else if is_sel {
+                                            "browser-icon-btn active"
+                                        } else {
+                                            "browser-icon-btn"
+                                        };
+                                        let item_opts = item_more_options("Support", sup_idx, sup_enabled);
                                         rsx! {
                                             div {
                                                 key: "sup-{sup_id}",
@@ -1600,6 +1618,43 @@ pub fn SimBrowser() -> Element {
                                                 }
                                                 span { class: "browser-row-label", "{name}" }
                                                 div { class: "browser-row-actions",
+                                                    button {
+                                                        id: "{eye_id}",
+                                                        "data-semantic-id": "{eye_id}",
+                                                        class: "{eye_cls}",
+                                                        title: if sup_enabled {
+                                                            "Hide support"
+                                                        } else {
+                                                            "Show support"
+                                                        },
+                                                        onmounted: move |evt| {
+                                                            register_mounted_node(
+                                                                mounted_nodes,
+                                                                state,
+                                                                eye_id_mount.clone(),
+                                                                evt.data(),
+                                                            );
+                                                        },
+                                                        onclick: move |evt| {
+                                                            evt.stop_propagation();
+                                                            let mut app = state.write();
+                                                            if let Some(sup) = app.sim_setup.supports.get_mut(sup_idx) {
+                                                                sup.enabled = !sup.enabled;
+                                                            }
+                                                            app.sim_setup.sync_items_to_legacy();
+                                                            app.update_sim_overlay_arrows();
+                                                            app.bump_sketch_revision();
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        CadIconSvg {
+                                                            icon: if sup_enabled {
+                                                                CadIcon::Eye
+                                                            } else {
+                                                                CadIcon::EyeOff
+                                                            },
+                                                            size: 16,
+                                                        }
+                                                    }
                                                     button {
                                                         id: "{more_id}",
                                                         "data-semantic-id": "{more_id}",

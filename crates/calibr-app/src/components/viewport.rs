@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use blitz_traits::events::BlitzPointerId;
 use calibr::model::{Dimension, Unit};
-use calibr::view::{NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode};
+use calibr::view::{
+    NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode, ThemeMode,
+};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
@@ -312,6 +314,8 @@ pub fn Viewport() -> Element {
         sketch_dim_edit,
         selected_sketch_constraint_info,
         viewport_bounds,
+        sim_support_callouts,
+        is_dark_theme,
     ) = {
         let app = state.read();
         let live_dims = match (
@@ -352,6 +356,32 @@ pub fn Viewport() -> Element {
                 let entry = sk.constraints.get(&cid)?;
                 Some((cid, format!("{:?}", entry.constraint)))
             });
+        let sup_callouts: Vec<(String, [f64; 2])> = if app.workspace == WorkspaceMode::Sim
+            && !app.zen_mode
+            && app.scene.scalar_legend.is_none()
+        {
+            let (vp_w, vp_h) = app.viewport_size;
+            app.sim_support_callout_anchors()
+                .into_iter()
+                .filter_map(|(label, world)| {
+                    let proj = app
+                        .scene
+                        .camera
+                        .project_point(world, vp_w.max(1), vp_h.max(1))?;
+                    if !proj[0].is_finite() || !proj[1].is_finite() {
+                        return None;
+                    }
+                    let est_w = (label.chars().count() as f64 * 8.2 + 26.0).max(96.0);
+                    let max_x = (f64::from(vp_w) - est_w - 12.0).max(12.0);
+                    let max_y = (f64::from(vp_h) - 56.0).max(52.0);
+                    let x = (f64::from(proj[0]) - est_w - 22.0).clamp(12.0, max_x);
+                    let y = (f64::from(proj[1]) - 12.0).clamp(52.0, max_y);
+                    Some((label, [x, y]))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         (
             app.pending_sketch_plane_pick,
             app.sketch_plane_offset_mm,
@@ -359,6 +389,8 @@ pub fn Viewport() -> Element {
             app.sketch_dim_edit.clone(),
             sel_con_info,
             app.viewport_size,
+            sup_callouts,
+            app.theme == ThemeMode::Dark,
         )
     };
 
@@ -910,6 +942,26 @@ pub fn Viewport() -> Element {
                         None => "left: 50%; top: 14px; transform: translateX(-50%);".to_owned(),
                     },
                     "{dims_label}"
+                }
+            }
+
+            // Projected FEA fixed-support callout pills (for example `Fixed · X-min`)
+            if !zen_mode && workspace == WorkspaceMode::Sim {
+                for (idx, (sup_label, [sx, sy])) in sim_support_callouts.iter().enumerate() {
+                    div {
+                        key: "sim-sup-callout-{idx}",
+                        class: "sketch-live-dims mono",
+                        style: if is_dark_theme {
+                            format!(
+                                "left: {sx:.0}px; top: {sy:.0}px; color: #60a5fa; border-color: rgba(96, 165, 250, 0.42); background-color: rgba(15, 23, 42, 0.90);"
+                            )
+                        } else {
+                            format!(
+                                "left: {sx:.0}px; top: {sy:.0}px; color: #1d4ed8; border-color: rgba(37, 99, 235, 0.35); background-color: rgba(255, 255, 255, 0.94);"
+                            )
+                        },
+                        "{sup_label}"
+                    }
                 }
             }
 

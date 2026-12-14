@@ -809,9 +809,27 @@ fn tangential_load_arrows_anchor_on_x_max_face_with_tint_and_teal_outline() -> R
         .scene
         .overlay_meshes
         .iter()
-        .find(|m| m.color[3] >= 0.99 && m.color[0] < 0.15 && m.color[1] > 0.65 && m.color[2] > 0.55)
+        .find(|m| {
+            m.color[3] >= 0.99
+                && m.color[0] < 0.10
+                && (m.color[1] - 0.427).abs() < 0.05
+                && (m.color[2] - 0.404).abs() < 0.05
+        })
         .ok_or_else(|| AppError::Render("missing crisp teal perimeter outline mesh".to_owned()))?;
     assert!(!teal_outline_mesh.indices.is_empty());
+    for pos in &teal_outline_mesh.positions {
+        assert!(
+            (pos[0] - (bmax[0] + 0.08)).abs() < 1e-4,
+            "teal outline must lie flush on X-max+0.08 mm plane, got x={}",
+            pos[0]
+        );
+    }
+    for n in &teal_outline_mesh.normals {
+        assert!(
+            (n[0] - 1.0).abs() < 1e-4 && n[1].abs() < 1e-4 && n[2].abs() < 1e-4,
+            "teal outline must use flat face-normal shading, got {n:?}"
+        );
+    }
 
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -822,6 +840,14 @@ fn tangential_load_arrows_anchor_on_x_max_face_with_tint_and_teal_outline() -> R
         max_x = max_x.max(pos[0]);
         min_z = min_z.min(pos[2]);
         max_z = max_z.max(pos[2]);
+        if pos[2] >= bmin[2] {
+            assert!(
+                pos[0] > bmax[0] + 0.20,
+                "red arrow shafts and anchor dots on X-max must sit strictly in front of teal border (x={}), got {}",
+                bmax[0] + 0.08,
+                pos[0]
+            );
+        }
     }
     assert!(
         max_x > bmax[0] && max_x <= bmax[0] + 2.5 && min_x >= bmax[0] - 1.5,

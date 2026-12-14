@@ -2187,10 +2187,10 @@ fn render_results_inspector(
                             register_mounted_node(mounted_nodes, state, "sim.reactions_f", evt.data());
                         },
                         span { class: "field-label", "ΣF (N)" }
-                        span { class: "field-value mono", {format!("{:.0}, {:.0}, {:.0}", applied[0], applied[1], applied[2])} }
+                        span { class: "field-value mono", {format_int_vec3(applied)} }
                     }
                 }
-                {flat_readout_row("ΣR (N)", format!("{:.0}, {:.0}, {:.0}", react[0], react[1], react[2]), true)}
+                {flat_readout_row("ΣR (N)", format_int_vec3(react), true)}
                 if let Some(res_n) = sim_setup.reaction_balance_residual_n {
                     {flat_readout_row("||ΣF+ΣR||", format!("{res_n:.2e} N"), true)}
                 }
@@ -2448,4 +2448,9 @@ pub(super) fn dispatch_fea_study(
         app.toast = Some((true, format!("{err}")));
     }
     sync_bridge(&bridge.read(), &app);
+}
+
+fn format_int_vec3(v: [f64; 3]) -> String {
+    let clean = |x: f64| if x.abs() < 0.5 { 0.0 } else { x };
+    format!("{:.0}, {:.0}, {:.0}", clean(v[0]), clean(v[1]), clean(v[2]))
 }

@@ -133,13 +133,10 @@ fn fs_overlay_mesh_3d(in: OverlayMesh3dOut) -> @location(0) vec4<f32> {
         n = -n;
     }
     let hemi = 0.5 + 0.5 * n.z;
-    let amb = 0.28 * (0.60 + 0.40 * hemi);
     let ndotl_key = max(dot(n, key_dir), 0.0);
     let ndotl_fill = max(dot(n, fill_dir), 0.0);
     let ndotl_rim = max(dot(n, rim_dir), 0.0);
-    let h_vec = normalize(key_dir + v_dir);
-    let spec = pow(max(dot(n, h_vec), 0.0), 32.0) * 0.22 * ndotl_key;
-    let shade = amb + 0.72 * ndotl_key + 0.26 * ndotl_fill + 0.18 * ndotl_rim;
-    let lit = clamp(in.color.rgb * shade + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+    let shade = clamp(0.78 + 0.08 * hemi + 0.16 * ndotl_key + 0.06 * ndotl_fill + 0.04 * ndotl_rim, 0.82, 1.04);
+    let lit = clamp(in.color.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(lit, in.color.a);
 }

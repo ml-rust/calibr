@@ -1084,12 +1084,13 @@ pub(super) fn DrawingBrowser() -> Element {
                     "Iso".to_owned(),
                 ],
             };
-            let dims = sheet
+            let render_dims: usize =
+                render_ref.map_or(0, |r| r.views.iter().map(|v| v.dimensions.len()).sum());
+            let resolved_dims = sheet
                 .resolved_sheet
                 .as_ref()
-                .map(|r| r.dimensions.len())
-                .or_else(|| render_ref.map(|r| r.views.iter().map(|v| v.dimensions.len()).sum()))
-                .unwrap_or(0);
+                .map_or(0, |r| r.dimensions.len());
+            let dims = render_dims.max(resolved_dims);
             (idx, sheet.name.clone(), is_active, views, dims)
         })
         .collect();

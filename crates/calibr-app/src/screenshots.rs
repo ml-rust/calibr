@@ -934,16 +934,19 @@ mod tests {
                 wanted.push("tool.sketch-pick-prompt".to_owned());
                 wanted.push("tool.cancel-sketch".to_owned());
             } else {
+                let is_3col = ws_state.left_dock_open && ws_state.has_docked_inspector();
+                let use_sketch_more = mode == WorkspaceMode::Sketch && is_3col;
                 let use_part_more = mode == WorkspaceMode::Part
                     && ws_state.active_profile == WorkspaceProfile::Mcad
-                    && ws_state.mesh_bodies.is_empty();
+                    && ws_state.mesh_bodies.is_empty()
+                    && is_3col;
                 for group in active_tool_groups(
                     ws_state.active_profile,
                     ws_state.workspace,
                     !ws_state.mesh_bodies.is_empty(),
                 ) {
                     for tool in *group {
-                        if (mode == WorkspaceMode::Sketch && is_sketch_secondary_tool(tool.label))
+                        if (use_sketch_more && is_sketch_secondary_tool(tool.label))
                             || (use_part_more && is_part_secondary_tool(tool.label))
                         {
                             continue;
@@ -956,7 +959,7 @@ mod tests {
                         wanted.push(id);
                     }
                 }
-                if mode == WorkspaceMode::Sketch {
+                if use_sketch_more {
                     wanted.push("tool.sketch-more".to_owned());
                 } else if use_part_more {
                     wanted.push("tool.part-more".to_owned());
@@ -972,6 +975,23 @@ mod tests {
             )?;
             let ctx = format!("workspace_{}", mode.label());
             assert_positive_rects(&ws_rects, &wanted_refs, &ctx);
+            if mode == WorkspaceMode::Part
+                && !(ws_state.left_dock_open && ws_state.has_docked_inspector())
+            {
+                let more_rects = inspect_rendered_dom_rects(
+                    &ws_state,
+                    DEFAULT_SHOT_WIDTH,
+                    DEFAULT_SHOT_HEIGHT,
+                    1.0,
+                    &["tool.part-more"],
+                )?;
+                assert!(
+                    !more_rects
+                        .get("tool.part-more")
+                        .is_some_and(|r| r[2] > 0.5 && r[3] > 0.5),
+                    "{ctx}: expected tool.part-more hidden in 2-col studio-body-left at {DEFAULT_SHOT_WIDTH}x{DEFAULT_SHOT_HEIGHT}"
+                );
+            }
         }
 
         Ok(())
@@ -1045,26 +1065,30 @@ mod tests {
             "topbar.doc-new".to_owned(),
         ];
 
-        let mut wanted: Vec<String> = topbar_ids.clone();
-        wanted.push("rail.workspaces".to_owned());
-        wanted.push("rail.part".to_owned());
-        for group in active_tool_groups(
-            state.active_profile,
-            state.workspace,
-            !state.mesh_bodies.is_empty(),
-        ) {
-            for tool in *group {
-                if !is_part_secondary_tool(tool.label) {
-                    wanted.push(format!("tool.{}", ui_semantic_slug(tool.label)));
+        for (width, height, scale) in [(1024_u32, 768_u32, 1.0_f32), (1280_u32, 720_u32, 1.5_f32)] {
+            let collapsed = width <= 1024
+                || (width <= 1599 && state.left_dock_open && state.has_docked_inspector());
+            let mut wanted: Vec<String> = topbar_ids.clone();
+            wanted.push("rail.workspaces".to_owned());
+            wanted.push("rail.part".to_owned());
+            for group in active_tool_groups(
+                state.active_profile,
+                state.workspace,
+                !state.mesh_bodies.is_empty(),
+            ) {
+                for tool in *group {
+                    if !collapsed || !is_part_secondary_tool(tool.label) {
+                        wanted.push(format!("tool.{}", ui_semantic_slug(tool.label)));
+                    }
                 }
             }
-        }
-        wanted.push("tool.part-more".to_owned());
-        wanted.push("hud.fit".to_owned());
-        wanted.push("hud.iso".to_owned());
-        let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+            if collapsed {
+                wanted.push("tool.part-more".to_owned());
+            }
+            wanted.push("hud.fit".to_owned());
+            wanted.push("hud.iso".to_owned());
+            let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
 
-        for (width, height, scale) in [(1024_u32, 768_u32, 1.0_f32), (1280_u32, 720_u32, 1.5_f32)] {
             let rects = inspect_rendered_dom_rects(&state, width, height, scale, &wanted_refs)?;
             for &id in &wanted_refs {
                 let rect = rects.get(id);
@@ -1078,6 +1102,16 @@ mod tests {
                         "{width}x{height}@{scale}x: expected positive finite size for '{id}', got {r:?}"
                     );
                 }
+            }
+            if !collapsed {
+                let more_rects =
+                    inspect_rendered_dom_rects(&state, width, height, scale, &["tool.part-more"])?;
+                assert!(
+                    !more_rects
+                        .get("tool.part-more")
+                        .is_some_and(|r| r[2] > 0.5 && r[3] > 0.5),
+                    "{width}x{height}@{scale}x: expected tool.part-more hidden in studio-body-left"
+                );
             }
 
             for id in &topbar_ids {

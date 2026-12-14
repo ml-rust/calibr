@@ -385,10 +385,7 @@ pub fn is_sketch_secondary_tool(label: &str) -> bool {
 /// `tool.part-more` on compact viewports (`<= 1599px`).
 #[must_use]
 pub fn is_part_secondary_tool(label: &str) -> bool {
-    matches!(
-        label,
-        "Shell" | "Pattern" | "Mirror" | "Direct Edit" | "Export"
-    )
+    matches!(label, "Mirror" | "Direct Edit" | "Export")
 }
 
 /// Returns `true` when the Sketch ribbon must hide draw tools and show the plane-pick prompt.
@@ -708,6 +705,16 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                 },
             ],
             &[
+                ToolSpec {
+                    icon: CadIcon::Trim,
+                    label: "Trim",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Offset2d,
+                    label: "Offset",
+                    flyout: false,
+                },
                 ToolSpec {
                     icon: CadIcon::Construction,
                     label: "Construction",
@@ -1878,9 +1885,7 @@ pub fn ToolStrip() -> Element {
     });
 
     let modify_options = vec![
-        SelectOption::new("Trim", "Trim").with_semantic_id("tool.trim"),
         SelectOption::new("Extend", "Extend").with_semantic_id("tool.extend"),
-        SelectOption::new("Offset", "Offset").with_semantic_id("tool.offset"),
         SelectOption::new("Fillet", "Fillet").with_semantic_id("tool.fillet"),
     ];
     let modify_select = Callback::new(move |mod_label: String| {
@@ -1905,9 +1910,7 @@ pub fn ToolStrip() -> Element {
         SelectOption::new("Construction", "Construction")
             .with_semantic_id("tool.more.construction"),
         SelectOption::new("Convert", "Convert").with_semantic_id("tool.more.convert"),
-        SelectOption::new("Trim", "Modify · Trim").with_semantic_id("tool.more.trim"),
         SelectOption::new("Extend", "Modify · Extend").with_semantic_id("tool.more.extend"),
-        SelectOption::new("Offset", "Modify · Offset").with_semantic_id("tool.more.offset"),
         SelectOption::new("Fillet", "Modify · Fillet").with_semantic_id("tool.more.fillet"),
         SelectOption::new("Region Union", "Region · Union")
             .with_semantic_id("tool.more.region-union"),
@@ -1920,11 +1923,6 @@ pub fn ToolStrip() -> Element {
     });
 
     let part_more_options = vec![
-        SelectOption::new("Shell", "Shell").with_semantic_id("tool.more.shell"),
-        SelectOption::new("Linear Pattern", "Pattern · Linear")
-            .with_semantic_id("tool.more.linear-pattern"),
-        SelectOption::new("Circular Pattern", "Pattern · Circular")
-            .with_semantic_id("tool.more.circular-pattern"),
         SelectOption::new("Mirror", "Mirror").with_semantic_id("tool.more.mirror"),
         SelectOption::new("Direct Edit", "Direct Edit").with_semantic_id("tool.more.direct-edit"),
         SelectOption::new("Export", "Export").with_semantic_id("tool.more.export"),
@@ -1994,22 +1992,13 @@ pub fn ToolStrip() -> Element {
                     | CadIcon::Polygon
                     | CadIcon::Ellipse
                     | CadIcon::ConvertEntities
-                    | CadIcon::Trim
                     | CadIcon::Extend
-                    | CadIcon::Offset2d
                     | CadIcon::Fillet2d
             )
         );
     let part_more_active = matches!(
         active_tool,
-        Some(
-            CadIcon::Shell
-                | CadIcon::PatternLinear
-                | CadIcon::PatternCircular
-                | CadIcon::Mirror
-                | CadIcon::OffsetFace
-                | CadIcon::Export
-        )
+        Some(CadIcon::Mirror | CadIcon::OffsetFace | CadIcon::Export)
     );
 
     let groups_view = rsx! {
@@ -2055,7 +2044,7 @@ pub fn ToolStrip() -> Element {
                                     pattern_options.clone(),
                                     156.0,
                                     pattern_select,
-                                    if use_part_more {
+                                    if use_part_more && is_part_secondary_tool(tool.label) {
                                         "tool-btn-secondary"
                                     } else {
                                         ""
@@ -2103,9 +2092,6 @@ pub fn ToolStrip() -> Element {
                                             CadIconSvg { icon: tool.icon, size: 20 }
                                             span { class: "tool-btn-label",
                                                 span { "{tool.label}" }
-                                                if tool.flyout {
-                                                    span { class: "tool-caret", "▾" }
-                                                }
                                             }
                                         }
                                     }
@@ -2132,7 +2118,7 @@ pub fn ToolStrip() -> Element {
                                 "tool-btn-secondary",
                             )}
                         }
-                        if in_sketch && group.first().is_some_and(|t| t.label == "Construction") {
+                        if in_sketch && group.iter().any(|t| t.label == "Construction") {
                             {render_tool_popover_btn(
                                 state,
                                 mounted_nodes,
@@ -2141,15 +2127,7 @@ pub fn ToolStrip() -> Element {
                                 "tool.sketch-modify",
                                 CadIcon::Trim,
                                 "Modify",
-                                matches!(
-                                    active_tool,
-                                    Some(
-                                        CadIcon::Trim
-                                            | CadIcon::Extend
-                                            | CadIcon::Offset2d
-                                            | CadIcon::Fillet2d
-                                    )
-                                ),
+                                matches!(active_tool, Some(CadIcon::Extend | CadIcon::Fillet2d)),
                                 modify_open,
                                 modify_options.clone(),
                                 132.0,

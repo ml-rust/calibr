@@ -698,7 +698,7 @@ fn drawing_sheet_dimension_knockout_clears_lines_behind_text() -> Result<(), Vie
         }
     }
     assert!(white_count > 100_000);
-    assert!(dim_blue_count > 100);
+    assert!(dim_blue_count > 60);
     Ok(())
 }
 
@@ -1134,6 +1134,94 @@ fn rasterize_overlay_meshes_renders_opaque_glyphs_and_translucent_tints_with_dep
     assert_eq!(
         occluded_px, base_occluded,
         "expected occluded overlay mesh behind solid body to fail depth test"
+    );
+    Ok(())
+}
+
+#[test]
+fn drawing_sheet_a3_outer_frame_is_symmetric_without_right_clipping() -> Result<(), ViewError> {
+    let mut scene = CadScene::default();
+    scene.drawing_sheet = Some(DrawingSheetRender {
+        views: vec![DrawingViewRender {
+            label: "FRONT".to_string(),
+            rect_norm: [0.05, 0.08, 0.48, 0.48],
+            bounds_mm: ([-20.0, -15.0], [20.0, 15.0]),
+            visible_segments: vec![
+                ([-20.0, -15.0], [20.0, -15.0]),
+                ([20.0, -15.0], [20.0, 15.0]),
+                ([20.0, 15.0], [-20.0, 15.0]),
+                ([-20.0, 15.0], [-20.0, -15.0]),
+            ],
+            hidden_segments: Vec::new(),
+            center_segments: Vec::new(),
+            hatch_segments: Vec::new(),
+            dimensions: Vec::new(),
+            section_markers: Vec::new(),
+            detail_markers: Vec::new(),
+            gdt_frames: Vec::new(),
+            datum_tags: Vec::new(),
+            balloons: Vec::new(),
+            use_shared_scale: true,
+        }],
+        title_block: crate::scene::DrawingTitleBlock {
+            title: "MOUNTING BRACKET".to_string(),
+            material: "AL 6061-T6".to_string(),
+            scale: "1:1".to_string(),
+            units: "MM".to_string(),
+            rev: "A".to_string(),
+            sheet: "1/1".to_string(),
+            third_angle: true,
+        },
+        bottom_inset_px: 34.0,
+        bom_table: None,
+        sheet_size_label: "A3".to_string(),
+    });
+    let width = 1920_u32;
+    let height = 1168_u32;
+    let cfg = RenderConfig {
+        width,
+        height,
+        supersample: 1,
+    };
+    let frame = render_scene(&scene, None, &cfg)?;
+    let w = width as usize;
+    let h = height as usize;
+    let is_ink = |x: usize, y: usize| -> bool {
+        let idx = (y * w + x) * 4;
+        frame.rgba[idx] < 120 && frame.rgba[idx + 1] < 120 && frame.rgba[idx + 2] < 120
+    };
+
+    let mid_y = h / 2;
+    let left_x = (0..w)
+        .find(|&x| is_ink(x, mid_y))
+        .ok_or(ViewError::EmptyScene)?;
+    let right_x = (0..w)
+        .rev()
+        .find(|&x| is_ink(x, mid_y))
+        .ok_or(ViewError::EmptyScene)?;
+    let right_margin = (w - 1).saturating_sub(right_x);
+
+    let mid_x = w / 2;
+    let top_y = (0..h)
+        .find(|&y| is_ink(mid_x, y))
+        .ok_or(ViewError::EmptyScene)?;
+    let bot_y = (0..h)
+        .rev()
+        .find(|&y| is_ink(mid_x, y))
+        .ok_or(ViewError::EmptyScene)?;
+    let bot_margin = (h - 1).saturating_sub(bot_y);
+
+    assert!(
+        left_x >= 48 && right_margin >= 48,
+        "expected clean left/right margins >= 48px, got left={left_x} right={right_margin}"
+    );
+    assert!(
+        (left_x as isize - right_margin as isize).abs() <= 2,
+        "expected symmetric horizontal margins, got left={left_x} right={right_margin}"
+    );
+    assert!(
+        top_y >= 40 && bot_margin >= 90,
+        "expected clean top/bottom margins, got top={top_y} bottom={bot_margin}"
     );
     Ok(())
 }

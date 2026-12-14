@@ -172,8 +172,9 @@ impl ViewportSnapshot {
         };
         let mut scene = state.scene.clone();
         scene.theme = state.theme;
-        let show_sketch_grid =
-            !in_drawing_workspace && scene.show_grid && state.active_sketch.is_some();
+        let show_sketch_grid = state.workspace == WorkspaceMode::Sketch
+            && scene.show_grid
+            && state.active_sketch.is_some();
         if show_sketch_grid {
             scene.show_grid = false;
         }
@@ -1165,6 +1166,9 @@ fn build_sketch_plane_grid_lines(
     snap: &ViewportSnapshot,
     aspect: f64,
 ) -> Vec<(GpuOverlayLine3d, f32)> {
+    if !snap.show_sketch_grid {
+        return Vec::new();
+    }
     let Some((ref sketch, _)) = snap.active_sketch else {
         return Vec::new();
     };
@@ -2401,6 +2405,40 @@ mod tests {
                     .count()
                     >= 10,
                 "expected >= 10 projected grid lines on {plane} sketch canvas"
+            );
+
+            state.sketch_finish(false)?;
+            assert_eq!(state.workspace, WorkspaceMode::Part);
+            let part_snap = ViewportSnapshot::from_state(&state);
+            assert!(
+                !part_snap.show_sketch_grid,
+                "sketch grid must disable after sketch_finish() returns to Part mode ({plane})"
+            );
+            assert!(part_snap.scene.show_grid);
+            assert!(
+                build_sketch_plane_grid_lines(&part_snap, 16.0 / 9.0).is_empty(),
+                "build_sketch_plane_grid_lines must return empty in Part mode ({plane})"
+            );
+            assert!(
+                build_overlay_3d_lines(&part_snap).is_empty(),
+                "3D overlay lines must clear sketch grid after sketch_finish() ({plane})"
+            );
+            let part_ov = build_overlay_scene(&part_snap, 1280, 720, 2.0, true);
+            assert!(
+                !part_ov
+                    .primitives
+                    .iter()
+                    .any(|p| matches!(p, OverlayPrimitive::Circle { .. })),
+                "origin marker must disappear after sketch_finish() ({plane})"
+            );
+            assert_eq!(
+                part_ov
+                    .primitives
+                    .iter()
+                    .filter(|p| matches!(p, OverlayPrimitive::Line { .. }))
+                    .count(),
+                0,
+                "projected sketch grid lines must disappear after sketch_finish() ({plane})"
             );
         }
         Ok(())

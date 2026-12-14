@@ -1317,8 +1317,17 @@ fn interactive_sketch_click_click_and_rubber_band_preview_lines() -> Result<(), 
     // Moving pointer before first click updates hover point and emits 2 crosshair lines.
     assert!(state.sketch_pointer_move(400.0, 300.0));
     assert!(state.sketch_hover_point.is_some());
-    let hover_lines = build_overlay_3d_lines(&ViewportSnapshot::from_state(&state));
-    assert_eq!(hover_lines.len(), 2);
+    let hover_snap = ViewportSnapshot::from_state(&state);
+    let hover_lines = build_overlay_3d_lines(&hover_snap);
+    let crosshair_col = [0.65_f32, 0.88, 1.0, 0.85];
+    assert_eq!(
+        hover_lines
+            .iter()
+            .filter(|l| l.color == crosshair_col)
+            .count(),
+        2,
+        "expected 2 hover crosshair lines alongside the sketch plane grid"
+    );
 
     // Click 1 sets anchor; moving emits amber rubber-band preview line; Click 2 commits Line.
     assert!(state.sketch_pointer_down(400.0, 300.0));

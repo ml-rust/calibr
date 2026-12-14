@@ -1193,11 +1193,12 @@ pub(super) fn opt_len(
 ) -> Result<Option<f64>, FeatureError> {
     for k in keys {
         if let Some(raw) = decl.params.get(*k) {
-            let val = eval_len_expr(strip_quotes(raw.trim()), params).map_err(|err| {
-                FeatureError::InvalidParameter(format!(
-                    "feature {} `{}` invalid length `{raw}` for `{k}`: {err}",
+            let val = eval_len_expr(strip_quotes(raw.trim()), params).map_err(|err| match err {
+                FeatureError::Model(_) => err,
+                other => FeatureError::InvalidParameter(format!(
+                    "feature {} `{}` invalid length `{raw}` for `{k}`: {other}",
                     decl.id, decl.name
-                ))
+                )),
             })?;
             return Ok(Some(val));
         }

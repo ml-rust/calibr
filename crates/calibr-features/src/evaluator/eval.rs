@@ -8,6 +8,7 @@ use calibr_model::{
     FeatureDecl, FeatureId, ModelStore, ResolvedModelState, RollbackCursor,
 };
 use calibr_sketch::Sketch2d;
+#[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
 use crate::checkpoint::{decode_eval_output, encode_eval_output, hash_feature_op};

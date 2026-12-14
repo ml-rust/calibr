@@ -5827,7 +5827,11 @@
   justify-content: center;
   width: 18px;
   height: 22px;
+  padding: 0;
+  border: none;
+  background: transparent;
   color: var(--text-secondary);
+  cursor: pointer;
   flex-shrink: 0;
 }
 
@@ -6017,4 +6021,312 @@
   width: 100%;
   border: none;
   background: transparent;
+}
+
+/* Studio UI v0.2: 64px Vertical Icon-Over-Label ToolStrip & Model/Sketch Browser */
+.tool-strip {
+  padding: 0 12px;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.tool-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.tool-strip.sketch-ribbon {
+  padding: 0 12px;
+  gap: 2px;
+}
+
+.tool-strip .tool-group {
+  gap: 4px;
+}
+
+.tool-strip.sketch-ribbon .tool-group {
+  gap: 2px;
+}
+
+.tool-strip .tool-divider {
+  height: 32px;
+  margin: 0 6px;
+}
+
+.tool-strip.sketch-ribbon .tool-divider {
+  margin: 0 4px;
+}
+
+.tool-strip .tool-btn,
+.tool-strip.sketch-ribbon .tool-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 56px;
+  height: 48px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.15;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.tool-strip.sketch-ribbon .tool-btn {
+  padding: 4px 5px;
+}
+
+.tool-strip .tool-btn:hover,
+.tool-strip.sketch-ribbon .tool-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.tool-strip .tool-btn:focus-visible,
+.tool-strip.sketch-ribbon .tool-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.tool-strip .tool-btn.active,
+.tool-strip .tool-btn.open,
+.tool-strip.sketch-ribbon .tool-btn.active,
+.tool-strip.sketch-ribbon .tool-btn.open {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.tool-strip .tool-btn svg,
+.tool-strip.sketch-ribbon .tool-btn svg {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.tool-btn-label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.tool-strip .tool-caret {
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-left: 1px;
+  line-height: 1;
+}
+
+.tool-strip-spacer {
+  flex: 1;
+  min-width: 8px;
+}
+
+.tool-strip-actions {
+  margin-left: auto;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tool-strip .tool-btn.tool-cancel-sketch,
+.tool-strip.sketch-ribbon .tool-btn.tool-cancel-sketch {
+  flex-direction: row;
+  min-width: auto;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.tool-strip .tool-btn.tool-cancel-sketch:hover,
+.tool-strip.sketch-ribbon .tool-btn.tool-cancel-sketch:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.tool-btn-primary,
+.tool-strip .tool-btn-primary,
+.tool-strip .tool-btn-primary.tool-finish-sketch,
+[data-theme="light"] .tool-btn-primary,
+[data-theme="light"] .tool-strip .tool-btn-primary,
+[data-theme="light"] .tool-strip .tool-btn-primary.tool-finish-sketch {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: auto;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--text-inverse);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tool-btn-primary:hover,
+.tool-strip .tool-btn-primary:hover,
+.tool-strip .tool-btn-primary.tool-finish-sketch:hover,
+[data-theme="light"] .tool-btn-primary:hover,
+[data-theme="light"] .tool-strip .tool-btn-primary:hover,
+[data-theme="light"] .tool-strip .tool-btn-primary.tool-finish-sketch:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--text-inverse);
+}
+
+.tool-strip .popover-select-trigger.compact {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1279px) {
+  .tool-strip.sketch-ribbon .tool-btn {
+    min-width: 40px;
+    padding: 4px 4px;
+    font-size: 10.5px;
+  }
+
+  .tool-strip.sketch-ribbon .tool-btn-primary,
+  .tool-strip.sketch-ribbon .tool-btn-primary.tool-finish-sketch {
+    padding: 0 10px;
+    font-size: 11.5px;
+  }
+
+  .tool-strip.sketch-ribbon .tool-cancel-sketch {
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
+}
+
+/* Model & Sketch Browser Refinements inside .browser-shell */
+.browser-depth-3 {
+  padding-left: 56px;
+}
+
+.browser-tree .virtual-tree {
+  background-color: transparent;
+  border-radius: 0;
+}
+
+.browser-tree .virtual-tree-row {
+  gap: 6px;
+  padding-right: 6px;
+  border: none;
+  border-radius: var(--radius-xs);
+  font-size: 1.3rem;
+  line-height: 1.8rem;
+}
+
+.browser-tree .virtual-tree-row.selected {
+  background: var(--accent-soft);
+  border: none;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.browser-tree .virtual-tree-row.selected .browser-row-icon {
+  color: var(--accent);
+}
+
+.browser-row .browser-icon-btn,
+.browser-tree .virtual-tree-row .browser-icon-btn {
+  width: 24px;
+  min-width: 24px;
+  height: 22px;
+}
+
+.browser-row-actions.is-hover-reveal {
+  opacity: 0;
+}
+
+.browser-row:hover .browser-row-actions.is-hover-reveal,
+.browser-row:focus-within .browser-row-actions.is-hover-reveal,
+.browser-row.selected .browser-row-actions.is-hover-reveal,
+.virtual-tree-row:hover .browser-row-actions.is-hover-reveal,
+.virtual-tree-row:focus-within .browser-row-actions.is-hover-reveal,
+.virtual-tree-row.selected .browser-row-actions.is-hover-reveal {
+  opacity: 1;
+}
+
+.rollback-bar.is-tail {
+  height: 22px;
+  margin: 2px 6px 4px 24px;
+  opacity: 1;
+}
+
+.rollback-bar.is-tail .rollback-line {
+  height: 1px;
+  background-color: var(--border-subtle);
+  opacity: 1;
+}
+
+.rollback-bar.is-tail:hover .rollback-line {
+  height: 2px;
+  background-color: var(--warning);
+}
+
+.rollback-end-label {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1.1rem;
+  font-weight: 450;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rollback-end-label:hover {
+  color: var(--warning);
+  background-color: var(--warning-soft);
+}
+
+.browser-nested-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 8px 6px 24px;
+}
+
+.browser-params-bar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
 }

@@ -1341,7 +1341,26 @@ fn g0d4_global_control_sweep_removes_mode_chips_and_wires_virtual_primitives() -
             include_str!("../components/render_studio_panel.rs"),
         ),
         ("assistant.rs", include_str!("../components/assistant.rs")),
-        ("sidebar.rs", include_str!("../components/sidebar.rs")),
+        (
+            "sidebar/mod.rs",
+            include_str!("../components/sidebar/mod.rs"),
+        ),
+        (
+            "sidebar/sketch_browser.rs",
+            include_str!("../components/sidebar/sketch_browser.rs"),
+        ),
+        (
+            "sidebar/model_browser.rs",
+            include_str!("../components/sidebar/model_browser.rs"),
+        ),
+        (
+            "sim_browser.rs",
+            include_str!("../components/sim_browser.rs"),
+        ),
+        (
+            "workspace_rail.rs",
+            include_str!("../components/workspace_rail.rs"),
+        ),
     ];
     for (name, src) in component_sources {
         assert!(

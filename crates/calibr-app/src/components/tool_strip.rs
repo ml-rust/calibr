@@ -1,4 +1,8 @@
-//! Row 2 Context-Sensitive CAD Tool Strip (`36 px`) with inline 18px SVG icons and flyout carets.
+//! Row 2 Context-Sensitive CAD Tool Strip (`64 px`) with `20 px` icon-over-label buttons and flyout carets.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use calibr::view::FeaPlotMode;
 use calibr_axp::StudioAction;
@@ -7,7 +11,9 @@ use dioxus_native::prelude::*;
 use crate::automation::ui_semantic_slug;
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
-use crate::components::widgets::{PopoverSelect, SelectOption};
+use crate::components::widgets::{
+    OverlayPortalState, PopoverDescriptor, PopoverRegistry, SelectOption,
+};
 use crate::state::{
     FeatureBuilderKind, SimCollectorTarget, StudioState, WorkspaceMode, WorkspaceProfile,
 };
@@ -656,18 +662,6 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
         WorkspaceMode::Sketch => &[
             &[
                 ToolSpec {
-                    icon: CadIcon::Check,
-                    label: "Finish Sketch",
-                    flyout: false,
-                },
-                ToolSpec {
-                    icon: CadIcon::Error,
-                    label: "Cancel",
-                    flyout: false,
-                },
-            ],
-            &[
-                ToolSpec {
                     icon: CadIcon::Line,
                     label: "Line",
                     flyout: false,
@@ -714,6 +708,18 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                 ToolSpec {
                     icon: CadIcon::Measure,
                     label: "Dimension",
+                    flyout: false,
+                },
+            ],
+            &[
+                ToolSpec {
+                    icon: CadIcon::Error,
+                    label: "Cancel",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Check,
+                    label: "Finish Sketch",
                     flyout: false,
                 },
             ],
@@ -1543,6 +1549,112 @@ pub fn execute_toolbar_action(
     Ok(())
 }
 
+fn cached_tool_dom_rect(state: &Signal<StudioState>, id: &str) -> Option<[f32; 4]> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let app = state.peek();
+        app.live_dom_rects
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(id).copied())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (state, id);
+        None
+    }
+}
+
+fn register_tool_popover(
+    popover_registry: &mut Option<PopoverRegistry>,
+    id: &str,
+    options: Vec<SelectOption>,
+    preferred_width: f32,
+    on_select: Callback<String>,
+) {
+    if let Some(registry) = popover_registry {
+        registry.entries.write().insert(
+            id.to_owned(),
+            PopoverDescriptor {
+                options,
+                selected: String::new(),
+                preferred_width: Some(preferred_width),
+                searchable: false,
+                disabled: false,
+                on_select,
+            },
+        );
+    }
+}
+
+fn open_tool_popover(
+    mut state: Signal<StudioState>,
+    mut portal: Signal<OverlayPortalState>,
+    anchor_id: &str,
+    mounted_handle: Option<Rc<MountedData>>,
+    options: Vec<SelectOption>,
+    preferred_width: f32,
+    on_select: Callback<String>,
+) {
+    if portal.read().is_open_for(anchor_id)
+        || state.peek().open_popover_id.as_deref() == Some(anchor_id)
+    {
+        portal.write().close();
+        if state.peek().open_popover_id.as_deref() == Some(anchor_id) {
+            state.write().open_popover_id = None;
+        }
+        return;
+    }
+
+    if state.peek().open_popover_id.is_some() {
+        state.write().open_popover_id = None;
+    }
+
+    let initial_rect = cached_tool_dom_rect(&state, anchor_id).unwrap_or([400.0, 56.0, 64.0, 48.0]);
+    portal.write().open_select(
+        anchor_id.to_owned(),
+        initial_rect,
+        options,
+        "",
+        Some(preferred_width),
+        false,
+        Some(on_select),
+    );
+
+    if let Some(handle) = mounted_handle {
+        let id_owned = anchor_id.to_owned();
+        let mut portal_async = portal;
+        dioxus_native::prelude::spawn(async move {
+            if let Ok(rect) = handle.get_client_rect().await {
+                let measured = [
+                    rect.origin.x as f32,
+                    rect.origin.y as f32,
+                    rect.size.width as f32,
+                    rect.size.height as f32,
+                ];
+                if measured[0].is_finite()
+                    && measured[1].is_finite()
+                    && measured[2] > 0.5
+                    && measured[3] > 0.5
+                {
+                    portal_async
+                        .write()
+                        .update_anchor_rect_if_active(&id_owned, measured);
+                }
+            }
+        });
+    }
+}
+
+fn close_tool_popover(mut state: Signal<StudioState>, mut portal: Signal<OverlayPortalState>) {
+    if portal.peek().is_open() {
+        portal.write().close();
+    }
+    if state.peek().open_popover_id.is_some() {
+        state.write().open_popover_id = None;
+    }
+}
+
 fn dispatch_toolbar_tool(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
@@ -1555,12 +1667,74 @@ fn dispatch_toolbar_tool(
     sync_bridge(&bridge.read(), &app);
 }
 
-/// Context-sensitive Row 2 tool strip (`36 px`).
+#[allow(clippy::too_many_arguments)]
+fn render_tool_popover_btn(
+    state: Signal<StudioState>,
+    mounted_nodes: LiveMountedNodes,
+    portal: Signal<OverlayPortalState>,
+    mounted_anchors: Rc<RefCell<BTreeMap<String, Rc<MountedData>>>>,
+    id: &'static str,
+    icon: CadIcon,
+    label: &'static str,
+    active: bool,
+    is_open: bool,
+    options: Vec<SelectOption>,
+    preferred_width: f32,
+    on_select: Callback<String>,
+) -> Element {
+    let anchors_mount = mounted_anchors.clone();
+    let anchors_click = mounted_anchors;
+    let btn_cls = if is_open {
+        "tool-btn open"
+    } else if active {
+        "tool-btn active"
+    } else {
+        "tool-btn"
+    };
+
+    rsx! {
+        button {
+            key: "{id}",
+            id: "{id}",
+            class: "{btn_cls}",
+            onmounted: move |evt| {
+                let data = evt.data();
+                anchors_mount.borrow_mut().insert(id.to_owned(), data.clone());
+                register_mounted_node(mounted_nodes, state, id, data);
+            },
+            onclick: move |evt| {
+                evt.stop_propagation();
+                let handle = anchors_click.borrow().get(id).cloned();
+                open_tool_popover(
+                    state,
+                    portal,
+                    id,
+                    handle,
+                    options.clone(),
+                    preferred_width,
+                    on_select,
+                );
+            },
+            CadIconSvg { icon, size: 20 }
+            span { class: "tool-btn-label",
+                span { "{label}" }
+                span { class: "tool-caret", "▾" }
+            }
+        }
+    }
+}
+
+/// Context-sensitive Row 2 tool strip (`64 px`) with `20 px` icon-over-label workspace tools.
 #[component]
 pub fn ToolStrip() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
+    let portal = use_context::<Signal<OverlayPortalState>>();
+    let mut popover_registry = try_consume_context::<PopoverRegistry>();
+    let mounted_anchors =
+        use_hook(|| Rc::new(RefCell::new(BTreeMap::<String, Rc<MountedData>>::new())));
+
     let (
         workspace,
         in_sketch,
@@ -1568,7 +1742,9 @@ pub fn ToolStrip() -> Element {
         has_active_sketch,
         active_profile,
         active_tool,
+        sketch_construction_mode,
         has_mesh_bodies,
+        open_popover_id,
     ) = {
         let app = state.read();
         (
@@ -1578,7 +1754,9 @@ pub fn ToolStrip() -> Element {
             app.active_sketch.is_some(),
             app.active_profile,
             app.active_tool,
+            app.sketch_construction_mode,
             !app.mesh_bodies.is_empty(),
+            app.open_popover_id.clone(),
         )
     };
 
@@ -1598,6 +1776,7 @@ pub fn ToolStrip() -> Element {
                     },
                     "Select a datum plane or planar face to sketch on"
                 }
+                div { class: "tool-strip-spacer" }
                 button {
                     key: "Cancel",
                     id: "tool.cancel-sketch",
@@ -1611,18 +1790,117 @@ pub fn ToolStrip() -> Element {
                         );
                     },
                     onclick: move |_| {
+                        close_tool_popover(state, portal);
                         let mut app = state.write();
                         let _ = app.sketch_finish(true);
                         sync_bridge(&bridge.read(), &app);
                     },
-                    span { class: "tool-glyph-cancel", "×" }
-                    span { "Cancel" }
+                    "Cancel"
                 }
             }
         };
     }
 
     let groups = active_tool_groups(active_profile, workspace, has_mesh_bodies);
+    let left_groups: Vec<&'static [ToolSpec]> = if in_sketch {
+        groups
+            .iter()
+            .copied()
+            .filter(|group| {
+                !group
+                    .iter()
+                    .all(|t| matches!(t.label, "Finish Sketch" | "Cancel"))
+            })
+            .collect()
+    } else {
+        groups.to_vec()
+    };
+
+    let pattern_options = vec![
+        SelectOption::new("Linear Pattern", "Linear Pattern")
+            .with_semantic_id("tool.linear-pattern"),
+        SelectOption::new("Circular Pattern", "Circular Pattern")
+            .with_semantic_id("tool.circular-pattern"),
+    ];
+    let pattern_select = Callback::new(move |pattern_label: String| {
+        dispatch_toolbar_tool(state, bridge, pattern_label);
+    });
+    if !in_sketch
+        && left_groups
+            .iter()
+            .any(|g| g.iter().any(|t| t.label == "Pattern"))
+    {
+        register_tool_popover(
+            &mut popover_registry,
+            "tool.pattern",
+            pattern_options.clone(),
+            156.0,
+            pattern_select,
+        );
+    }
+
+    let shapes_options = vec![
+        SelectOption::new("Slot", "Slot").with_semantic_id("tool.slot"),
+        SelectOption::new("Polygon", "Polygon").with_semantic_id("tool.polygon"),
+        SelectOption::new("Ellipse", "Ellipse").with_semantic_id("tool.ellipse"),
+    ];
+    let shapes_select = Callback::new(move |shape_label: String| {
+        dispatch_toolbar_tool(state, bridge, shape_label);
+    });
+
+    let modify_options = vec![
+        SelectOption::new("Trim", "Trim").with_semantic_id("tool.trim"),
+        SelectOption::new("Extend", "Extend").with_semantic_id("tool.extend"),
+        SelectOption::new("Offset", "Offset").with_semantic_id("tool.offset"),
+        SelectOption::new("Fillet", "Fillet").with_semantic_id("tool.fillet"),
+    ];
+    let modify_select = Callback::new(move |mod_label: String| {
+        dispatch_toolbar_tool(state, bridge, mod_label);
+    });
+
+    let region_options = vec![
+        SelectOption::new("Region Union", "Region Union").with_semantic_id("tool.region-union"),
+        SelectOption::new("Region Cut", "Region Cut").with_semantic_id("tool.region-cut"),
+        SelectOption::new("Region Intersect", "Region Intersect")
+            .with_semantic_id("tool.region-intersect"),
+    ];
+    let region_select = Callback::new(move |region_label: String| {
+        dispatch_toolbar_tool(state, bridge, region_label);
+    });
+
+    if in_sketch {
+        register_tool_popover(
+            &mut popover_registry,
+            "tool.shapes",
+            shapes_options.clone(),
+            132.0,
+            shapes_select,
+        );
+        register_tool_popover(
+            &mut popover_registry,
+            "tool.sketch-modify",
+            modify_options.clone(),
+            132.0,
+            modify_select,
+        );
+        register_tool_popover(
+            &mut popover_registry,
+            "tool.region",
+            region_options.clone(),
+            156.0,
+            region_select,
+        );
+    }
+
+    let pattern_open = portal.read().is_open_for("tool.pattern")
+        || open_popover_id.as_deref() == Some("tool.pattern");
+    let shapes_open = portal.read().is_open_for("tool.shapes")
+        || open_popover_id.as_deref() == Some("tool.shapes");
+    let modify_open = portal.read().is_open_for("tool.sketch-modify")
+        || open_popover_id.as_deref() == Some("tool.sketch-modify");
+    let region_open = portal.read().is_open_for("tool.region")
+        || open_popover_id.as_deref() == Some("tool.region");
+
     let strip_cls = if in_sketch {
         "tool-strip sketch-ribbon"
     } else {
@@ -1631,48 +1909,41 @@ pub fn ToolStrip() -> Element {
 
     rsx! {
         div { class: "{strip_cls}",
-            for (g_idx, group) in groups.iter().enumerate() {
+            for (g_idx, group) in left_groups.iter().enumerate() {
                 if g_idx > 0 {
                     div { class: "tool-divider" }
                 }
                 div { class: "tool-group",
                     for tool in *group {
                         if !in_sketch && tool.label == "Pattern" {
-                            PopoverSelect {
-                                key: "{tool.label}",
-                                id: "tool.pattern".to_owned(),
-                                label: "Pattern".to_owned(),
-                                options: vec![
-                                    SelectOption::new("Linear Pattern", "Linear Pattern")
-                                        .with_semantic_id("tool.linear-pattern"),
-                                    SelectOption::new("Circular Pattern", "Circular Pattern")
-                                        .with_semantic_id("tool.circular-pattern"),
-                                ],
-                                selected: String::new(),
-                                compact: true,
-                                preferred_width: Some(156.0),
-                                on_select: move |pattern_label: String| {
-                                    dispatch_toolbar_tool(state, bridge, pattern_label);
-                                },
-                            }
+                            {render_tool_popover_btn(
+                                state,
+                                mounted_nodes,
+                                portal,
+                                mounted_anchors.clone(),
+                                "tool.pattern",
+                                tool.icon,
+                                "Pattern",
+                                matches!(
+                                    active_tool,
+                                    Some(CadIcon::PatternLinear | CadIcon::PatternCircular)
+                                ),
+                                pattern_open,
+                                pattern_options.clone(),
+                                156.0,
+                                pattern_select,
+                            )}
                         } else {
                             {
-                                let tool_id = if tool.label == "Cancel" && in_sketch {
-                                    "tool.cancel-sketch".to_owned()
-                                } else {
-                                    format!("tool.{}", ui_semantic_slug(tool.label))
-                                };
+                                let tool_id = format!("tool.{}", ui_semantic_slug(tool.label));
                                 let tool_id_mount = tool_id.clone();
-                                let btn_cls = if tool.label == "Finish Sketch" {
-                                    "tool-btn tool-finish-sketch"
-                                } else if tool.label == "Cancel" {
-                                    "tool-btn tool-cancel-sketch"
-                                } else if active_tool == Some(tool.icon) {
+                                let is_active = active_tool == Some(tool.icon)
+                                    || (tool.label == "Construction" && sketch_construction_mode);
+                                let btn_cls = if is_active {
                                     "tool-btn active"
                                 } else {
                                     "tool-btn"
                                 };
-                                let icon_px = if in_sketch { 13 } else { 17 };
                                 rsx! {
                                     button {
                                         key: "{tool.label}",
@@ -1687,6 +1958,7 @@ pub fn ToolStrip() -> Element {
                                             );
                                         },
                                         onclick: move |_| {
+                                            close_tool_popover(state, portal);
                                             let mut app = state.write();
                                             if let Err(err) = app.dispatch_human_action(
                                                 &StudioAction::ToolInvoke {
@@ -1697,16 +1969,12 @@ pub fn ToolStrip() -> Element {
                                             }
                                             sync_bridge(&bridge.read(), &app);
                                         },
-                                        if tool.label == "Finish Sketch" {
-                                            span { class: "tool-glyph-ok", "✓" }
-                                        } else if tool.label == "Cancel" {
-                                            span { class: "tool-glyph-cancel", "×" }
-                                        } else {
-                                            CadIconSvg { icon: tool.icon, size: icon_px }
-                                        }
-                                        span { "{tool.label}" }
-                                        if tool.flyout {
-                                            span { class: "tool-caret", "▾" }
+                                        CadIconSvg { icon: tool.icon, size: 20 }
+                                        span { class: "tool-btn-label",
+                                            span { "{tool.label}" }
+                                            if tool.flyout {
+                                                span { class: "tool-caret", "▾" }
+                                            }
                                         }
                                     }
                                 }
@@ -1714,66 +1982,120 @@ pub fn ToolStrip() -> Element {
                         }
                     }
                     if in_sketch && group.first().is_some_and(|t| t.label == "Line") {
-                        PopoverSelect {
-                            id: "tool.shapes".to_owned(),
-                            label: "Shapes".to_owned(),
-                            options: vec![
-                                SelectOption::new("Slot", "Slot")
-                                    .with_semantic_id("tool.slot"),
-                                SelectOption::new("Polygon", "Polygon")
-                                    .with_semantic_id("tool.polygon"),
-                                SelectOption::new("Ellipse", "Ellipse")
-                                    .with_semantic_id("tool.ellipse"),
-                            ],
-                            selected: String::new(),
-                            compact: true,
-                            preferred_width: Some(128.0),
-                            on_select: move |shape_label: String| {
-                                dispatch_toolbar_tool(state, bridge, shape_label);
-                            },
-                        }
+                        {render_tool_popover_btn(
+                            state,
+                            mounted_nodes,
+                            portal,
+                            mounted_anchors.clone(),
+                            "tool.shapes",
+                            CadIcon::Slot,
+                            "Shapes",
+                            matches!(
+                                active_tool,
+                                Some(CadIcon::Slot | CadIcon::Polygon | CadIcon::Ellipse)
+                            ),
+                            shapes_open,
+                            shapes_options.clone(),
+                            132.0,
+                            shapes_select,
+                        )}
                     }
                     if in_sketch && group.first().is_some_and(|t| t.label == "Construction") {
-                        PopoverSelect {
-                            id: "tool.sketch-modify".to_owned(),
-                            label: "Modify".to_owned(),
-                            options: vec![
-                                SelectOption::new("Trim", "Trim")
-                                    .with_semantic_id("tool.trim"),
-                                SelectOption::new("Extend", "Extend")
-                                    .with_semantic_id("tool.extend"),
-                                SelectOption::new("Offset", "Offset")
-                                    .with_semantic_id("tool.offset"),
-                                SelectOption::new("Fillet", "Fillet")
-                                    .with_semantic_id("tool.fillet"),
-                            ],
-                            selected: String::new(),
-                            compact: true,
-                            preferred_width: Some(128.0),
-                            on_select: move |mod_label: String| {
-                                dispatch_toolbar_tool(state, bridge, mod_label);
-                            },
-                        }
+                        {render_tool_popover_btn(
+                            state,
+                            mounted_nodes,
+                            portal,
+                            mounted_anchors.clone(),
+                            "tool.sketch-modify",
+                            CadIcon::Trim,
+                            "Modify",
+                            matches!(
+                                active_tool,
+                                Some(
+                                    CadIcon::Trim
+                                        | CadIcon::Extend
+                                        | CadIcon::Offset2d
+                                        | CadIcon::Fillet2d
+                                )
+                            ),
+                            modify_open,
+                            modify_options.clone(),
+                            132.0,
+                            modify_select,
+                        )}
                     }
-                    if in_sketch && g_idx == groups.len().saturating_sub(1) {
-                        PopoverSelect {
-                            id: "tool.region".to_owned(),
-                            label: "Region".to_owned(),
-                            options: vec![
-                                SelectOption::new("Region Union", "Region Union")
-                                    .with_semantic_id("tool.region-union"),
-                                SelectOption::new("Region Cut", "Region Cut")
-                                    .with_semantic_id("tool.region-cut"),
-                                SelectOption::new("Region Intersect", "Region Intersect")
-                                    .with_semantic_id("tool.region-intersect"),
-                            ],
-                            selected: String::new(),
-                            compact: true,
-                            preferred_width: Some(156.0),
-                            on_select: move |region_label: String| {
-                                dispatch_toolbar_tool(state, bridge, region_label);
-                            },
-                        }
+                    if in_sketch && g_idx == left_groups.len().saturating_sub(1) {
+                        {render_tool_popover_btn(
+                            state,
+                            mounted_nodes,
+                            portal,
+                            mounted_anchors.clone(),
+                            "tool.region",
+                            CadIcon::Layers,
+                            "Region",
+                            false,
+                            region_open,
+                            region_options.clone(),
+                            156.0,
+                            region_select,
+                        )}
+                    }
+                }
+            }
+            if in_sketch {
+                div { class: "tool-strip-spacer" }
+                div { class: "tool-group tool-strip-actions",
+                    button {
+                        key: "Cancel",
+                        id: "tool.cancel-sketch",
+                        class: "tool-btn tool-cancel-sketch",
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "tool.cancel-sketch".to_owned(),
+                                evt.data(),
+                            );
+                        },
+                        onclick: move |_| {
+                            close_tool_popover(state, portal);
+                            let mut app = state.write();
+                            if let Err(err) = app.dispatch_human_action(
+                                &StudioAction::ToolInvoke {
+                                    label: "Cancel".to_owned(),
+                                },
+                            ) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        span { "Cancel" }
+                    }
+                    button {
+                        key: "Finish Sketch",
+                        id: "tool.finish-sketch",
+                        class: "tool-btn-primary tool-finish-sketch",
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "tool.finish-sketch".to_owned(),
+                                evt.data(),
+                            );
+                        },
+                        onclick: move |_| {
+                            close_tool_popover(state, portal);
+                            let mut app = state.write();
+                            if let Err(err) = app.dispatch_human_action(
+                                &StudioAction::ToolInvoke {
+                                    label: "Finish Sketch".to_owned(),
+                                },
+                            ) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        span { "Finish Sketch" }
                     }
                 }
             }

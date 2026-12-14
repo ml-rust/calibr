@@ -311,6 +311,7 @@ impl StudioState {
 
         self.sim_mesh_wireframe_lines.clear();
         self.update_sim_overlay_arrows();
+        self.sim_setup.active_tab = super::SimSetupTab::Results;
         self.inspector = InspectorPanel::SimSetup;
         self.bump_sketch_revision();
         peak_metric
@@ -600,6 +601,7 @@ impl StudioState {
 
     /// Opens the configurable `InspectorPanel::SimSetup` drawer.
     pub fn open_sim_setup_inspector(&mut self) {
+        self.sim_setup.active_tab = super::SimSetupTab::Setup;
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         self.bump_sketch_revision();
@@ -2035,6 +2037,14 @@ fn emit_load_glyphs(
         },
     };
     let dir_tag = load.direction.short_tag();
+    let normal_dot = dir[0] * load_normal[0] + dir[1] * load_normal[1] + dir[2] * load_normal[2];
+    let is_tangential_force = normal_dot.abs() < 0.7
+        && matches!(
+            load.kind,
+            SimLoadKind::DistributedForce | SimLoadKind::PointForce
+        );
+    let dist_head_r = arrow_len * 0.125;
+    let bold_head_r = arrow_len * 0.14;
 
     let (tint_color, solid_color) = match load.kind {
         SimLoadKind::Hydrostatic => ([0.14, 0.48, 0.88, 0.22], [0.14, 0.48, 0.88, 1.0]),
@@ -2053,11 +2063,20 @@ fn emit_load_glyphs(
     let mut builder = OverlayMeshBuilder::default();
     let callout = match load.kind {
         SimLoadKind::DistributedForce | SimLoadKind::Pressure => {
-            let grid_pts = sample_target_points(info, tu, tv, surface_pad, arrow_len);
+            let sample_pad = if is_tangential_force {
+                (0.5 * arrow_len * normal_dot.abs() + dist_head_r * 1.15).max(dist_head_r * 2.5)
+            } else {
+                surface_pad
+            };
+            let grid_pts = sample_target_points(info, tu, tv, sample_pad, arrow_len);
             let mut center_tail = anchor_out;
             let mid_idx = grid_pts.len() / 2;
             for (idx, pt) in grid_pts.iter().enumerate() {
-                let (tail, tip) = oriented_arrow_endpoints(*pt, dir, load_normal, arrow_len);
+                let (tail, tip) = if is_tangential_force {
+                    tangential_centered_arrow_endpoints(*pt, dir, arrow_len)
+                } else {
+                    oriented_arrow_endpoints(*pt, dir, load_normal, arrow_len)
+                };
                 if idx == mid_idx {
                     center_tail = tail;
                 }
@@ -2119,9 +2138,24 @@ fn emit_load_glyphs(
             )
         }
         SimLoadKind::PointForce => {
-            let (tail, tip) = oriented_arrow_endpoints(anchor_out, dir, load_normal, arrow_len);
+            let pt_anchor = if is_tangential_force {
+                let pad = (0.5 * arrow_len * normal_dot.abs() + bold_head_r * 1.15)
+                    .max(bold_head_r * 2.5);
+                [
+                    load_pt[0] + load_normal[0] * pad,
+                    load_pt[1] + load_normal[1] * pad,
+                    load_pt[2] + load_normal[2] * pad,
+                ]
+            } else {
+                anchor_out
+            };
+            let (tail, tip) = if is_tangential_force {
+                tangential_centered_arrow_endpoints(pt_anchor, dir, arrow_len)
+            } else {
+                oriented_arrow_endpoints(pt_anchor, dir, load_normal, arrow_len)
+            };
             builder.push_arrow(tail, tip, dir, arrow_len, true);
-            builder.push_sphere(anchor_out, arrow_len * 0.085, 10, 6);
+            builder.push_sphere(pt_anchor, arrow_len * 0.085, 10, 6);
             let lbl_pos = unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
             (
                 tail,
@@ -2352,17 +2386,22 @@ fn unobstructed_load_callout_pos(
 ) -> [f64; 3] {
     let outward_dot =
         load_dir[0] * face_normal[0] + load_dir[1] * face_normal[1] + load_dir[2] * face_normal[2];
-    let dir_sign = if outward_dot > 0.2 { 1.0 } else { -1.0 };
+    let dir_scale = if outward_dot.abs() < 0.7 {
+        0.75 * arrow_len
+    } else if outward_dot > 0.2 {
+        1.35 * arrow_len
+    } else {
+        -1.35 * arrow_len
+    };
+    let normal_lift = if outward_dot.abs() < 0.7 {
+        (0.5 * arrow_len * outward_dot.abs() + 0.35 * arrow_len).max(0.48 * arrow_len)
+    } else {
+        0.25 * arrow_len
+    };
     [
-        centroid[0]
-            + load_dir[0] * (dir_sign * arrow_len * 1.35)
-            + face_normal[0] * (arrow_len * 0.25),
-        centroid[1]
-            + load_dir[1] * (dir_sign * arrow_len * 1.35)
-            + face_normal[1] * (arrow_len * 0.25),
-        centroid[2]
-            + load_dir[2] * (dir_sign * arrow_len * 1.35)
-            + face_normal[2] * (arrow_len * 0.25),
+        centroid[0] + load_dir[0] * dir_scale + face_normal[0] * normal_lift,
+        centroid[1] + load_dir[1] * dir_scale + face_normal[1] * normal_lift,
+        centroid[2] + load_dir[2] * dir_scale + face_normal[2] * normal_lift,
     ]
 }
 
@@ -2674,6 +2713,26 @@ impl OverlayMeshBuilder {
         }
         (end_center, end_tangent)
     }
+}
+
+fn tangential_centered_arrow_endpoints(
+    anchor_out: [f64; 3],
+    dir: [f64; 3],
+    arrow_len: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let half = 0.5 * arrow_len;
+    (
+        [
+            anchor_out[0] - dir[0] * half,
+            anchor_out[1] - dir[1] * half,
+            anchor_out[2] - dir[2] * half,
+        ],
+        [
+            anchor_out[0] + dir[0] * half,
+            anchor_out[1] + dir[1] * half,
+            anchor_out[2] + dir[2] * half,
+        ],
+    )
 }
 
 fn oriented_arrow_endpoints(

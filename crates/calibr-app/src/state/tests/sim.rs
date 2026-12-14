@@ -772,6 +772,77 @@ fn rebuild_fea_overlay_glyphs_emits_solid_meshes_and_tints_and_clears_in_drawing
 }
 
 #[test]
+fn tangential_load_arrows_stay_strictly_outside_x_max_face() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+    let (bmin, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bounding box".to_owned()))?;
+
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
+    state.rebuild_fea_overlay_glyphs();
+
+    let red_arrow_mesh = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .find(|m| m.color[3] >= 0.99 && m.color[0] > 0.7 && m.color[1] < 0.3)
+        .ok_or_else(|| AppError::Render("missing opaque red load arrow mesh".to_owned()))?;
+    assert!(!red_arrow_mesh.positions.is_empty());
+
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for pos in &red_arrow_mesh.positions {
+        assert!(
+            pos[0] > bmax[0],
+            "tangential load arrow vertex x={} must stay strictly outside x_max={}",
+            pos[0],
+            bmax[0]
+        );
+        min_z = min_z.min(pos[2]);
+        max_z = max_z.max(pos[2]);
+    }
+    let mid_z = 0.5 * (bmin[2] + bmax[2]);
+    assert!(
+        min_z < mid_z && max_z > mid_z,
+        "tangential arrows should span symmetrically across face z center {mid_z}: [{min_z}, {max_z}]"
+    );
+
+    // Grazing-angle load (|dot(dir, n)| ~ 0.65 < 0.7) for both DistributedForce and PointForce
+    // must also stay strictly outside the X-max face.
+    for kind in [
+        crate::state::SimLoadKind::DistributedForce,
+        crate::state::SimLoadKind::PointForce,
+    ] {
+        state.sim_setup.loads[0].kind = kind;
+        state.sim_setup.loads[0].direction = crate::state::SimLoadDirection::CustomVector;
+        state.sim_setup.loads[0].force_n = [-650.0, 0.0, -760.0];
+        state.sim_setup.sync_items_to_legacy();
+        state.rebuild_fea_overlay_glyphs();
+
+        let grazing_mesh = state
+            .scene
+            .overlay_meshes
+            .iter()
+            .find(|m| m.color[3] >= 0.99 && m.color[0] > 0.7 && m.color[1] < 0.3)
+            .ok_or_else(|| AppError::Render("missing opaque red grazing arrow mesh".to_owned()))?;
+        assert!(!grazing_mesh.positions.is_empty());
+        for pos in &grazing_mesh.positions {
+            assert!(
+                pos[0] > bmax[0],
+                "grazing {kind:?} arrow vertex x={} must stay strictly outside x_max={}",
+                pos[0],
+                bmax[0]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn multi_load_cantilever_superposition_through_sim_setup_state() -> Result<(), AppError> {
     use crate::state::{
         SimLoadDirection, SimLoadItem, SimLoadKind, SimSupportItem, SimSupportKind, SimTargetRegion,

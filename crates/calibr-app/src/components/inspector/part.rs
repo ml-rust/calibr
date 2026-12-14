@@ -30,7 +30,6 @@ pub(super) fn flat_section_head(title: &'static str) -> Element {
     rsx! {
         div {
             class: "inspector-flat-section-head",
-            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
             span {
                 style: "display: inline-flex; align-items: center; color: var(--text-muted);",
                 CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }

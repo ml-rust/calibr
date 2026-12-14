@@ -371,6 +371,26 @@ pub fn active_tool_groups(
     }
 }
 
+/// Returns `true` when `label` is a secondary Sketch tool collapsed into `tool.sketch-more`
+/// on compact viewports (`<= 1599px`).
+#[must_use]
+pub fn is_sketch_secondary_tool(label: &str) -> bool {
+    matches!(
+        label,
+        "Spline" | "Shapes" | "Construction" | "Convert" | "Modify" | "Region"
+    )
+}
+
+/// Returns `true` when `label` is a secondary Model (`Part`) tool collapsed into
+/// `tool.part-more` on compact viewports (`<= 1599px`).
+#[must_use]
+pub fn is_part_secondary_tool(label: &str) -> bool {
+    matches!(
+        label,
+        "Shell" | "Pattern" | "Mirror" | "Direct Edit" | "Export"
+    )
+}
+
 /// Returns `true` when the Sketch ribbon must hide draw tools and show the plane-pick prompt.
 #[must_use]
 pub const fn is_sketch_ribbon_gated(
@@ -667,8 +687,8 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: false,
                 },
                 ToolSpec {
-                    icon: CadIcon::Arc,
-                    label: "Arc",
+                    icon: CadIcon::Rectangle,
+                    label: "Rect",
                     flyout: true,
                 },
                 ToolSpec {
@@ -677,8 +697,8 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: true,
                 },
                 ToolSpec {
-                    icon: CadIcon::Rectangle,
-                    label: "Rect",
+                    icon: CadIcon::Arc,
+                    label: "Arc",
                     flyout: true,
                 },
                 ToolSpec {
@@ -701,14 +721,14 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
             ],
             &[
                 ToolSpec {
-                    icon: CadIcon::Constraint,
-                    label: "Constraint",
-                    flyout: true,
-                },
-                ToolSpec {
                     icon: CadIcon::Measure,
                     label: "Dimension",
                     flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Constraint,
+                    label: "Constraint",
+                    flyout: true,
                 },
             ],
             &[
@@ -1681,16 +1701,21 @@ fn render_tool_popover_btn(
     options: Vec<SelectOption>,
     preferred_width: f32,
     on_select: Callback<String>,
+    extra_class: &'static str,
 ) -> Element {
     let anchors_mount = mounted_anchors.clone();
     let anchors_click = mounted_anchors;
-    let btn_cls = if is_open {
-        "tool-btn open"
+    let mut btn_cls = if is_open {
+        "tool-btn open".to_owned()
     } else if active {
-        "tool-btn active"
+        "tool-btn active".to_owned()
     } else {
-        "tool-btn"
+        "tool-btn".to_owned()
     };
+    if !extra_class.is_empty() {
+        btn_cls.push(' ');
+        btn_cls.push_str(extra_class);
+    }
 
     rsx! {
         button {
@@ -1802,6 +1827,10 @@ pub fn ToolStrip() -> Element {
     }
 
     let groups = active_tool_groups(active_profile, workspace, has_mesh_bodies);
+    let use_part_more = !in_sketch
+        && workspace == WorkspaceMode::Part
+        && active_profile == WorkspaceProfile::Mcad
+        && !has_mesh_bodies;
     let left_groups: Vec<&'static [ToolSpec]> = if in_sketch {
         groups
             .iter()
@@ -1868,6 +1897,42 @@ pub fn ToolStrip() -> Element {
         dispatch_toolbar_tool(state, bridge, region_label);
     });
 
+    let sketch_more_options = vec![
+        SelectOption::new("Spline", "Spline").with_semantic_id("tool.more.spline"),
+        SelectOption::new("Slot", "Shapes · Slot").with_semantic_id("tool.more.slot"),
+        SelectOption::new("Polygon", "Shapes · Polygon").with_semantic_id("tool.more.polygon"),
+        SelectOption::new("Ellipse", "Shapes · Ellipse").with_semantic_id("tool.more.ellipse"),
+        SelectOption::new("Construction", "Construction")
+            .with_semantic_id("tool.more.construction"),
+        SelectOption::new("Convert", "Convert").with_semantic_id("tool.more.convert"),
+        SelectOption::new("Trim", "Modify · Trim").with_semantic_id("tool.more.trim"),
+        SelectOption::new("Extend", "Modify · Extend").with_semantic_id("tool.more.extend"),
+        SelectOption::new("Offset", "Modify · Offset").with_semantic_id("tool.more.offset"),
+        SelectOption::new("Fillet", "Modify · Fillet").with_semantic_id("tool.more.fillet"),
+        SelectOption::new("Region Union", "Region · Union")
+            .with_semantic_id("tool.more.region-union"),
+        SelectOption::new("Region Cut", "Region · Cut").with_semantic_id("tool.more.region-cut"),
+        SelectOption::new("Region Intersect", "Region · Intersect")
+            .with_semantic_id("tool.more.region-intersect"),
+    ];
+    let sketch_more_select = Callback::new(move |tool_label: String| {
+        dispatch_toolbar_tool(state, bridge, tool_label);
+    });
+
+    let part_more_options = vec![
+        SelectOption::new("Shell", "Shell").with_semantic_id("tool.more.shell"),
+        SelectOption::new("Linear Pattern", "Pattern · Linear")
+            .with_semantic_id("tool.more.linear-pattern"),
+        SelectOption::new("Circular Pattern", "Pattern · Circular")
+            .with_semantic_id("tool.more.circular-pattern"),
+        SelectOption::new("Mirror", "Mirror").with_semantic_id("tool.more.mirror"),
+        SelectOption::new("Direct Edit", "Direct Edit").with_semantic_id("tool.more.direct-edit"),
+        SelectOption::new("Export", "Export").with_semantic_id("tool.more.export"),
+    ];
+    let part_more_select = Callback::new(move |tool_label: String| {
+        dispatch_toolbar_tool(state, bridge, tool_label);
+    });
+
     if in_sketch {
         register_tool_popover(
             &mut popover_registry,
@@ -1890,6 +1955,21 @@ pub fn ToolStrip() -> Element {
             156.0,
             region_select,
         );
+        register_tool_popover(
+            &mut popover_registry,
+            "tool.sketch-more",
+            sketch_more_options.clone(),
+            176.0,
+            sketch_more_select,
+        );
+    } else if use_part_more {
+        register_tool_popover(
+            &mut popover_registry,
+            "tool.part-more",
+            part_more_options.clone(),
+            168.0,
+            part_more_select,
+        );
     }
 
     let pattern_open = portal.read().is_open_for("tool.pattern")
@@ -1900,138 +1980,201 @@ pub fn ToolStrip() -> Element {
         || open_popover_id.as_deref() == Some("tool.sketch-modify");
     let region_open = portal.read().is_open_for("tool.region")
         || open_popover_id.as_deref() == Some("tool.region");
+    let sketch_more_open = portal.read().is_open_for("tool.sketch-more")
+        || open_popover_id.as_deref() == Some("tool.sketch-more");
+    let part_more_open = portal.read().is_open_for("tool.part-more")
+        || open_popover_id.as_deref() == Some("tool.part-more");
+
+    let sketch_more_active = sketch_construction_mode
+        || matches!(
+            active_tool,
+            Some(
+                CadIcon::Spline
+                    | CadIcon::Slot
+                    | CadIcon::Polygon
+                    | CadIcon::Ellipse
+                    | CadIcon::ConvertEntities
+                    | CadIcon::Trim
+                    | CadIcon::Extend
+                    | CadIcon::Offset2d
+                    | CadIcon::Fillet2d
+            )
+        );
+    let part_more_active = matches!(
+        active_tool,
+        Some(
+            CadIcon::Shell
+                | CadIcon::PatternLinear
+                | CadIcon::PatternCircular
+                | CadIcon::Mirror
+                | CadIcon::OffsetFace
+                | CadIcon::Export
+        )
+    );
 
     let groups_view = rsx! {
         for (g_idx, group) in left_groups.iter().enumerate() {
-            if g_idx > 0 {
-                div { class: "tool-divider" }
-            }
-            div { class: "tool-group",
-                for tool in *group {
-                    if !in_sketch && tool.label == "Pattern" {
-                        {render_tool_popover_btn(
-                            state,
-                            mounted_nodes,
-                            portal,
-                            mounted_anchors.clone(),
-                            "tool.pattern",
-                            tool.icon,
-                            "Pattern",
-                            matches!(
-                                active_tool,
-                                Some(CadIcon::PatternLinear | CadIcon::PatternCircular)
-                            ),
-                            pattern_open,
-                            pattern_options.clone(),
-                            156.0,
-                            pattern_select,
-                        )}
-                    } else {
-                        {
-                            let tool_id = format!("tool.{}", ui_semantic_slug(tool.label));
-                            let tool_id_mount = tool_id.clone();
-                            let is_active = active_tool == Some(tool.icon)
-                                || (tool.label == "Construction" && sketch_construction_mode);
-                            let btn_cls = if is_active {
-                                "tool-btn active"
+            {
+                let group_all_secondary = if in_sketch {
+                    group.iter().all(|t| is_sketch_secondary_tool(t.label))
+                } else if use_part_more {
+                    group.iter().all(|t| is_part_secondary_tool(t.label))
+                } else {
+                    false
+                };
+                let divider_cls = if in_sketch || (use_part_more && group_all_secondary) {
+                    "tool-divider tool-divider-secondary"
+                } else {
+                    "tool-divider"
+                };
+                let group_cls = if group_all_secondary {
+                    "tool-group tool-group-secondary"
+                } else {
+                    "tool-group"
+                };
+                rsx! {
+                    if g_idx > 0 {
+                        div { class: "{divider_cls}" }
+                    }
+                    div { class: "{group_cls}",
+                        for tool in *group {
+                            if !in_sketch && tool.label == "Pattern" {
+                                {render_tool_popover_btn(
+                                    state,
+                                    mounted_nodes,
+                                    portal,
+                                    mounted_anchors.clone(),
+                                    "tool.pattern",
+                                    tool.icon,
+                                    "Pattern",
+                                    matches!(
+                                        active_tool,
+                                        Some(CadIcon::PatternLinear | CadIcon::PatternCircular)
+                                    ),
+                                    pattern_open,
+                                    pattern_options.clone(),
+                                    156.0,
+                                    pattern_select,
+                                    if use_part_more {
+                                        "tool-btn-secondary"
+                                    } else {
+                                        ""
+                                    },
+                                )}
                             } else {
-                                "tool-btn"
-                            };
-                            rsx! {
-                                button {
-                                    key: "{tool.label}",
-                                    id: "{tool_id}",
-                                    class: "{btn_cls}",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            tool_id_mount.clone(),
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        close_tool_popover(state, portal);
-                                        let mut app = state.write();
-                                        if let Err(err) = app.dispatch_human_action(
-                                            &StudioAction::ToolInvoke {
-                                                label: tool.label.to_owned(),
+                                {
+                                    let tool_id = format!("tool.{}", ui_semantic_slug(tool.label));
+                                    let tool_id_mount = tool_id.clone();
+                                    let is_active = active_tool == Some(tool.icon)
+                                        || (tool.label == "Construction" && sketch_construction_mode);
+                                    let is_secondary = (in_sketch && is_sketch_secondary_tool(tool.label))
+                                        || (use_part_more && is_part_secondary_tool(tool.label));
+                                    let btn_cls = match (is_active, is_secondary) {
+                                        (true, true) => "tool-btn active tool-btn-secondary",
+                                        (true, false) => "tool-btn active",
+                                        (false, true) => "tool-btn tool-btn-secondary",
+                                        (false, false) => "tool-btn",
+                                    };
+                                    rsx! {
+                                        button {
+                                            key: "{tool.label}",
+                                            id: "{tool_id}",
+                                            class: "{btn_cls}",
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    tool_id_mount.clone(),
+                                                    evt.data(),
+                                                );
                                             },
-                                        ) {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    CadIconSvg { icon: tool.icon, size: 20 }
-                                    span { class: "tool-btn-label",
-                                        span { "{tool.label}" }
-                                        if tool.flyout {
-                                            span { class: "tool-caret", "▾" }
+                                            onclick: move |_| {
+                                                close_tool_popover(state, portal);
+                                                let mut app = state.write();
+                                                if let Err(err) = app.dispatch_human_action(
+                                                    &StudioAction::ToolInvoke {
+                                                        label: tool.label.to_owned(),
+                                                    },
+                                                ) {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            CadIconSvg { icon: tool.icon, size: 20 }
+                                            span { class: "tool-btn-label",
+                                                span { "{tool.label}" }
+                                                if tool.flyout {
+                                                    span { class: "tool-caret", "▾" }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        if in_sketch && group.first().is_some_and(|t| t.label == "Line") {
+                            {render_tool_popover_btn(
+                                state,
+                                mounted_nodes,
+                                portal,
+                                mounted_anchors.clone(),
+                                "tool.shapes",
+                                CadIcon::Slot,
+                                "Shapes",
+                                matches!(
+                                    active_tool,
+                                    Some(CadIcon::Slot | CadIcon::Polygon | CadIcon::Ellipse)
+                                ),
+                                shapes_open,
+                                shapes_options.clone(),
+                                132.0,
+                                shapes_select,
+                                "tool-btn-secondary",
+                            )}
+                        }
+                        if in_sketch && group.first().is_some_and(|t| t.label == "Construction") {
+                            {render_tool_popover_btn(
+                                state,
+                                mounted_nodes,
+                                portal,
+                                mounted_anchors.clone(),
+                                "tool.sketch-modify",
+                                CadIcon::Trim,
+                                "Modify",
+                                matches!(
+                                    active_tool,
+                                    Some(
+                                        CadIcon::Trim
+                                            | CadIcon::Extend
+                                            | CadIcon::Offset2d
+                                            | CadIcon::Fillet2d
+                                    )
+                                ),
+                                modify_open,
+                                modify_options.clone(),
+                                132.0,
+                                modify_select,
+                                "tool-btn-secondary",
+                            )}
+                        }
+                        if in_sketch && g_idx == left_groups.len().saturating_sub(1) {
+                            {render_tool_popover_btn(
+                                state,
+                                mounted_nodes,
+                                portal,
+                                mounted_anchors.clone(),
+                                "tool.region",
+                                CadIcon::Layers,
+                                "Region",
+                                false,
+                                region_open,
+                                region_options.clone(),
+                                156.0,
+                                region_select,
+                                "tool-btn-secondary",
+                            )}
+                        }
                     }
-                }
-                if in_sketch && group.first().is_some_and(|t| t.label == "Line") {
-                    {render_tool_popover_btn(
-                        state,
-                        mounted_nodes,
-                        portal,
-                        mounted_anchors.clone(),
-                        "tool.shapes",
-                        CadIcon::Slot,
-                        "Shapes",
-                        matches!(
-                            active_tool,
-                            Some(CadIcon::Slot | CadIcon::Polygon | CadIcon::Ellipse)
-                        ),
-                        shapes_open,
-                        shapes_options.clone(),
-                        132.0,
-                        shapes_select,
-                    )}
-                }
-                if in_sketch && group.first().is_some_and(|t| t.label == "Construction") {
-                    {render_tool_popover_btn(
-                        state,
-                        mounted_nodes,
-                        portal,
-                        mounted_anchors.clone(),
-                        "tool.sketch-modify",
-                        CadIcon::Trim,
-                        "Modify",
-                        matches!(
-                            active_tool,
-                            Some(
-                                CadIcon::Trim
-                                    | CadIcon::Extend
-                                    | CadIcon::Offset2d
-                                    | CadIcon::Fillet2d
-                            )
-                        ),
-                        modify_open,
-                        modify_options.clone(),
-                        132.0,
-                        modify_select,
-                    )}
-                }
-                if in_sketch && g_idx == left_groups.len().saturating_sub(1) {
-                    {render_tool_popover_btn(
-                        state,
-                        mounted_nodes,
-                        portal,
-                        mounted_anchors.clone(),
-                        "tool.region",
-                        CadIcon::Layers,
-                        "Region",
-                        false,
-                        region_open,
-                        region_options.clone(),
-                        156.0,
-                        region_select,
-                    )}
                 }
             }
         }
@@ -2042,6 +2185,21 @@ pub fn ToolStrip() -> Element {
             div { class: "tool-strip sketch-ribbon",
                 div { class: "tool-strip-tools",
                     {groups_view}
+                    {render_tool_popover_btn(
+                        state,
+                        mounted_nodes,
+                        portal,
+                        mounted_anchors,
+                        "tool.sketch-more",
+                        CadIcon::MoreHorizontal,
+                        "More",
+                        sketch_more_active,
+                        sketch_more_open,
+                        sketch_more_options,
+                        176.0,
+                        sketch_more_select,
+                        "tool-sketch-more-btn",
+                    )}
                 }
                 div { class: "tool-group tool-strip-actions",
                     button {
@@ -2100,9 +2258,31 @@ pub fn ToolStrip() -> Element {
             }
         }
     } else {
+        let strip_cls = if use_part_more {
+            "tool-strip part-ribbon"
+        } else {
+            "tool-strip"
+        };
         rsx! {
-            div { class: "tool-strip",
+            div { class: "{strip_cls}",
                 {groups_view}
+                if use_part_more {
+                    {render_tool_popover_btn(
+                        state,
+                        mounted_nodes,
+                        portal,
+                        mounted_anchors,
+                        "tool.part-more",
+                        CadIcon::MoreHorizontal,
+                        "More",
+                        part_more_active,
+                        part_more_open,
+                        part_more_options,
+                        168.0,
+                        part_more_select,
+                        "tool-part-more-btn",
+                    )}
+                }
             }
         }
     }

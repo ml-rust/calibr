@@ -779,8 +779,10 @@ mod tests {
             render_state_rgba8_scaled,
         };
         use crate::automation::ui_semantic_slug;
-        use crate::components::tool_strip::active_tool_groups;
-        use crate::state::{StudioState, WorkspaceMode};
+        use crate::components::tool_strip::{
+            active_tool_groups, is_part_secondary_tool, is_sketch_secondary_tool,
+        };
+        use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 
         let assert_positive_rects =
             |rects: &std::collections::BTreeMap<String, [f32; 4]>, ids: &[&str], ctx: &str| {
@@ -859,8 +861,9 @@ mod tests {
             "tool.rect",
             "tool.circle",
             "tool.arc",
-            "tool.spline",
-            "tool.region",
+            "tool.dimension",
+            "tool.constraint",
+            "tool.sketch-more",
             "hud.fit",
             "hud.iso",
         ];
@@ -931,12 +934,20 @@ mod tests {
                 wanted.push("tool.sketch-pick-prompt".to_owned());
                 wanted.push("tool.cancel-sketch".to_owned());
             } else {
+                let use_part_more = mode == WorkspaceMode::Part
+                    && ws_state.active_profile == WorkspaceProfile::Mcad
+                    && ws_state.mesh_bodies.is_empty();
                 for group in active_tool_groups(
                     ws_state.active_profile,
                     ws_state.workspace,
                     !ws_state.mesh_bodies.is_empty(),
                 ) {
                     for tool in *group {
+                        if (mode == WorkspaceMode::Sketch && is_sketch_secondary_tool(tool.label))
+                            || (use_part_more && is_part_secondary_tool(tool.label))
+                        {
+                            continue;
+                        }
                         let id = if tool.label == "Cancel" && mode == WorkspaceMode::Sketch {
                             "tool.cancel-sketch".to_owned()
                         } else {
@@ -946,7 +957,9 @@ mod tests {
                     }
                 }
                 if mode == WorkspaceMode::Sketch {
-                    wanted.push("tool.region".to_owned());
+                    wanted.push("tool.sketch-more".to_owned());
+                } else if use_part_more {
+                    wanted.push("tool.part-more".to_owned());
                 }
             }
             let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
@@ -1021,7 +1034,7 @@ mod tests {
     fn headless_dom_layout_holds_at_min_and_laptop_sizes() -> Result<(), AppError> {
         use super::inspect_rendered_dom_rects;
         use crate::automation::ui_semantic_slug;
-        use crate::components::tool_strip::active_tool_groups;
+        use crate::components::tool_strip::{active_tool_groups, is_part_secondary_tool};
         use crate::state::StudioState;
 
         let state = StudioState::blank();
@@ -1041,9 +1054,12 @@ mod tests {
             !state.mesh_bodies.is_empty(),
         ) {
             for tool in *group {
-                wanted.push(format!("tool.{}", ui_semantic_slug(tool.label)));
+                if !is_part_secondary_tool(tool.label) {
+                    wanted.push(format!("tool.{}", ui_semantic_slug(tool.label)));
+                }
             }
         }
+        wanted.push("tool.part-more".to_owned());
         wanted.push("hud.fit".to_owned());
         wanted.push("hud.iso".to_owned());
         let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();

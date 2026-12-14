@@ -256,36 +256,129 @@ fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440() ->
         );
     }
 
-    // Contextual Sketch ribbon must fit inside .central-region without right-edge clipping at
-    // 1024x768@1.0 (browser collapsed) and 2560x1440 (both 2x HiDPI and 1x desktop).
+    // Contextual Sketch and Part ribbons must fit inside .central-region without right-edge
+    // clipping or sliced secondary buttons at 1024x768@1.0, 1280x720@2.0 (640px 3-col central
+    // region), and 2560x1440@1.0.
     let mut sketch_state = StudioState::blank();
     sketch_state.enter_sketch_session();
     sketch_state
         .sketch_start_with_offset(Some("xy"), None, None)
         .map_err(|e| e.to_string())?;
-    for (w, h, scale) in [
-        (1024_u32, 768_u32, 1.0_f32),
-        (1280_u32, 720_u32, 2.0_f32),
-        (2560_u32, 1440_u32, 1.0_f32),
+    for (w, h, scale, left_open) in [
+        (1024_u32, 768_u32, 1.0_f32, false),
+        (1280_u32, 720_u32, 2.0_f32, false),
+        (1280_u32, 720_u32, 2.0_f32, true),
+        (2560_u32, 1440_u32, 1.0_f32, true),
     ] {
-        sketch_state.left_dock_open = w >= 1600;
+        sketch_state.left_dock_open = left_open;
         let renderer = PersistentStudioRenderer::new(&sketch_state, w, h, scale)?;
         let phys_w = (w as f32) * scale;
-        for id in [
+        let inspector_left_phys = if sketch_state.has_docked_inspector() {
+            let metrics = crate::state::compute_layout(&sketch_state, w, h);
+            phys_w - (metrics.right_inspector_px as f32) * scale
+        } else {
+            phys_w
+        };
+        let mut ids = vec![
             "tool.finish-sketch",
             "tool.cancel-sketch",
             "tool.line",
+            "tool.rect",
+            "tool.circle",
+            "tool.arc",
             "tool.dimension",
-            "tool.region",
-        ] {
+            "tool.constraint",
+        ];
+        if w < 1600 {
+            ids.push("tool.sketch-more");
+        } else {
+            ids.push("tool.spline");
+            ids.push("tool.shapes");
+            ids.push("tool.construction");
+            ids.push("tool.convert");
+            ids.push("tool.sketch-modify");
+            ids.push("tool.region");
+        }
+        for id in ids {
             let rect = renderer
                 .element_rect_physical(id)
                 .ok_or_else(|| format!("missing {id} in sketch ribbon at {w}x{h}@{scale}"))?;
             assert!(
-                rect[0] >= 0.0 && rect[0] + rect[2] <= phys_w + 1.0,
-                "{w}x{h}@{scale}: sketch tool '{id}' clipped edge ({rect:?}, phys_w={phys_w})"
+                rect[0] >= 0.0 && rect[0] + rect[2] <= inspector_left_phys + 1.0,
+                "{w}x{h}@{scale} (left={left_open}): sketch tool '{id}' clipped right edge ({rect:?}, limit={inspector_left_phys})"
             );
         }
+        if w < 1600 {
+            let more_rect = renderer
+                .element_rect_physical("tool.sketch-more")
+                .ok_or_else(|| format!("missing tool.sketch-more at {w}x{h}@{scale}"))?;
+            let cancel_rect = renderer
+                .element_rect_physical("tool.cancel-sketch")
+                .ok_or_else(|| format!("missing tool.cancel-sketch at {w}x{h}@{scale}"))?;
+            assert!(
+                more_rect[0] + more_rect[2] <= cancel_rect[0] + 1.0,
+                "{w}x{h}@{scale} (left={left_open}): tool.sketch-more ({more_rect:?}) overlapped tool.cancel-sketch ({cancel_rect:?})"
+            );
+            for collapsed in [
+                "tool.spline",
+                "tool.shapes",
+                "tool.construction",
+                "tool.convert",
+                "tool.sketch-modify",
+                "tool.region",
+            ] {
+                assert!(
+                    renderer.element_rect_physical(collapsed).is_none(),
+                    "{w}x{h}@{scale}: secondary sketch tool '{collapsed}' must collapse into tool.sketch-more"
+                );
+            }
+        } else {
+            assert!(
+                renderer.element_rect_physical("tool.sketch-more").is_none(),
+                "{w}x{h}@{scale}: tool.sketch-more must be hidden at >= 1600px"
+            );
+        }
+    }
+
+    // Verify Model (Part) ribbon with Extrude Boss inspector open at 1280x720@2.0 (640px central
+    // region) fits core tools + tool.part-more with zero sliced secondary buttons.
+    let mut part_fb_state = StudioState {
+        left_dock_open: true,
+        ..Default::default()
+    };
+    part_fb_state.open_feature_builder(crate::state::FeatureBuilderKind::Extrude);
+    let part_fb_renderer = PersistentStudioRenderer::new(&part_fb_state, 1280, 720, 2.0)?;
+    let part_metrics = crate::state::compute_layout(&part_fb_state, 1280, 720);
+    let part_central_right_phys = (2560.0_f32) - (part_metrics.right_inspector_px as f32) * 2.0;
+    for id in [
+        "tool.create-sketch",
+        "tool.extrude",
+        "tool.cut",
+        "tool.revolve",
+        "tool.hole",
+        "tool.fillet",
+        "tool.chamfer",
+        "tool.part-more",
+    ] {
+        let rect = part_fb_renderer
+            .element_rect_physical(id)
+            .ok_or_else(|| format!("missing {id} in Part ribbon at 1280x720@2.0"))?;
+        assert!(
+            rect[0] >= 0.0 && rect[0] + rect[2] <= part_central_right_phys + 1.0,
+            "1280x720@2.0: Part tool '{id}' clipped right edge ({rect:?}, limit={part_central_right_phys})"
+        );
+    }
+    for collapsed in [
+        "tool.shell",
+        "tool.pattern",
+        "tool.mirror",
+        "tool.direct-edit",
+        "tool.export",
+    ] {
+        assert!(
+            part_fb_renderer.element_rect_physical(collapsed).is_none(),
+            "1280x720@2.0: secondary Part tool '{collapsed}' must collapse into tool.part-more"
+        );
     }
     Ok(())
 }
@@ -786,7 +879,7 @@ fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_h
         "tool.finish-sketch",
         "tool.cancel-sketch",
         "tool.line",
-        "tool.region",
+        "tool.sketch-more",
     ] {
         assert!(
             active_sketch_renderer
@@ -795,6 +888,12 @@ fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_h
             "expected '{active_id}' after SketchStart"
         );
     }
+    assert!(
+        active_sketch_renderer
+            .element_rect_physical("tool.region")
+            .is_none(),
+        "expected 'tool.region' collapsed into tool.sketch-more at 1280x720"
+    );
     Ok(())
 }
 
@@ -2325,7 +2424,7 @@ fn g1d2_virtual_feature_tree_rollback_cascade_and_part_collectors_dom() -> Resul
     state.open_tool_setup(ToolSetupKind::CircularPattern);
     let _ = renderer.render_frame(&state, false, None)?;
     for sem_id in [
-        "tool.pattern",
+        "tool.part-more",
         "tool_setup.collector.body",
         "tool_setup.collector.axis",
         "tool_setup.primary",

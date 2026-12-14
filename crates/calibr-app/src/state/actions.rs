@@ -2769,6 +2769,7 @@ impl StudioState {
                     }
                 };
                 self.sim_setup.study_kind = study;
+                self.sim_setup.active_tab = super::SimSetupTab::Setup;
                 self.update_sim_overlay_arrows();
                 self.bump_sketch_revision();
                 (
@@ -2792,6 +2793,7 @@ impl StudioState {
                     }
                 };
                 self.sim_setup.plot_mode = plot_mode;
+                self.sim_setup.active_tab = super::SimSetupTab::Results;
                 self.apply_fea_post_settings();
                 self.bump_scene_revision();
                 (

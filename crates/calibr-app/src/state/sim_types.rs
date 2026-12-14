@@ -1185,6 +1185,18 @@ fn matlr_elastic_and_yield(mat: &SolidMaterial) -> (f64, f64, f64, SimStudyKind)
     (e_mpa, nu, yield_mpa, study_kind)
 }
 
+/// Active tab inside the `SimSetup` right inspector panel.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum SimSetupTab {
+    /// Study, material, supports, and loads configuration.
+    #[default]
+    Setup,
+    /// Post-processing controls, contour readouts, and force/moment equilibrium summary.
+    Results,
+}
+
 /// Target boundary-condition collector focused for interactive 3D face picking in `SimSetup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SimCollectorTarget {
@@ -1205,6 +1217,9 @@ pub enum SimCollectorTarget {
 /// Configurable structural simulation setup parameters and live post-processing state for FEA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimSetupState {
+    /// Active inspector sub-tab (`Setup` vs `Results`).
+    #[serde(default)]
+    pub active_tab: SimSetupTab,
     /// Active FEA study type (`Static`, `Modal`, `Buckling`, `HAdaptive`, `Orthotropic`, `ThermoMech`).
     pub study_kind: SimStudyKind,
     /// Tetrahedral finite element order (`Tet4` linear or `Tet10` quadratic).
@@ -1408,7 +1423,8 @@ pub struct SimSetupState {
 
 impl PartialEq for SimSetupState {
     fn eq(&self, other: &Self) -> bool {
-        self.study_kind == other.study_kind
+        self.active_tab == other.active_tab
+            && self.study_kind == other.study_kind
             && self.element_order == other.element_order
             && self.material_id == other.material_id
             && self.material_name == other.material_name
@@ -1763,6 +1779,7 @@ impl SimSetupState {
         cte_per_k: f64,
     ) -> Self {
         Self {
+            active_tab: SimSetupTab::Setup,
             study_kind,
             element_order: ElementOrder::Tet4,
             material_id,

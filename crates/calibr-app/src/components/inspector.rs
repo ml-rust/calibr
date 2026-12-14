@@ -31,9 +31,9 @@ use crate::document::has_native_file_dialog;
 use crate::state::{
     DrawingSheetConfig, FeatureBuilderKind, InspectorPanel, PartCollectorTarget,
     SimBoltPreloadItem, SimCollectorTarget, SimContactItem, SimContactMode, SimLoadDirection,
-    SimLoadItem, SimLoadKind, SimStudyKind, SimSupportItem, SimSupportKind, SimTargetRegion,
-    SimThermalBcItem, SimThermalBcKind, StudioState, ToolSetupKind, explode_axis_from_label,
-    explode_axis_label,
+    SimLoadItem, SimLoadKind, SimSetupState, SimSetupTab, SimStudyKind, SimSupportItem,
+    SimSupportKind, SimTargetRegion, SimThermalBcItem, SimThermalBcKind, StudioState,
+    ToolSetupKind, explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -43,6 +43,7 @@ pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
+    let mut sim_mat_editing = use_signal(|| false);
     let (
         panel,
         sim_setup,
@@ -158,7 +159,10 @@ pub fn Inspector() -> Element {
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
-    let scroll_cls = if matches!(panel, InspectorPanel::SimSetup) {
+    let is_sim_setup = matches!(panel, InspectorPanel::SimSetup);
+    let sim_is_solving = sim_setup.is_solving;
+    let sim_active_tab = sim_setup.active_tab;
+    let scroll_cls = if is_sim_setup {
         "inspector-scroll sim-inspector-scroll"
     } else {
         "inspector-scroll"
@@ -181,6 +185,54 @@ pub fn Inspector() -> Element {
                         sync_bridge(&bridge.read(), &app);
                     },
                     "×"
+                }
+            }
+            if is_sim_setup {
+                div { class: "sim-tab-bar",
+                    div { class: "segmented-control",
+                        button {
+                            id: "sim.tab.setup",
+                            "data-semantic-id": "sim.tab.setup",
+                            class: if sim_active_tab == SimSetupTab::Setup {
+                                "seg-btn active"
+                            } else {
+                                "seg-btn"
+                            },
+                            onmounted: move |evt| {
+                                register_mounted_node(
+                                    mounted_nodes,
+                                    state,
+                                    "sim.tab.setup",
+                                    evt.data(),
+                                );
+                            },
+                            onclick: move |_| {
+                                state.write().sim_setup.active_tab = SimSetupTab::Setup;
+                            },
+                            "Setup"
+                        }
+                        button {
+                            id: "sim.tab.results",
+                            "data-semantic-id": "sim.tab.results",
+                            class: if sim_active_tab == SimSetupTab::Results {
+                                "seg-btn active"
+                            } else {
+                                "seg-btn"
+                            },
+                            onmounted: move |evt| {
+                                register_mounted_node(
+                                    mounted_nodes,
+                                    state,
+                                    "sim.tab.results",
+                                    evt.data(),
+                                );
+                            },
+                            onclick: move |_| {
+                                state.write().sim_setup.active_tab = SimSetupTab::Results;
+                            },
+                            "Results"
+                        }
+                    }
                 }
             }
 
@@ -1424,29 +1476,40 @@ pub fn Inspector() -> Element {
                                 Unit::Dimensionless,
                             ),
                         };
+                        let is_catalog_mat = SimSetupState::material_catalog().iter().any(|m| {
+                            m.slug == sim_setup.material_id
+                                && (m.youngs_modulus_mpa - sim_setup.youngs_modulus_mpa).abs()
+                                    < 1e-2
+                                && (m.poissons_ratio - sim_setup.poissons_ratio).abs() < 1e-4
+                                && (m.yield_mpa - sim_setup.yield_mpa).abs() < 1e-2
+                        });
                         rsx! {
+                            if sim_active_tab == SimSetupTab::Setup {
                             div { class: "inspector-card sim-setup-card",
                                 div { class: "sim-section-head",
                                     span { "Study & Material" }
                                 }
-                                PopoverSelect {
-                                    id: "sim.study_kind".to_owned(),
-                                    label: "Study".to_owned(),
-                                    options: study_options,
-                                    selected: sim_setup.study_kind.label().to_owned(),
-                                    compact: true,
-                                    preferred_width: Some(220.0),
-                                    on_select: move |label: String| {
-                                        if let Some(study) = SimStudyKind::ALL
-                                            .into_iter()
-                                            .find(|k| k.label() == label)
-                                        {
-                                            let mut app = state.write();
-                                            app.sim_setup.study_kind = study;
-                                            app.update_sim_overlay_arrows();
-                                            sync_bridge(&bridge.read(), &app);
-                                        }
-                                    },
+                                div { class: "field-row",
+                                    span { class: "field-label", "Study" }
+                                    PopoverSelect {
+                                        id: "sim.study_kind".to_owned(),
+                                        label: String::new(),
+                                        options: study_options,
+                                        selected: sim_setup.study_kind.label().to_owned(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |label: String| {
+                                            if let Some(study) = SimStudyKind::ALL
+                                                .into_iter()
+                                                .find(|k| k.label() == label)
+                                            {
+                                                let mut app = state.write();
+                                                app.sim_setup.study_kind = study;
+                                                app.update_sim_overlay_arrows();
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
+                                    }
                                 }
                                 div { class: "field-row",
                                     span { class: "field-label", "Material" }
@@ -1471,7 +1534,7 @@ pub fn Inspector() -> Element {
                                                 app.sim_setup.material_id.clone();
                                         },
                                         span { class: "material-picker-value", "{sim_setup.material_name}" }
-                                        span { class: "material-picker-cue", "Library ▾" }
+                                        span { class: "material-picker-cue", "▾" }
                                     }
                                 }
                                 div { class: "field-row",
@@ -1529,117 +1592,149 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                 }
-                            UnitExprInput {
-                                label: "E".to_owned(),
-                                value: format!("{:.0}", sim_setup.youngs_modulus_mpa),
-                                unit: "MPa".to_owned(),
-                                on_input: move |raw: String| {
-                                    let mut app = state.write();
-                                    if let Ok(v) = app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::PRESSURE),
-                                        Unit::MegaPascal,
-                                    ) && v > 0.0
-                                    {
-                                        app.sim_setup.youngs_modulus_mpa = v;
+                            if is_catalog_mat && !*sim_mat_editing.read() {
+                                div { class: "sim-mat-telemetry-row",
+                                    span {
+                                        class: "sim-mat-telemetry mono",
+                                        {format!(
+                                            "E {:.1} GPa · ν {:.2} · σy {:.0} MPa",
+                                            sim_setup.youngs_modulus_mpa / 1000.0,
+                                            sim_setup.poissons_ratio,
+                                            sim_setup.yield_mpa
+                                        )}
                                     }
-                                },
-                                on_commit: move |raw: String| {
-                                    let mut app = state.write();
-                                    match app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::PRESSURE),
-                                        Unit::MegaPascal,
-                                    ) {
-                                        Ok(v) if v > 0.0 => {
+                                    button {
+                                        class: "sim-mat-edit-btn",
+                                        title: "Edit material properties",
+                                        onclick: move |_| sim_mat_editing.set(true),
+                                        "Edit"
+                                    }
+                                }
+                            } else {
+                                if is_catalog_mat {
+                                    div { class: "sim-mat-telemetry-row",
+                                        span { class: "sim-mat-telemetry", "Custom Overrides" }
+                                        button {
+                                            class: "sim-mat-edit-btn",
+                                            onclick: move |_| sim_mat_editing.set(false),
+                                            "Done"
+                                        }
+                                    }
+                                }
+                                UnitExprInput {
+                                    label: "E".to_owned(),
+                                    value: format!("{:.0}", sim_setup.youngs_modulus_mpa),
+                                    unit: "MPa".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::PRESSURE),
+                                            Unit::MegaPascal,
+                                        ) && v > 0.0
+                                        {
                                             app.sim_setup.youngs_modulus_mpa = v;
                                         }
-                                        Ok(v) => {
-                                            app.toast = Some((
-                                                true,
-                                                format!("Young's modulus must be positive, got {v}"),
-                                            ));
+                                    },
+                                    on_commit: move |raw: String| {
+                                        let mut app = state.write();
+                                        match app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::PRESSURE),
+                                            Unit::MegaPascal,
+                                        ) {
+                                            Ok(v) if v > 0.0 => {
+                                                app.sim_setup.youngs_modulus_mpa = v;
+                                            }
+                                            Ok(v) => {
+                                                app.toast = Some((
+                                                    true,
+                                                    format!("Young's modulus must be positive, got {v}"),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
                                         }
-                                        Err(err) => {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                    }
-                                },
-                            }
-                            UnitExprInput {
-                                label: "Poisson ν".to_owned(),
-                                value: format!("{:.3}", sim_setup.poissons_ratio),
-                                unit: "ratio".to_owned(),
-                                on_input: move |raw: String| {
-                                    let mut app = state.write();
-                                    if let Ok(v) = app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::DIMENSIONLESS),
-                                        Unit::Dimensionless,
-                                    ) && (0.01..0.49).contains(&v)
-                                    {
-                                        app.sim_setup.poissons_ratio = v;
-                                    }
-                                },
-                                on_commit: move |raw: String| {
-                                    let mut app = state.write();
-                                    match app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::DIMENSIONLESS),
-                                        Unit::Dimensionless,
-                                    ) {
-                                        Ok(v) if (0.01..0.49).contains(&v) => {
+                                    },
+                                }
+                                UnitExprInput {
+                                    label: "Poisson ν".to_owned(),
+                                    value: format!("{:.3}", sim_setup.poissons_ratio),
+                                    unit: "ratio".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::DIMENSIONLESS),
+                                            Unit::Dimensionless,
+                                        ) && (0.01..0.49).contains(&v)
+                                        {
                                             app.sim_setup.poissons_ratio = v;
                                         }
-                                        Ok(v) => {
-                                            app.toast = Some((
-                                                true,
-                                                format!("Poisson ratio must be in (0.01, 0.49), got {v}"),
-                                            ));
+                                    },
+                                    on_commit: move |raw: String| {
+                                        let mut app = state.write();
+                                        match app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::DIMENSIONLESS),
+                                            Unit::Dimensionless,
+                                        ) {
+                                            Ok(v) if (0.01..0.49).contains(&v) => {
+                                                app.sim_setup.poissons_ratio = v;
+                                            }
+                                            Ok(v) => {
+                                                app.toast = Some((
+                                                    true,
+                                                    format!("Poisson ratio must be in (0.01, 0.49), got {v}"),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
                                         }
-                                        Err(err) => {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                    }
-                                },
-                            }
-                            UnitExprInput {
-                                label: "Yield".to_owned(),
-                                value: format!("{:.1}", sim_setup.yield_mpa),
-                                unit: "MPa".to_owned(),
-                                on_input: move |raw: String| {
-                                    let mut app = state.write();
-                                    if let Ok(v) = app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::PRESSURE),
-                                        Unit::MegaPascal,
-                                    ) && v > 0.0
-                                    {
-                                        app.sim_setup.yield_mpa = v;
-                                    }
-                                },
-                                on_commit: move |raw: String| {
-                                    let mut app = state.write();
-                                    match app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::PRESSURE),
-                                        Unit::MegaPascal,
-                                    ) {
-                                        Ok(v) if v > 0.0 => {
+                                    },
+                                }
+                                UnitExprInput {
+                                    label: "Yield".to_owned(),
+                                    value: format!("{:.1}", sim_setup.yield_mpa),
+                                    unit: "MPa".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::PRESSURE),
+                                            Unit::MegaPascal,
+                                        ) && v > 0.0
+                                        {
                                             app.sim_setup.yield_mpa = v;
                                         }
-                                        Ok(v) => {
-                                            app.toast = Some((
-                                                true,
-                                                format!("Yield strength must be positive, got {v}"),
-                                            ));
+                                    },
+                                    on_commit: move |raw: String| {
+                                        let mut app = state.write();
+                                        match app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::PRESSURE),
+                                            Unit::MegaPascal,
+                                        ) {
+                                            Ok(v) if v > 0.0 => {
+                                                app.sim_setup.yield_mpa = v;
+                                            }
+                                            Ok(v) => {
+                                                app.toast = Some((
+                                                    true,
+                                                    format!("Yield strength must be positive, got {v}"),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
                                         }
-                                        Err(err) => {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                    }
-                                },
+                                    },
+                                }
                             }
+                            }
+                            div { class: "inspector-card sim-setup-card",
                             div { class: "sim-section-head",
                                 span { "Supports" }
                                 button {
@@ -1759,24 +1854,27 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                             }
-                            PopoverSelect {
-                                id: "sim.support.kind".to_owned(),
-                                label: "Support Type".to_owned(),
-                                options: support_kind_options,
-                                selected: active_sup_kind.label().to_owned(),
-                                compact: true,
-                                preferred_width: Some(220.0),
-                                on_select: move |label: String| {
-                                    if let Some(kind) = SimSupportKind::ALL
-                                        .into_iter()
-                                        .find(|k| k.label() == label)
-                                    {
-                                        let mut app = state.write();
-                                        let item = ensure_active_support_mut(&mut app);
-                                        item.kind = kind;
-                                        commit_sim_item_edit(&mut app, &bridge);
-                                    }
-                                },
+                            div { class: "field-row",
+                                span { class: "field-label", "Support Type" }
+                                PopoverSelect {
+                                    id: "sim.support.kind".to_owned(),
+                                    label: String::new(),
+                                    options: support_kind_options,
+                                    selected: active_sup_kind.label().to_owned(),
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |label: String| {
+                                        if let Some(kind) = SimSupportKind::ALL
+                                            .into_iter()
+                                            .find(|k| k.label() == label)
+                                        {
+                                            let mut app = state.write();
+                                            let item = ensure_active_support_mut(&mut app);
+                                            item.kind = kind;
+                                            commit_sim_item_edit(&mut app, &bridge);
+                                        }
+                                    },
+                                }
                             }
                             div {
                                 id: "sim.fixed_set",
@@ -1965,6 +2063,8 @@ pub fn Inspector() -> Element {
                                     _ => rsx! {},
                                 }
                             }
+                            }
+                            div { class: "inspector-card sim-setup-card",
                             div { class: "sim-section-head",
                                 span { "Loads" }
                                 button {
@@ -2094,74 +2194,80 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                             }
-                            PopoverSelect {
-                                id: "sim.load_kind".to_owned(),
-                                label: "Load Type".to_owned(),
-                                options: load_kind_options,
-                                selected: active_ld_kind.label().to_owned(),
-                                compact: true,
-                                preferred_width: Some(220.0),
-                                on_select: move |label: String| {
-                                    if let Some(kind) = SimLoadKind::ALL
-                                        .into_iter()
-                                        .find(|k| k.label() == label)
-                                    {
-                                        let mut app = state.write();
-                                        let item = ensure_active_load_mut(&mut app);
-                                        item.kind = kind;
-                                        if matches!(kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal) {
-                                            item.target = SimTargetRegion::AllBodies;
+                            div { class: "field-row",
+                                span { class: "field-label", "Load Type" }
+                                PopoverSelect {
+                                    id: "sim.load_kind".to_owned(),
+                                    label: String::new(),
+                                    options: load_kind_options,
+                                    selected: active_ld_kind.label().to_owned(),
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |label: String| {
+                                        if let Some(kind) = SimLoadKind::ALL
+                                            .into_iter()
+                                            .find(|k| k.label() == label)
+                                        {
+                                            let mut app = state.write();
+                                            let item = ensure_active_load_mut(&mut app);
+                                            item.kind = kind;
+                                            if matches!(kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal) {
+                                                item.target = SimTargetRegion::AllBodies;
+                                            }
+                                            commit_sim_item_edit(&mut app, &bridge);
                                         }
-                                        commit_sim_item_edit(&mut app, &bridge);
-                                    }
-                                },
+                                    },
+                                }
                             }
-                            PopoverSelect {
-                                id: "sim.load_target_kind".to_owned(),
-                                label: "Target Region".to_owned(),
-                                options: load_target_options,
-                                selected: active_ld_target_label.to_owned(),
-                                compact: true,
-                                preferred_width: Some(220.0),
-                                on_select: move |label: String| {
-                                    let mut app = state.write();
-                                    let (fallback_face, default_center) =
-                                        default_load_face_and_center(&app);
-                                    let item = ensure_active_load_mut(&mut app);
-                                    let cur_face = item.target.primary_label();
-                                    let host_face = if cur_face.trim().is_empty()
-                                        || cur_face == "All Bodies"
-                                        || cur_face.starts_with("Point (")
-                                    {
-                                        fallback_face
-                                    } else {
-                                        cur_face
-                                    };
-                                    item.target = match label.as_str() {
-                                        "Circular Patch (ØD)" => SimTargetRegion::CircularPatch {
-                                            face: host_face,
-                                            center_mm: default_center,
-                                            diameter_mm: 10.0,
-                                        },
-                                        "Rect Patch (W×H)" => SimTargetRegion::RectPatch {
-                                            face: host_face,
-                                            center_mm: default_center,
-                                            width_mm: 12.0,
-                                            height_mm: 8.0,
-                                            tangent_u: [1.0, 0.0, 0.0],
-                                        },
-                                        "Point [x,y,z]" => SimTargetRegion::Point {
-                                            pos_mm: default_center,
-                                        },
-                                        "All Bodies" => SimTargetRegion::AllBodies,
-                                        _ => SimTargetRegion::Faces(if host_face.is_empty() {
-                                            Vec::new()
+                            div { class: "field-row",
+                                span { class: "field-label", "Target Region" }
+                                PopoverSelect {
+                                    id: "sim.load_target_kind".to_owned(),
+                                    label: String::new(),
+                                    options: load_target_options,
+                                    selected: active_ld_target_label.to_owned(),
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |label: String| {
+                                        let mut app = state.write();
+                                        let (fallback_face, default_center) =
+                                            default_load_face_and_center(&app);
+                                        let item = ensure_active_load_mut(&mut app);
+                                        let cur_face = item.target.primary_label();
+                                        let host_face = if cur_face.trim().is_empty()
+                                            || cur_face == "All Bodies"
+                                            || cur_face.starts_with("Point (")
+                                        {
+                                            fallback_face
                                         } else {
-                                            vec![host_face]
-                                        }),
-                                    };
-                                    commit_sim_item_edit(&mut app, &bridge);
-                                },
+                                            cur_face
+                                        };
+                                        item.target = match label.as_str() {
+                                            "Circular Patch (ØD)" => SimTargetRegion::CircularPatch {
+                                                face: host_face,
+                                                center_mm: default_center,
+                                                diameter_mm: 10.0,
+                                            },
+                                            "Rect Patch (W×H)" => SimTargetRegion::RectPatch {
+                                                face: host_face,
+                                                center_mm: default_center,
+                                                width_mm: 12.0,
+                                                height_mm: 8.0,
+                                                tangent_u: [1.0, 0.0, 0.0],
+                                            },
+                                            "Point [x,y,z]" => SimTargetRegion::Point {
+                                                pos_mm: default_center,
+                                            },
+                                            "All Bodies" => SimTargetRegion::AllBodies,
+                                            _ => SimTargetRegion::Faces(if host_face.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                vec![host_face]
+                                            }),
+                                        };
+                                        commit_sim_item_edit(&mut app, &bridge);
+                                    },
+                                }
                             }
                             if show_load_collector {
                                 div {
@@ -2401,36 +2507,39 @@ pub fn Inspector() -> Element {
                                 },
                                 _ => rsx! {},
                             }
-                            PopoverSelect {
-                                id: "sim.load_direction".to_owned(),
-                                label: "Direction".to_owned(),
-                                options: load_dir_options,
-                                selected: if load_dir_enabled {
-                                    active_ld_dir.label().to_owned()
-                                } else {
-                                    SimLoadDirection::NormalToFace.label().to_owned()
-                                },
-                                disabled: !load_dir_enabled,
-                                compact: true,
-                                preferred_width: Some(220.0),
-                                on_select: move |label: String| {
-                                    if let Some(dir) = SimLoadDirection::ALL
-                                        .into_iter()
-                                        .find(|d| d.label() == label)
-                                    {
-                                        let mut app = state.write();
-                                        let item = ensure_active_load_mut(&mut app);
-                                        let f = item.force_n;
-                                        let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
-                                            .sqrt()
-                                            .max(1.0);
-                                        item.direction = dir;
-                                        if let Some(u) = dir.cardinal_unit() {
-                                            item.force_n = [u[0] * mag, u[1] * mag, u[2] * mag];
+                            div { class: "field-row",
+                                span { class: "field-label", "Direction" }
+                                PopoverSelect {
+                                    id: "sim.load_direction".to_owned(),
+                                    label: String::new(),
+                                    options: load_dir_options,
+                                    selected: if load_dir_enabled {
+                                        active_ld_dir.label().to_owned()
+                                    } else {
+                                        SimLoadDirection::NormalToFace.label().to_owned()
+                                    },
+                                    disabled: !load_dir_enabled,
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |label: String| {
+                                        if let Some(dir) = SimLoadDirection::ALL
+                                            .into_iter()
+                                            .find(|d| d.label() == label)
+                                        {
+                                            let mut app = state.write();
+                                            let item = ensure_active_load_mut(&mut app);
+                                            let f = item.force_n;
+                                            let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
+                                                .sqrt()
+                                                .max(1.0);
+                                            item.direction = dir;
+                                            if let Some(u) = dir.cardinal_unit() {
+                                                item.force_n = [u[0] * mag, u[1] * mag, u[2] * mag];
+                                            }
+                                            commit_sim_item_edit(&mut app, &bridge);
                                         }
-                                        commit_sim_item_edit(&mut app, &bridge);
-                                    }
-                                },
+                                    },
+                                }
                             }
                             if load_dir_enabled && active_ld_dir == SimLoadDirection::CustomVector {
                                 UnitExprInput {
@@ -2714,54 +2823,8 @@ pub fn Inspector() -> Element {
                             if sim_setup.study_kind == SimStudyKind::Elastoplastic {
                                 {sim_elastoplastic_section(state, bridge, &sim_setup)}
                             }
-                            div { class: "sim-actions-row",
-                                button {
-                                    id: "sim.mesh",
-                                    class: "secondary-btn",
-                                    disabled: sim_setup.is_solving,
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.mesh",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        dispatch_sim_mesh(state, bridge);
-                                    },
-                                    "Mesh"
-                                }
-                                if sim_setup.is_solving {
-                                    button {
-                                        class: "secondary-btn",
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            app.cancel_active_fea();
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "Cancel"
-                                    }
-                                } else {
-                                    button {
-                                        id: "sim.run_study",
-                                        class: "primary-btn",
-                                        onmounted: move |evt| {
-                                            register_mounted_node(
-                                                mounted_nodes,
-                                                state,
-                                                "sim.run_study",
-                                                evt.data(),
-                                            );
-                                        },
-                                        onclick: move |_| {
-                                            dispatch_fea_study(state, bridge);
-                                        },
-                                        "Run Study"
-                                    }
-                                }
                             }
-                            }
+                            } else {
                             div { class: "inspector-card sim-setup-card",
                                 div { class: "sim-section-head",
                                     span { "Post-Process" }
@@ -3037,6 +3100,9 @@ pub fn Inspector() -> Element {
                             }
                             if let Some(react) = sim_setup.total_reaction_n {
                                 div { class: "inspector-card sim-setup-card",
+                                    div { class: "sim-section-head",
+                                        span { "Equilibrium" }
+                                    }
                                     if let Some(applied) = sim_setup.total_applied_load_n {
                                         div {
                                             id: "sim.reactions_f",
@@ -3077,7 +3143,14 @@ pub fn Inspector() -> Element {
                                             span { class: "field-label", "ΣM (N·m)" }
                                             span {
                                                 class: "field-value mono",
-                                                "{m_app[0]:.1},{m_app[1]:.1},{m_app[2]:.1} / {m_react[0]:.1},{m_react[1]:.1},{m_react[2]:.1}"
+                                                "{format_compact_vec3(m_app)}"
+                                            }
+                                        }
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "ΣM_R (N·m)" }
+                                            span {
+                                                class: "field-value mono",
+                                                "{format_compact_vec3(m_react)}"
                                             }
                                         }
                                     }
@@ -3137,6 +3210,19 @@ pub fn Inspector() -> Element {
                                 }
                             }
                             {sim_study_results_cards(&sim_setup)}
+                            if sim_setup.total_reaction_n.is_none()
+                                && sim_setup.last_fea_result.is_none()
+                                && sim_setup.last_temperatures_c.is_empty()
+                                && sim_setup.modal_frequencies_hz.is_empty()
+                            {
+                                div { class: "inspector-card sim-setup-card",
+                                    span {
+                                        class: "sim-mat-telemetry",
+                                        "Run Study below to compute stress and reaction equilibrium."
+                                    }
+                                }
+                            }
+                            }
                         }
                     },
                     InspectorPanel::DesignStudy => rsx! {
@@ -5457,8 +5543,77 @@ pub fn Inspector() -> Element {
                     InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => rsx! {},
                 }
             }
+            if is_sim_setup {
+                div { class: "inspector-footer sim-footer-bar",
+                    button {
+                        id: "sim.mesh",
+                        class: "secondary-btn",
+                        disabled: sim_is_solving,
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "sim.mesh",
+                                evt.data(),
+                            );
+                        },
+                        onclick: move |_| {
+                            dispatch_sim_mesh(state, bridge);
+                        },
+                        "Mesh"
+                    }
+                    if sim_is_solving {
+                        button {
+                            class: "secondary-btn",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.cancel_active_fea();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Cancel"
+                        }
+                    } else {
+                        button {
+                            id: "sim.run_study",
+                            class: "primary-btn",
+                            onmounted: move |evt| {
+                                register_mounted_node(
+                                    mounted_nodes,
+                                    state,
+                                    "sim.run_study",
+                                    evt.data(),
+                                );
+                            },
+                            onclick: move |_| {
+                                dispatch_fea_study(state, bridge);
+                            },
+                            "Run Study"
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+fn format_compact_scalar(v: f64) -> String {
+    let cleaned = if v.abs() < 1e-6 { 0.0 } else { v };
+    if (cleaned - cleaned.round()).abs() < 0.05 {
+        let r = cleaned.round();
+        let r_clean = if r.abs() < 0.5 { 0.0 } else { r };
+        format!("{r_clean:.0}")
+    } else {
+        format!("{cleaned:.1}")
+    }
+}
+
+fn format_compact_vec3(v: [f64; 3]) -> String {
+    format!(
+        "{}, {}, {}",
+        format_compact_scalar(v[0]),
+        format_compact_scalar(v[1]),
+        format_compact_scalar(v[2]),
+    )
 }
 
 /// Dispatches tetrahedral FEA meshing asynchronously on `shared_axp_tokio_rt()` so the

@@ -66,7 +66,7 @@ pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{
     DesignTableModalState, MaterialCatalogEntry, MaterialLibraryModalState, SimBoltPreloadItem,
     SimCollectorTarget, SimContactItem, SimContactMode, SimLoadDirection, SimLoadItem, SimLoadKind,
-    SimMeshControlItem, SimPlasticConfig, SimSetupState, SimSimpConfig, SimStudyKind,
+    SimMeshControlItem, SimPlasticConfig, SimSetupState, SimSetupTab, SimSimpConfig, SimStudyKind,
     SimSupportItem, SimSupportKind, SimTargetRegion, SimThermalBcItem, SimThermalBcKind,
 };
 pub(crate) use sketch::{sketch_constraint_glyph_hits_parts, sketch_dim_callout_hits_parts};

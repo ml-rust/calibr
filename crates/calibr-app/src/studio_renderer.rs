@@ -786,6 +786,9 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     let _ = serde_json::to_writer(&mut w, &sim.supports);
     let _ = serde_json::to_writer(&mut w, &sim.loads);
     let _ = serde_json::to_writer(&mut w, &sim.mesh_controls);
+    dom_h.update(&[u8::from(
+        sim.active_tab == crate::state::SimSetupTab::Results,
+    )]);
     dom_h.update(&(sim.active_support_idx as u64).to_le_bytes());
     dom_h.update(&(sim.active_load_idx as u64).to_le_bytes());
     hash_str(&mut dom_h, &sim.material_id);
@@ -1635,9 +1638,11 @@ mod tests {
         let mut sim_state = StudioState::default();
         sim_state.set_workspace(WorkspaceMode::Sim);
         sim_state.open_sim_setup_inspector();
-        let sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+        let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
         for id in [
             "tool.fea",
+            "sim.tab.setup",
+            "sim.tab.results",
             "sim.study_kind",
             "sim.material",
             "sim.order.tet4",
@@ -1649,6 +1654,17 @@ mod tests {
             "sim.force_fz",
             "sim.mesh",
             "sim.run_study",
+        ] {
+            assert!(
+                sim_renderer.element_rect_physical(id).is_some(),
+                "missing SimSetup Setup-tab semantic element '{id}'"
+            );
+        }
+        sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Results;
+        let _ = sim_renderer.render_frame(&sim_state, false, None)?;
+        for id in [
+            "sim.mesh",
+            "sim.run_study",
             "sim.plot.von_mises",
             "sim.plot.displacement",
             "sim.plot.fos",
@@ -1657,7 +1673,7 @@ mod tests {
         ] {
             assert!(
                 sim_renderer.element_rect_physical(id).is_some(),
-                "missing SimSetup semantic element '{id}'"
+                "missing SimSetup Results-tab semantic element '{id}'"
             );
         }
 
@@ -1893,25 +1909,62 @@ mod tests {
         sim_state
             .run_live_fea()
             .map_err(|e| format!("run_live_fea failed: {e}"))?;
-        let sim_renderer = PersistentStudioRenderer::new(&sim_state, 2560, 1440, 2.0)?;
-        assert!(
-            sim_renderer
-                .element_rect_physical("sim.study_kind")
-                .is_some(),
-            "missing PopoverSelect sim.study_kind"
-        );
+        let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 2560, 1440, 2.0)?;
+        let (_, sim_phys_h) = sim_renderer.physical_dimensions();
         for id in [
             "sim.mesh",
             "sim.run_study",
+            "sim.plot.von_mises",
             "sim.plot.displacement",
             "sim.reactions_f",
         ] {
             let rect = sim_renderer
                 .element_rect_physical(id)
-                .ok_or_else(|| format!("missing '{id}' at 2560x1440@2.0x"))?;
+                .ok_or_else(|| format!("missing '{id}' on Results tab at 2560x1440@2.0x"))?;
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= (sim_phys_h as f32) - 56.0,
+                "'{id}' clipped vertically at 2560x1440@2.0x (phys_h={sim_phys_h}): {rect:?}"
+            );
+        }
+        sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Setup;
+        let _ = sim_renderer.render_frame(&sim_state, false, None)?;
+        for id in ["sim.study_kind", "sim.mesh", "sim.run_study"] {
+            let rect = sim_renderer
+                .element_rect_physical(id)
+                .ok_or_else(|| format!("missing '{id}' on Setup tab at 2560x1440@2.0x"))?;
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= (sim_phys_h as f32) - 56.0,
+                "'{id}' clipped vertically on Setup tab at 2560x1440@2.0x: {rect:?}"
+            );
+        }
+
+        // Also verify sticky footer (`sim.mesh` & `sim.run_study`) and active Results readouts stay pinned and unclipped at 1440p physical (`1280x720@2.0x`).
+        sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Results;
+        let mut sim_1440p_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 2.0)?;
+        for id in [
+            "sim.mesh",
+            "sim.run_study",
+            "sim.plot.von_mises",
+            "sim.plot.displacement",
+            "sim.reactions_f",
+        ] {
+            let rect = sim_1440p_renderer
+                .element_rect_physical(id)
+                .ok_or_else(|| format!("missing '{id}' on Results tab at 1280x720@2.0x"))?;
             assert!(
                 rect[1] >= 0.0 && rect[1] + rect[3] <= 1440.0 - 56.0,
-                "'{id}' clipped vertically at 2560x1440@2.0x: {rect:?}"
+                "'{id}' clipped vertically on Results tab at 1440p@2.0x: {rect:?}"
+            );
+        }
+        sim_state.sim_setup.active_tab = crate::state::SimSetupTab::Setup;
+        let _ = sim_1440p_renderer.render_frame(&sim_state, false, None)?;
+        for id in ["sim.study_kind", "sim.mesh", "sim.run_study"] {
+            let rect = sim_1440p_renderer
+                .element_rect_physical(id)
+                .ok_or_else(|| format!("missing '{id}' on Setup tab at 1280x720@2.0x"))?;
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= 1440.0 - 56.0,
+                "'{id}' clipped vertically on Setup tab at 1440p@2.0x: {rect:?}"
             );
         }
 
@@ -2734,6 +2787,8 @@ mod tests {
 
         let mut renderer = PersistentStudioRenderer::new(&state, 1600, 1200, 1.0)?;
         for sem_id in [
+            "sim.tab.setup",
+            "sim.tab.results",
             "sim.support.add",
             "sim.support.item.0",
             "sim.support.item.1",
@@ -2750,6 +2805,29 @@ mod tests {
             "sim.mesh_controls.count",
             "sim.mesh",
             "sim.run_study",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing SimSetup Setup-tab semantic id '{sem_id}'"
+            );
+        }
+
+        let (has_mc_setup, _) = collect_sim_dom_text_and_mode_chip(&renderer);
+        assert!(
+            !has_mc_setup,
+            "SimSetup Setup tab must not render .mode-chip"
+        );
+
+        state.sim_setup.active_tab = crate::state::SimSetupTab::Results;
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "SimSetup active_tab switch must invalidate dom_h"
+        );
+        let _ = renderer.render_frame(&state, false, None)?;
+        for sem_id in [
+            "sim.mesh",
+            "sim.run_study",
             "sim.plot.von_mises",
             "sim.plot.displacement",
             "sim.plot.fos",
@@ -2759,20 +2837,21 @@ mod tests {
         ] {
             assert!(
                 renderer.element_rect_physical(sem_id).is_some(),
-                "missing SimSetup semantic id '{sem_id}'"
+                "missing SimSetup Results-tab semantic id '{sem_id}'"
             );
         }
 
-        let (has_mc_initial, text_initial) = collect_sim_dom_text_and_mode_chip(&renderer);
+        let (has_mc_results, text_results) = collect_sim_dom_text_and_mode_chip(&renderer);
         assert!(
-            !has_mc_initial,
-            "SimSetup inspector must not render .mode-chip"
+            !has_mc_results,
+            "SimSetup Results tab must not render .mode-chip"
         );
         assert!(
-            text_initial.contains("ΣM (N·m)") && text_initial.contains("||ΣM_app+ΣM_react||"),
-            "SimSetup inspector must display moment equilibrium readouts; got: {text_initial}"
+            text_results.contains("ΣM (N·m)") && text_results.contains("||ΣM_app+ΣM_react||"),
+            "SimSetup inspector must display moment equilibrium readouts; got: {text_results}"
         );
 
+        state.sim_setup.active_tab = crate::state::SimSetupTab::Setup;
         state.sim_setup.loads[0].target = SimTargetRegion::CircularPatch {
             face: "Z-max".to_owned(),
             center_mm: [12.0, 4.0, 10.0],

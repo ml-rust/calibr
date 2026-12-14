@@ -4536,14 +4536,662 @@ pub fn kernel_shell(
 }
 
 /// Uniformly offsets every face of `target` along its outward normal by `distance`.
+///
+/// Supports both closed manifold solids and open surface shells.
 pub fn kernel_offset_solid(
     target: &KernelSolid,
     distance: f64,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if target.validate().is_err() && target.validate_open_shell().is_ok() {
+        return kernel_offset_open_shell(target, distance, OriginFeature::new(0, 0));
+    }
     let mut model = target.model.clone();
     let (solid, hist) = offset_solid(&mut model, target.solid, distance)?;
     let ks = KernelSolid::new(model, solid)?;
     ks.validate()?;
+    Ok((ks, hist))
+}
+
+fn is_full_domain_nurbs_face(model: &BrepModel, face: &Face, ns: &NurbsSurface) -> bool {
+    if !face.inner_loops.is_empty() {
+        return false;
+    }
+    let Ok(ces) = model.loop_coedges(face.outer_loop) else {
+        return false;
+    };
+    if ces.len() != 4 {
+        return false;
+    }
+    let (u0, u1) = ns.domain_u();
+    let (v0, v1) = ns.domain_v();
+    let (Ok(p00), Ok(p10), Ok(p11), Ok(p01)) = (
+        ns.eval(u0, v0),
+        ns.eval(u1, v0),
+        ns.eval(u1, v1),
+        ns.eval(u0, v1),
+    ) else {
+        return false;
+    };
+    let expected = [p00, p10, p11, p01];
+    for (ce_id, exp_pt) in ces.into_iter().zip(expected) {
+        let Some(ce) = model.coedges.get(ce_id) else {
+            return false;
+        };
+        let Some(edge) = model.edges.get(ce.edge) else {
+            return false;
+        };
+        let v_start = if ce.sense { edge.start } else { edge.end };
+        let Some(v) = model.vertices.get(v_start) else {
+            return false;
+        };
+        if norm3(sub3(v.point, exp_pt)) > 1e-5 {
+            return false;
+        }
+    }
+    true
+}
+
+fn offset_point_on_surface_or_probe(
+    surf: &Surface,
+    point: [f64; 3],
+    signed_dist: f64,
+) -> Result<[f64; 3], FeatureError> {
+    if signed_dist == 0.0 {
+        return Ok(point);
+    }
+    let (u, v) = surf.uv_project(point)?;
+    let normal = match surf.try_normal(u, v) {
+        Ok(n) => n,
+        Err(_) => {
+            if let Surface::Nurbs(ns) = surf {
+                let (u0, u1) = ns.domain_u();
+                let (v0, v1) = ns.domain_v();
+                let du = 1e-4 * (u1 - u0);
+                let dv = 1e-4 * (v1 - v0);
+                let u_probe = u.clamp(u0 + du, u1 - du);
+                let v_probe = v.clamp(v0 + dv, v1 - dv);
+                ns.normal(u_probe, v_probe).map_err(BrepError::from)?
+            } else {
+                surf.try_normal(u, v)?
+            }
+        }
+    };
+    Ok(add3(point, scale3(normal, signed_dist)))
+}
+
+fn offset_curve_on_surface(
+    surf: &Surface,
+    curve: &Curve,
+    t_range: (f64, f64),
+    ce_sense: bool,
+    signed_dist: f64,
+) -> Result<(Curve, (f64, f64)), FeatureError> {
+    let (t_start, t_end) = if ce_sense {
+        t_range
+    } else {
+        (t_range.1, t_range.0)
+    };
+    if matches!(curve, Curve::Line { .. })
+        && matches!(
+            surf,
+            Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. }
+        )
+    {
+        let p0 = offset_point_on_surface_or_probe(surf, curve.try_eval(t_start)?, signed_dist)?;
+        let p1 = offset_point_on_surface_or_probe(surf, curve.try_eval(t_end)?, signed_dist)?;
+        let seg = sub3(p1, p0);
+        let len = norm3(seg);
+        if len > 1e-12 {
+            return Ok((
+                Curve::Line {
+                    origin: p0,
+                    dir: scale3(seg, 1.0 / len),
+                },
+                (0.0, len),
+            ));
+        }
+    }
+    const SAMPLES: usize = 17;
+    let mut pts = Vec::with_capacity(SAMPLES);
+    for k in 0..SAMPLES {
+        let frac = (k as f64) / ((SAMPLES - 1) as f64);
+        let t = t_start + (t_end - t_start) * frac;
+        let p = curve.try_eval(t)?;
+        pts.push(offset_point_on_surface_or_probe(surf, p, signed_dist)?);
+    }
+    let nc = NurbsCurve::interpolate(&pts, 3).map_err(BrepError::from)?;
+    let dom = nc.domain();
+    Ok((Curve::Nurbs(nc), dom))
+}
+
+fn build_offset_loop_edges(
+    src: &BrepModel,
+    dst: &mut BrepModel,
+    orig_surf: &Surface,
+    loop_id: cadr::brep::LoopId,
+    signed_dist: f64,
+) -> Result<Vec<(EdgeId, bool, Option<Curve2d>)>, FeatureError> {
+    let ces = src.loop_coedges(loop_id)?;
+    let mut segments = Vec::with_capacity(ces.len());
+    for ce_id in ces {
+        let ce = src
+            .coedges
+            .get(ce_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+        let edge = src
+            .edges
+            .get(ce.edge)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+        let (off_curve, off_range) =
+            offset_curve_on_surface(orig_surf, &edge.curve, edge.t_range, ce.sense, signed_dist)?;
+        let p0 = off_curve.try_eval(off_range.0)?;
+        segments.push((off_curve, off_range, p0));
+    }
+    let mut verts = Vec::with_capacity(segments.len());
+    for (_, _, p0) in &segments {
+        verts.push(dst.add_vertex(*p0)?);
+    }
+    let n = segments.len();
+    let mut out = Vec::with_capacity(n);
+    for (idx, (off_curve, off_range, _)) in segments.into_iter().enumerate() {
+        let v_start = verts[idx];
+        let v_end = verts[(idx + 1) % n];
+        let eid = dst.add_edge(v_start, v_end, off_curve, off_range);
+        out.push((eid, true, None));
+    }
+    Ok(out)
+}
+
+fn clamp_interior_probe(val: f64, lo: f64, hi: f64, eps: f64) -> f64 {
+    if (val - lo).abs() <= eps {
+        (lo + eps).min(hi)
+    } else if (hi - val).abs() <= eps {
+        (hi - eps).max(lo)
+    } else {
+        val
+    }
+}
+
+fn accumulate_edge_normal_fallback(
+    ns: &NurbsSurface,
+    u_probe: f64,
+    v_probe: f64,
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+) -> Option<[f64; 3]> {
+    let mut acc = [0.0, 0.0, 0.0];
+    for k in 0..8 {
+        let s = (k as f64 + 0.5) / 8.0;
+        let vk = v_min + (v_max - v_min) * s;
+        if let Ok(nk) = ns.normal(u_probe, vk) {
+            acc = add3(acc, nk);
+        }
+    }
+    let len = norm3(acc);
+    if len > 1e-12 {
+        return Some(scale3(acc, 1.0 / len));
+    }
+    let mut acc_u = [0.0, 0.0, 0.0];
+    for k in 0..8 {
+        let s = (k as f64 + 0.5) / 8.0;
+        let uk = u_min + (u_max - u_min) * s;
+        if let Ok(nk) = ns.normal(uk, v_probe) {
+            acc_u = add3(acc_u, nk);
+        }
+    }
+    let len_u = norm3(acc_u);
+    if len_u > 1e-12 {
+        return Some(scale3(acc_u, 1.0 / len_u));
+    }
+    ns.normal(0.5 * (u_min + u_max), 0.5 * (v_min + v_max)).ok()
+}
+
+fn eval_nurbs_offset_pt(
+    ns: &NurbsSurface,
+    u: f64,
+    v: f64,
+    distance: f64,
+) -> Result<[f64; 3], FeatureError> {
+    let p = ns.eval(u, v).map_err(BrepError::from)?;
+    let n = match ns.normal(u, v) {
+        Ok(n) => n,
+        Err(orig_err) => {
+            let (u_min, u_max) = ns.domain_u();
+            let (v_min, v_max) = ns.domain_v();
+            let u_probe = clamp_interior_probe(u, u_min, u_max, 1e-5 * (u_max - u_min));
+            let v_probe = clamp_interior_probe(v, v_min, v_max, 1e-5 * (v_max - v_min));
+            match ns.normal(u_probe, v_probe) {
+                Ok(n_in) => n_in,
+                Err(_) => accumulate_edge_normal_fallback(
+                    ns, u_probe, v_probe, u_min, u_max, v_min, v_max,
+                )
+                .ok_or_else(|| BrepError::from(orig_err))?,
+            }
+        }
+    };
+    Ok(add3(p, scale3(n, distance)))
+}
+
+fn check_nurbs_offset_foldback_local(ns: &NurbsSurface, distance: f64) -> Result<(), FeatureError> {
+    const CHECK_SAMPLES: usize = 16;
+    let (u_min, u_max) = ns.domain_u();
+    let (v_min, v_max) = ns.domain_v();
+    let abs_d = distance.abs();
+    for iu in 0..=CHECK_SAMPLES {
+        let u = u_min + (u_max - u_min) * ((iu as f64) / (CHECK_SAMPLES as f64));
+        for iv in 0..=CHECK_SAMPLES {
+            let v = v_min + (v_max - v_min) * ((iv as f64) / (CHECK_SAMPLES as f64));
+            let Ok((k1, k2)) = ns.principal_curvatures(u, v) else {
+                continue;
+            };
+            for k in [k1, k2] {
+                if k.is_finite() && k * distance > 0.0 {
+                    let min_radius = 1.0 / k.abs();
+                    if min_radius <= abs_d + 1e-12 {
+                        return Err(BrepError::SelfIntersectingOffset(format!(
+                            "NURBS offset distance {distance} folds surface at ({u:.4}, {v:.4}): \
+                             min radius of curvature {min_radius:.6} <= |distance| ({abs_d:.6})"
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn initial_offset_axis_params_local(
+    knots: &[f64],
+    d_min: f64,
+    d_max: f64,
+    degree: usize,
+    num_ctrl: usize,
+) -> Vec<f64> {
+    let mut breaks = vec![d_min];
+    for &k in knots {
+        if k > *breaks.last().unwrap_or(&d_min) + 1e-12 && k < d_max - 1e-12 {
+            breaks.push(k);
+        }
+    }
+    breaks.push(d_max);
+    let n_spans = breaks.len().saturating_sub(1).max(1);
+    let sub_per_span = if degree <= 1 && num_ctrl <= 2 && n_spans == 1 {
+        3
+    } else {
+        let min_total = (num_ctrl * 2).clamp(8, 16);
+        (degree + 1)
+            .max(3)
+            .max(min_total.div_ceil(n_spans))
+            .min((16 / n_spans).max(2))
+    };
+    let mut out = Vec::with_capacity(n_spans * sub_per_span + 1);
+    for (idx, w) in breaks.windows(2).enumerate() {
+        let start = usize::from(idx > 0);
+        for s in start..=sub_per_span {
+            out.push(w[0] + (w[1] - w[0]) * ((s as f64) / (sub_per_span as f64)));
+        }
+    }
+    out
+}
+
+fn averaged_grid_centripetal_params_local(grid: &[Vec<[f64; 3]>]) -> (Vec<f64>, Vec<f64>) {
+    let nu = grid.len();
+    let nv = grid[0].len();
+    let mut u_bar = vec![0.0_f64; nu];
+    let mut u_count = 0usize;
+    for j in 0..nv {
+        let mut chord = vec![0.0_f64; nu];
+        for i in 1..nu {
+            chord[i] = chord[i - 1] + norm3(sub3(grid[i][j], grid[i - 1][j])).sqrt();
+        }
+        let total = chord[nu - 1];
+        if total > 1e-14 {
+            for (slot, &c) in u_bar.iter_mut().zip(chord.iter()).skip(1) {
+                *slot += c / total;
+            }
+            u_count += 1;
+        }
+    }
+    if u_count > 0 {
+        for val in &mut u_bar[1..nu - 1] {
+            *val /= u_count as f64;
+        }
+        u_bar[nu - 1] = 1.0;
+    } else {
+        for (i, val) in u_bar.iter_mut().enumerate() {
+            *val = (i as f64) / ((nu - 1) as f64);
+        }
+    }
+
+    let mut v_bar = vec![0.0_f64; nv];
+    let mut v_count = 0usize;
+    for row in grid {
+        let mut chord = vec![0.0_f64; nv];
+        for j in 1..nv {
+            chord[j] = chord[j - 1] + norm3(sub3(row[j], row[j - 1])).sqrt();
+        }
+        let total = chord[nv - 1];
+        if total > 1e-14 {
+            for (slot, &c) in v_bar.iter_mut().zip(chord.iter()).skip(1) {
+                *slot += c / total;
+            }
+            v_count += 1;
+        }
+    }
+    if v_count > 0 {
+        for val in &mut v_bar[1..nv - 1] {
+            *val /= v_count as f64;
+        }
+        v_bar[nv - 1] = 1.0;
+    } else {
+        for (j, val) in v_bar.iter_mut().enumerate() {
+            *val = (j as f64) / ((nv - 1) as f64);
+        }
+    }
+
+    (u_bar, v_bar)
+}
+
+fn local_project_nurbs_err_local(
+    surf: &NurbsSurface,
+    target: [f64; 3],
+    init_u: f64,
+    init_v: f64,
+) -> f64 {
+    let (u0, u1) = surf.domain_u();
+    let (v0, v1) = surf.domain_v();
+    let mut u = init_u.clamp(u0, u1);
+    let mut v = init_v.clamp(v0, v1);
+    let mut best = f64::INFINITY;
+    for _ in 0..8 {
+        let Ok(ders) = surf.eval_derivatives(u, v, 1) else {
+            break;
+        };
+        let p = ders[0][0];
+        let du = ders[1][0];
+        let dv = ders[0][1];
+        let r = sub3(p, target);
+        let dist = norm3(r);
+        if dist < best {
+            best = dist;
+        }
+        if dist <= 1e-12 {
+            break;
+        }
+        let j_uu = dot3(du, du) + 1e-14;
+        let j_vv = dot3(dv, dv) + 1e-14;
+        let j_uv = dot3(du, dv);
+        let g_u = dot3(r, du);
+        let g_v = dot3(r, dv);
+        let det = j_uu * j_vv - j_uv * j_uv;
+        if det.abs() <= 1e-28 {
+            break;
+        }
+        let step_u = (-g_u * j_vv + g_v * j_uv) / det;
+        let step_v = (-j_uu * g_v + j_uv * g_u) / det;
+        let nu = (u + step_u).clamp(u0, u1);
+        let nv = (v + step_v).clamp(v0, v1);
+        if (nu - u).abs() <= 1e-14 && (nv - v).abs() <= 1e-14 {
+            break;
+        }
+        u = nu;
+        v = nv;
+    }
+    best
+}
+
+fn refine_axis_params_local(
+    params: &[f64],
+    interval_err: &[f64],
+    tol: f64,
+    max_samples: usize,
+) -> Vec<f64> {
+    let budget = max_samples.saturating_sub(params.len());
+    if budget == 0 {
+        return params.to_vec();
+    }
+    let axis_max = interval_err.iter().copied().fold(0.0_f64, f64::max);
+    let mark_thresh = (0.25 * axis_max).max(tol);
+    let mut candidates: Vec<(usize, f64)> = interval_err
+        .iter()
+        .enumerate()
+        .filter(|&(_, &e)| e > mark_thresh)
+        .map(|(i, &e)| (i, e))
+        .collect();
+    if candidates.is_empty() {
+        candidates = interval_err
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| e > tol)
+            .map(|(i, &e)| (i, e))
+            .collect();
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    candidates.truncate(budget);
+    let mut split_flags = vec![false; interval_err.len()];
+    for (idx, _) in candidates {
+        split_flags[idx] = true;
+    }
+    let mut out = Vec::with_capacity(params.len() + budget);
+    out.push(params[0]);
+    for (i, w) in params.windows(2).enumerate() {
+        if split_flags[i] {
+            out.push(0.5 * (w[0] + w[1]));
+        }
+        out.push(w[1]);
+    }
+    out
+}
+
+fn offset_nurbs_surface_separable(
+    ns: &NurbsSurface,
+    distance: f64,
+    fit_tol: f64,
+) -> Result<NurbsSurface, FeatureError> {
+    const MAX_AXIS_SAMPLES: usize = 49;
+    const MAX_PASSES: usize = 6;
+    if distance == 0.0 {
+        return Ok(ns.clone());
+    }
+    check_nurbs_offset_foldback_local(ns, distance)?;
+    let (u_min, u_max) = ns.domain_u();
+    let (v_min, v_max) = ns.domain_v();
+    let mut us =
+        initial_offset_axis_params_local(ns.knots_u(), u_min, u_max, ns.degree_u(), ns.num_u());
+    let mut vs =
+        initial_offset_axis_params_local(ns.knots_v(), v_min, v_max, ns.degree_v(), ns.num_v());
+    let mut best_surf: Option<NurbsSurface> = None;
+
+    for _ in 0..MAX_PASSES {
+        let nu = us.len();
+        let nv = vs.len();
+        let mut grid = Vec::with_capacity(nu);
+        for &u in &us {
+            let mut row = Vec::with_capacity(nv);
+            for &v in &vs {
+                row.push(eval_nurbs_offset_pt(ns, u, v, distance)?);
+            }
+            grid.push(row);
+        }
+        let deg_u = 3usize.min(nu - 1);
+        let deg_v = 3usize.min(nv - 1);
+        let offset_surf =
+            NurbsSurface::interpolate(&grid, deg_u, deg_v).map_err(BrepError::from)?;
+        let (u_bar, v_bar) = averaged_grid_centripetal_params_local(&grid);
+
+        let mut err_u = vec![0.0_f64; nu - 1];
+        for (iu, eu_slot) in err_u.iter_mut().enumerate() {
+            let u_mid = 0.5 * (us[iu] + us[iu + 1]);
+            let u_off = 0.5 * (u_bar[iu] + u_bar[iu + 1]);
+            for (&v_val, &v_off) in vs.iter().zip(v_bar.iter()) {
+                let p_exact = eval_nurbs_offset_pt(ns, u_mid, v_val, distance)?;
+                let p_approx = offset_surf.eval(u_off, v_off).map_err(BrepError::from)?;
+                let mut err = norm3(sub3(p_exact, p_approx));
+                if err > fit_tol {
+                    err = err.min(local_project_nurbs_err_local(
+                        &offset_surf,
+                        p_exact,
+                        u_off,
+                        v_off,
+                    ));
+                }
+                if err > *eu_slot {
+                    *eu_slot = err;
+                }
+            }
+        }
+
+        let mut err_v = vec![0.0_f64; nv - 1];
+        for (iv, ev_slot) in err_v.iter_mut().enumerate() {
+            let v_mid = 0.5 * (vs[iv] + vs[iv + 1]);
+            let v_off = 0.5 * (v_bar[iv] + v_bar[iv + 1]);
+            for (&u_val, &u_off) in us.iter().zip(u_bar.iter()) {
+                let p_exact = eval_nurbs_offset_pt(ns, u_val, v_mid, distance)?;
+                let p_approx = offset_surf.eval(u_off, v_off).map_err(BrepError::from)?;
+                let mut err = norm3(sub3(p_exact, p_approx));
+                if err > fit_tol {
+                    err = err.min(local_project_nurbs_err_local(
+                        &offset_surf,
+                        p_exact,
+                        u_off,
+                        v_off,
+                    ));
+                }
+                if err > *ev_slot {
+                    *ev_slot = err;
+                }
+            }
+        }
+
+        let max_err = err_u
+            .iter()
+            .chain(err_v.iter())
+            .copied()
+            .fold(0.0_f64, f64::max);
+        if max_err <= fit_tol {
+            return Ok(offset_surf);
+        }
+
+        best_surf = Some(offset_surf);
+        let next_us = refine_axis_params_local(&us, &err_u, fit_tol, MAX_AXIS_SAMPLES);
+        let next_vs = refine_axis_params_local(&vs, &err_v, fit_tol, MAX_AXIS_SAMPLES);
+        if next_us.len() == us.len() && next_vs.len() == vs.len() {
+            break;
+        }
+        us = next_us;
+        vs = next_vs;
+    }
+
+    best_surf.ok_or_else(|| {
+        FeatureError::Kernel(BrepError::DegenerateTopology(
+            "failed to construct adaptive NURBS offset surface".to_string(),
+        ))
+    })
+}
+
+/// Offsets an open surface shell `target` along its face normals by `distance`.
+pub fn kernel_offset_open_shell(
+    target: &KernelSolid,
+    distance: f64,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if !distance.is_finite() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "open shell offset distance must be finite, got {distance}"
+        )));
+    }
+    let face_ids = target.face_ids();
+    if face_ids.is_empty() {
+        return Err(FeatureError::NonManifold(
+            "offset open shell target has no faces".to_string(),
+        ));
+    }
+    if distance == 0.0 {
+        let model = target.model.clone();
+        let ks = KernelSolid::new(model, target.solid)?;
+        ks.validate_open_shell()?;
+        let mut hist = EvolutionHistory::new();
+        enrich_step_history(
+            Some((target, &[])),
+            None,
+            &ks,
+            origin,
+            HistoryRoleKind::Surface,
+            &mut hist,
+        )?;
+        return Ok((ks, hist));
+    }
+
+    if face_ids.len() == 1
+        && let Some(face) = target.model.faces.get(face_ids[0])
+        && let Surface::Nurbs(ref ns) = face.surface
+        && is_full_domain_nurbs_face(&target.model, face, ns)
+    {
+        let signed_dist = if face.sense { distance } else { -distance };
+        let off_ns = offset_nurbs_surface_separable(ns, signed_dist, 1e-4)?;
+        let (ks, mut hist) = build_open_nurbs_face_solid_with_sense(off_ns, face.sense, origin)?;
+        enrich_step_history(
+            Some((target, &[])),
+            None,
+            &ks,
+            origin,
+            HistoryRoleKind::Surface,
+            &mut hist,
+        )?;
+        return Ok((ks, hist));
+    }
+
+    let mut work = BrepModel::new();
+    let (_, tmp_shell) = work.create_solid_shell();
+    let mut built_faces = Vec::with_capacity(face_ids.len());
+    for fid in face_ids {
+        let face = target
+            .model
+            .faces
+            .get(fid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {fid:?}")))?;
+        let signed_dist = if face.sense { distance } else { -distance };
+        let off_surf = face.surface.offset(signed_dist)?;
+        let outer = build_offset_loop_edges(
+            &target.model,
+            &mut work,
+            &face.surface,
+            face.outer_loop,
+            signed_dist,
+        )?;
+        let mut inners = Vec::with_capacity(face.inner_loops.len());
+        for &in_lid in &face.inner_loops {
+            inners.push(build_offset_loop_edges(
+                &target.model,
+                &mut work,
+                &face.surface,
+                in_lid,
+                signed_dist,
+            )?);
+        }
+        let new_fid = work.add_face_with_loops(tmp_shell, off_surf, face.sense, &outer, &inners)?;
+        built_faces.push(new_fid);
+    }
+
+    if built_faces.len() > 1 {
+        let _ = sew_faces(&mut work, &built_faces, &SewConfig::default())?;
+    }
+    let surviving: Vec<FaceId> = built_faces
+        .into_iter()
+        .filter(|fid| work.faces.contains(*fid))
+        .collect();
+    let (ks, mut hist) = pack_faces_into_open_shell_solid(&work, &surviving, origin)?;
+    enrich_step_history(
+        Some((target, &[])),
+        None,
+        &ks,
+        origin,
+        HistoryRoleKind::Surface,
+        &mut hist,
+    )?;
     Ok((ks, hist))
 }
 
@@ -5467,6 +6115,14 @@ fn build_open_nurbs_face_solid(
     surf: NurbsSurface,
     origin: OriginFeature,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    build_open_nurbs_face_solid_with_sense(surf, true, origin)
+}
+
+fn build_open_nurbs_face_solid_with_sense(
+    surf: NurbsSurface,
+    sense: bool,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
     let mut model = BrepModel::new();
     let (solid_id, shell_id) = model.create_solid_shell();
     let (u0, u1) = surf.domain_u();
@@ -5507,7 +6163,7 @@ fn build_open_nurbs_face_solid(
     let _ = model.add_face_with_loops(
         shell_id,
         Surface::Nurbs(surf),
-        true,
+        sense,
         &[
             (
                 e0,
@@ -5552,6 +6208,58 @@ fn build_open_nurbs_face_solid(
     Ok((ks, hist))
 }
 
+fn partition_connected_face_components(src: &BrepModel, face_ids: &[FaceId]) -> Vec<Vec<FaceId>> {
+    let face_set: BTreeSet<FaceId> = face_ids.iter().copied().collect();
+    let mut edge_to_faces: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
+    for &fid in face_ids {
+        let Some(face) = src.faces.get(fid) else {
+            continue;
+        };
+        for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+            let Ok(ces) = src.loop_coedges(lid) else {
+                continue;
+            };
+            for ce_id in ces {
+                if let Some(ce) = src.coedges.get(ce_id) {
+                    edge_to_faces.entry(ce.edge).or_default().push(fid);
+                }
+            }
+        }
+    }
+    let mut adj: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for faces in edge_to_faces.values() {
+        for &fa in faces {
+            for &fb in faces {
+                if fa != fb {
+                    adj.entry(fa).or_default().insert(fb);
+                }
+            }
+        }
+    }
+    let mut visited: BTreeSet<FaceId> = BTreeSet::new();
+    let mut components = Vec::new();
+    for &seed in face_ids {
+        if !face_set.contains(&seed) || !visited.insert(seed) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(seed);
+        while let Some(cur) = queue.pop_front() {
+            comp.push(cur);
+            if let Some(nbs) = adj.get(&cur) {
+                for &nb in nbs {
+                    if visited.insert(nb) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+        components.push(comp);
+    }
+    components
+}
+
 fn pack_faces_into_open_shell_solid(
     src: &BrepModel,
     face_ids: &[FaceId],
@@ -5562,48 +6270,61 @@ fn pack_faces_into_open_shell_solid(
             "surface operation produced zero faces".to_string(),
         ));
     }
+    let components = partition_connected_face_components(src, face_ids);
+    if components.is_empty() {
+        return Err(FeatureError::NonManifold(
+            "surface operation produced zero valid faces".to_string(),
+        ));
+    }
     let mut dst = BrepModel::new();
-    let (solid_id, shell_id) = dst.create_solid_shell();
+    let (solid_id, outer_shell) = dst.create_solid_shell();
     let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
     let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
 
-    for &old_fid in face_ids {
-        let old_face = src
-            .faces
-            .get(old_fid)
-            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {old_fid:?}")))?;
-        let outer_ces = src.loop_coedges(old_face.outer_loop)?;
-        let mut mapped_outer = Vec::with_capacity(outer_ces.len());
-        for ce_id in outer_ces {
-            let ce = src
-                .coedges
-                .get(ce_id)
-                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
-            let new_eid = intern_patch_edge(src, &mut dst, &mut v_map, &mut e_map, ce.edge)?;
-            mapped_outer.push((new_eid, ce.sense, ce.pcurve.clone()));
-        }
-        let mut mapped_inners = Vec::with_capacity(old_face.inner_loops.len());
-        for &in_lid in &old_face.inner_loops {
-            let ces = src.loop_coedges(in_lid)?;
-            let mut inner_vec = Vec::with_capacity(ces.len());
-            for ce_id in ces {
+    for (comp_idx, comp_faces) in components.into_iter().enumerate() {
+        let shell_id = if comp_idx == 0 {
+            outer_shell
+        } else {
+            dst.add_void_shell(solid_id)?
+        };
+        for old_fid in comp_faces {
+            let old_face = src
+                .faces
+                .get(old_fid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {old_fid:?}")))?;
+            let outer_ces = src.loop_coedges(old_face.outer_loop)?;
+            let mut mapped_outer = Vec::with_capacity(outer_ces.len());
+            for ce_id in outer_ces {
                 let ce = src.coedges.get(ce_id).ok_or_else(|| {
                     BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
                 })?;
                 let new_eid = intern_patch_edge(src, &mut dst, &mut v_map, &mut e_map, ce.edge)?;
-                inner_vec.push((new_eid, ce.sense, ce.pcurve.clone()));
+                mapped_outer.push((new_eid, ce.sense, ce.pcurve.clone()));
             }
-            mapped_inners.push(inner_vec);
-        }
-        let new_fid = dst.add_face_with_loops(
-            shell_id,
-            old_face.surface.clone(),
-            old_face.sense,
-            &mapped_outer,
-            &mapped_inners,
-        )?;
-        if let Some(nf) = dst.faces.get_mut(new_fid) {
-            nf.exact_plane = old_face.exact_plane.clone();
+            let mut mapped_inners = Vec::with_capacity(old_face.inner_loops.len());
+            for &in_lid in &old_face.inner_loops {
+                let ces = src.loop_coedges(in_lid)?;
+                let mut inner_vec = Vec::with_capacity(ces.len());
+                for ce_id in ces {
+                    let ce = src.coedges.get(ce_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                    })?;
+                    let new_eid =
+                        intern_patch_edge(src, &mut dst, &mut v_map, &mut e_map, ce.edge)?;
+                    inner_vec.push((new_eid, ce.sense, ce.pcurve.clone()));
+                }
+                mapped_inners.push(inner_vec);
+            }
+            let new_fid = dst.add_face_with_loops(
+                shell_id,
+                old_face.surface.clone(),
+                old_face.sense,
+                &mapped_outer,
+                &mapped_inners,
+            )?;
+            if let Some(nf) = dst.faces.get_mut(new_fid) {
+                nf.exact_plane = old_face.exact_plane.clone();
+            }
         }
     }
 
@@ -5668,6 +6389,228 @@ fn copy_body_faces_into_model(
     Ok(out)
 }
 
+fn dehomogenize_ctrl(c: [f64; 4]) -> [f64; 3] {
+    let w = if c[3].abs() > 1e-14 { c[3] } else { 1.0 };
+    [c[0] / w, c[1] / w, c[2] / w]
+}
+
+fn averaged_section_v_params(compat: &[NurbsCurve]) -> Vec<f64> {
+    let num_sec = compat.len();
+    if num_sec <= 1 {
+        return vec![0.0; num_sec];
+    }
+    let uniform = || -> Vec<f64> {
+        (0..num_sec)
+            .map(|j| (j as f64) / ((num_sec - 1) as f64))
+            .collect()
+    };
+    let num_u = compat[0].num_control_points();
+    let mut v_sum = vec![0.0_f64; num_sec];
+    let mut valid_cols = 0usize;
+    for i in 0..num_u {
+        let mut chord = vec![0.0_f64; num_sec];
+        for j in 1..num_sec {
+            let p_prev = dehomogenize_ctrl(compat[j - 1].control_points()[i]);
+            let p_cur = dehomogenize_ctrl(compat[j].control_points()[i]);
+            let d = norm3(sub3(p_cur, p_prev)).sqrt();
+            chord[j] = chord[j - 1] + d;
+        }
+        let total = chord[num_sec - 1];
+        if total.is_finite() && total > 1e-14 {
+            let ok = chord[1..(num_sec - 1)].iter().all(|&c| {
+                let u = c / total;
+                u.is_finite() && u > 0.0 && u < 1.0
+            });
+            if ok {
+                for (sum, &c) in v_sum[1..(num_sec - 1)]
+                    .iter_mut()
+                    .zip(&chord[1..(num_sec - 1)])
+                {
+                    *sum += c / total;
+                }
+                v_sum[num_sec - 1] += 1.0;
+                valid_cols += 1;
+            }
+        }
+    }
+    if valid_cols == 0 {
+        return uniform();
+    }
+    let mut v_bar = vec![0.0_f64; num_sec];
+    v_bar[num_sec - 1] = 1.0;
+    for (slot, &sum) in v_bar[1..(num_sec - 1)]
+        .iter_mut()
+        .zip(&v_sum[1..(num_sec - 1)])
+    {
+        *slot = sum / (valid_cols as f64);
+    }
+    for pair in v_bar.windows(2) {
+        if pair[1] <= pair[0] + 1e-12 {
+            return uniform();
+        }
+    }
+    v_bar
+}
+
+fn build_g0_piecewise_linear_surface(
+    compat: &[NurbsCurve],
+    v_bar: &[f64],
+) -> Result<NurbsSurface, FeatureError> {
+    let deg_u = compat[0].degree();
+    let knots_u = compat[0].knots().to_vec();
+    let num_u = compat[0].num_control_points();
+    let num_v = compat.len();
+    let mut knots_v = Vec::with_capacity(num_v + 2);
+    knots_v.push(0.0);
+    knots_v.push(0.0);
+    if num_v > 2 {
+        knots_v.extend_from_slice(&v_bar[1..(num_v - 1)]);
+    }
+    knots_v.push(1.0);
+    knots_v.push(1.0);
+    let mut ctrl_pts = Vec::with_capacity(num_u * num_v);
+    for i in 0..num_u {
+        for sec in compat {
+            ctrl_pts.push(sec.control_points()[i]);
+        }
+    }
+    Ok(
+        NurbsSurface::new(deg_u, 1, knots_u, knots_v, num_u, num_v, ctrl_pts)
+            .map_err(BrepError::from)?,
+    )
+}
+
+type BoundaryDerivs4 = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>);
+
+fn estimate_section_boundary_derivs(compat: &[NurbsCurve], v_bar: &[f64]) -> BoundaryDerivs4 {
+    let num_u = compat[0].num_control_points();
+    let num_sec = compat.len();
+    let mut s_d1 = Vec::with_capacity(num_u);
+    let mut e_d1 = Vec::with_capacity(num_u);
+    let mut s_d2 = Vec::with_capacity(num_u);
+    let mut e_d2 = Vec::with_capacity(num_u);
+
+    for i in 0..num_u {
+        let p = |j: usize| dehomogenize_ctrl(compat[j].control_points()[i]);
+        if num_sec <= 2 {
+            let dv = (v_bar[1] - v_bar[0]).max(1e-9);
+            let d1 = scale3(sub3(p(1), p(0)), 1.0 / dv);
+            s_d1.push(d1);
+            e_d1.push(d1);
+            s_d2.push([0.0; 3]);
+            e_d2.push([0.0; 3]);
+        } else {
+            let h0 = (v_bar[1] - v_bar[0]).max(1e-9);
+            let h1 = (v_bar[2] - v_bar[1]).max(1e-9);
+            let sec0 = scale3(sub3(p(1), p(0)), 1.0 / h0);
+            let sec1 = scale3(sub3(p(2), p(1)), 1.0 / h1);
+            let c_start = scale3(sub3(sec1, sec0), 1.0 / (h0 + h1));
+            s_d2.push(scale3(c_start, 2.0));
+            s_d1.push(sub3(sec0, scale3(c_start, h0)));
+
+            let k = num_sec - 1;
+            let ha = (v_bar[k - 1] - v_bar[k - 2]).max(1e-9);
+            let hb = (v_bar[k] - v_bar[k - 1]).max(1e-9);
+            let seca = scale3(sub3(p(k - 1), p(k - 2)), 1.0 / ha);
+            let secb = scale3(sub3(p(k), p(k - 1)), 1.0 / hb);
+            let c_end = scale3(sub3(secb, seca), 1.0 / (ha + hb));
+            e_d2.push(scale3(c_end, 2.0));
+            e_d1.push(add3(secb, scale3(c_end, hb)));
+        }
+    }
+    (s_d1, e_d1, s_d2, e_d2)
+}
+
+fn estimate_section_secant_d1(
+    compat: &[NurbsCurve],
+    v_bar: &[f64],
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let num_u = compat[0].num_control_points();
+    let num_sec = compat.len();
+    let mut s_d1 = Vec::with_capacity(num_u);
+    let mut e_d1 = Vec::with_capacity(num_u);
+    let dv0 = (v_bar[1] - v_bar[0]).max(1e-9);
+    let k = num_sec - 1;
+    let dv1 = (v_bar[k] - v_bar[k - 1]).max(1e-9);
+    for i in 0..num_u {
+        let p = |j: usize| dehomogenize_ctrl(compat[j].control_points()[i]);
+        s_d1.push(scale3(sub3(p(1), p(0)), 1.0 / dv0));
+        e_d1.push(scale3(sub3(p(k), p(k - 1)), 1.0 / dv1));
+    }
+    (s_d1, e_d1)
+}
+
+fn sample_surface_sections_v(
+    surf: &NurbsSurface,
+    n_sections: usize,
+) -> Result<Vec<NurbsCurve>, FeatureError> {
+    let count = n_sections.max(2);
+    let (v0, v1) = surf.domain_v();
+    let mut sections = Vec::with_capacity(count);
+    for k in 0..count {
+        let v = v0 + (v1 - v0) * ((k as f64) / ((count - 1) as f64));
+        sections.push(surf.isocurve_v(v).map_err(BrepError::from)?);
+    }
+    Ok(sections)
+}
+
+fn apply_loft_continuity(
+    compat: &[NurbsCurve],
+    start_condition: NurbsLoftEndCondition,
+    end_condition: NurbsLoftEndCondition,
+    continuity: BoundaryContinuitySpec,
+) -> Result<NurbsSurface, FeatureError> {
+    let v_bar = averaged_section_v_params(compat);
+    let n_u = compat[0].num_control_points();
+    match continuity {
+        BoundaryContinuitySpec::G0 => build_g0_piecewise_linear_surface(compat, &v_bar),
+        _ if compat.len() == 2
+            && start_condition == NurbsLoftEndCondition::Free
+            && end_condition == NurbsLoftEndCondition::Free =>
+        {
+            Ok(NurbsSurface::interpolate_g2(compat, None, None, None, None)
+                .map_err(BrepError::from)?)
+        }
+        BoundaryContinuitySpec::G1 => {
+            let (est_sd1, est_ed1) = estimate_section_secant_d1(compat, &v_bar);
+            let s_d1 = match to_cadr_end_condition(start_condition) {
+                EndCondition::Free => est_sd1,
+                EndCondition::Tangent(d1) | EndCondition::Curvature { d1, .. } => vec![d1; n_u],
+            };
+            let e_d1 = match to_cadr_end_condition(end_condition) {
+                EndCondition::Free => est_ed1,
+                EndCondition::Tangent(d1) | EndCondition::Curvature { d1, .. } => vec![d1; n_u],
+            };
+            Ok(
+                NurbsSurface::interpolate_g2(compat, Some(&s_d1), Some(&e_d1), None, None)
+                    .map_err(BrepError::from)?,
+            )
+        }
+        BoundaryContinuitySpec::G2 => {
+            let (est_sd1, est_ed1, est_sd2, est_ed2) =
+                estimate_section_boundary_derivs(compat, &v_bar);
+            let (s_d1, s_d2) = match to_cadr_end_condition(start_condition) {
+                EndCondition::Free => (est_sd1, est_sd2),
+                EndCondition::Tangent(d1) => (vec![d1; n_u], est_sd2),
+                EndCondition::Curvature { d1, d2 } => (vec![d1; n_u], vec![d2; n_u]),
+            };
+            let (e_d1, e_d2) = match to_cadr_end_condition(end_condition) {
+                EndCondition::Free => (est_ed1, est_ed2),
+                EndCondition::Tangent(d1) => (vec![d1; n_u], est_ed2),
+                EndCondition::Curvature { d1, d2 } => (vec![d1; n_u], vec![d2; n_u]),
+            };
+            Ok(NurbsSurface::interpolate_g2(
+                compat,
+                Some(&s_d1),
+                Some(&e_d1),
+                Some(&s_d2),
+                Some(&e_d2),
+            )
+            .map_err(BrepError::from)?)
+        }
+    }
+}
+
 /// Lofts an open NURBS surface shell through ordered 3D section curves and optional guide rails.
 pub fn kernel_loft_surface(
     spec: &LoftSurfaceSpec,
@@ -5685,31 +6628,45 @@ pub fn kernel_loft_surface(
     }
     let surf = if spec.guides.is_empty() {
         let compat = NurbsCurve::make_compatible(&sections).map_err(BrepError::from)?;
-        let n_u = compat[0].num_control_points();
-        let (s_d1, s_d2) = match to_cadr_end_condition(spec.start_condition) {
-            EndCondition::Free => (None, None),
-            EndCondition::Tangent(d1) => (Some(vec![d1; n_u]), None),
-            EndCondition::Curvature { d1, d2 } => (Some(vec![d1; n_u]), Some(vec![d2; n_u])),
-        };
-        let (e_d1, e_d2) = match to_cadr_end_condition(spec.end_condition) {
-            EndCondition::Free => (None, None),
-            EndCondition::Tangent(d1) => (Some(vec![d1; n_u]), None),
-            EndCondition::Curvature { d1, d2 } => (Some(vec![d1; n_u]), Some(vec![d2; n_u])),
-        };
-        NurbsSurface::interpolate_g2(
+        apply_loft_continuity(
             &compat,
-            s_d1.as_deref(),
-            s_d2.as_deref(),
-            e_d1.as_deref(),
-            e_d2.as_deref(),
-        )
-        .map_err(BrepError::from)?
+            spec.start_condition,
+            spec.end_condition,
+            spec.continuity,
+        )?
     } else {
         let mut guides = Vec::with_capacity(spec.guides.len());
         for guide_pts in &spec.guides {
             guides.push(build_spine_nurbs_curve(guide_pts, false)?);
         }
-        NurbsSurface::gordon_surface(&sections, &guides).map_err(BrepError::from)?
+        let gordon = NurbsSurface::gordon_surface(&sections, &guides).map_err(BrepError::from)?;
+        match spec.continuity {
+            BoundaryContinuitySpec::G0 => {
+                let sampled = sample_surface_sections_v(&gordon, gordon.num_v().clamp(2, 9))?;
+                let compat = NurbsCurve::make_compatible(&sampled).map_err(BrepError::from)?;
+                apply_loft_continuity(
+                    &compat,
+                    NurbsLoftEndCondition::Free,
+                    NurbsLoftEndCondition::Free,
+                    BoundaryContinuitySpec::G0,
+                )?
+            }
+            BoundaryContinuitySpec::G1 => gordon,
+            BoundaryContinuitySpec::G2 => {
+                if gordon.degree_v() >= 5 {
+                    gordon
+                } else {
+                    let sampled = sample_surface_sections_v(&gordon, gordon.num_v().clamp(4, 17))?;
+                    let compat = NurbsCurve::make_compatible(&sampled).map_err(BrepError::from)?;
+                    apply_loft_continuity(
+                        &compat,
+                        NurbsLoftEndCondition::Free,
+                        NurbsLoftEndCondition::Free,
+                        BoundaryContinuitySpec::G2,
+                    )?
+                }
+            }
+        }
     };
     build_open_nurbs_face_solid(surf, origin)
 }
@@ -5721,11 +6678,48 @@ pub fn kernel_sweep_surface(
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
     let profile = build_spine_nurbs_curve(&spec.profile_points, false)?;
     let rail1 = build_spine_nurbs_curve(&spec.rail_points, false)?;
-    let surf = if let Some(ref rail2_pts) = spec.rail2_points {
+    let base_surf = if let Some(ref rail2_pts) = spec.rail2_points {
         let rail2 = build_spine_nurbs_curve(rail2_pts, false)?;
         sweep_nurbs_two_rail_surface(&profile, &rail1, &rail2, spec.tolerance_mm)?
     } else {
         sweep_nurbs_surface(&[(0.0, profile)], &rail1, spec.spine_samples)?
+    };
+    let surf = match spec.continuity {
+        BoundaryContinuitySpec::G0 => {
+            let sampled = sample_surface_sections_v(&base_surf, base_surf.num_v().clamp(2, 9))?;
+            let compat = NurbsCurve::make_compatible(&sampled).map_err(BrepError::from)?;
+            apply_loft_continuity(
+                &compat,
+                NurbsLoftEndCondition::Free,
+                NurbsLoftEndCondition::Free,
+                BoundaryContinuitySpec::G0,
+            )?
+        }
+        BoundaryContinuitySpec::G1 => {
+            if base_surf.degree_v() >= 3 {
+                base_surf
+            } else {
+                let sampled =
+                    sample_surface_sections_v(&base_surf, base_surf.num_v().clamp(4, 17))?;
+                let compat = NurbsCurve::make_compatible(&sampled).map_err(BrepError::from)?;
+                apply_loft_continuity(
+                    &compat,
+                    NurbsLoftEndCondition::Free,
+                    NurbsLoftEndCondition::Free,
+                    BoundaryContinuitySpec::G1,
+                )?
+            }
+        }
+        BoundaryContinuitySpec::G2 => {
+            let sampled = sample_surface_sections_v(&base_surf, base_surf.num_v().clamp(4, 17))?;
+            let compat = NurbsCurve::make_compatible(&sampled).map_err(BrepError::from)?;
+            apply_loft_continuity(
+                &compat,
+                NurbsLoftEndCondition::Free,
+                NurbsLoftEndCondition::Free,
+                BoundaryContinuitySpec::G2,
+            )?
+        }
     };
     build_open_nurbs_face_solid(surf, origin)
 }
@@ -5940,10 +6934,22 @@ pub fn kernel_boundary_surface(
         adjacent_tangents,
     };
     let faces = fill_surface_g2(&mut model, &[], &fill_spec)?;
-    pack_faces_into_open_shell_solid(&model, &faces, origin)
+    let packed_faces = match target {
+        Some(existing) => {
+            let mut combined = existing.face_ids();
+            for fid in faces {
+                if !combined.contains(&fid) {
+                    combined.push(fid);
+                }
+            }
+            combined
+        }
+        None => faces,
+    };
+    pack_faces_into_open_shell_solid(&model, &packed_faces, origin)
 }
 
-/// Mutually trims `target` against `tool` using `trim_mutual_surfaces`.
+/// Mutually trims all faces of `target` against all faces of `tool` using `trim_mutual_surfaces`.
 pub fn kernel_surface_trim(
     target: &KernelSolid,
     tool: &KernelSolid,
@@ -5953,25 +6959,111 @@ pub fn kernel_surface_trim(
     let mut work = BrepModel::new();
     let (_, tmp_shell) = work.create_solid_shell();
     let target_faces = copy_body_faces_into_model(target, &mut work, tmp_shell)?;
-    let tool_faces = copy_body_faces_into_model(tool, &mut work, tmp_shell)?;
-    let face_a = *target_faces.first().ok_or_else(|| {
-        FeatureError::NonManifold("surface_trim target body has no faces".to_string())
-    })?;
-    let face_b = *tool_faces.first().ok_or_else(|| {
-        FeatureError::NonManifold("surface_trim tool body has no faces".to_string())
-    })?;
-    let (mut kept_a, kept_b) = trim_mutual_surfaces(
-        &mut work,
-        face_a,
-        face_b,
-        spec.keep_target_positive,
-        spec.keep_tool_positive,
-        spec.tolerance_mm,
-    )?;
-    if spec.keep_tool {
-        kept_a.extend(kept_b);
+    if target_faces.is_empty() {
+        return Err(FeatureError::NonManifold(
+            "surface_trim target body has no faces".to_string(),
+        ));
     }
-    pack_faces_into_open_shell_solid(&work, &kept_a, origin)
+    let tool_faces = copy_body_faces_into_model(tool, &mut work, tmp_shell)?;
+    if tool_faces.is_empty() {
+        return Err(FeatureError::NonManifold(
+            "surface_trim tool body has no faces".to_string(),
+        ));
+    }
+    let is_no_intersection = |err: &BrepError| -> bool {
+        matches!(
+            err,
+            BrepError::DegenerateTopology(msg) if msg.contains("no 1D intersection curve")
+        )
+    };
+    let mut any_trimmed = false;
+    let mut active_targets = target_faces.clone();
+    for &fb in &tool_faces {
+        let mut next_targets = Vec::with_capacity(active_targets.len());
+        for fa in active_targets {
+            match trim_mutual_surfaces(
+                &mut work,
+                fa,
+                fb,
+                spec.keep_target_positive,
+                spec.keep_tool_positive,
+                spec.tolerance_mm,
+            ) {
+                Ok((kept_a, _kept_b)) => {
+                    any_trimmed = true;
+                    next_targets.extend(kept_a);
+                }
+                Err(ref err) if is_no_intersection(err) => {
+                    next_targets.push(fa);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        active_targets = next_targets;
+    }
+    if spec.keep_tool {
+        let mut active_tools = tool_faces;
+        for &fa in &target_faces {
+            let mut next_tools = Vec::with_capacity(active_tools.len());
+            for fb in active_tools {
+                match trim_mutual_surfaces(
+                    &mut work,
+                    fa,
+                    fb,
+                    spec.keep_target_positive,
+                    spec.keep_tool_positive,
+                    spec.tolerance_mm,
+                ) {
+                    Ok((_kept_a, kept_b)) => {
+                        any_trimmed = true;
+                        next_tools.extend(kept_b);
+                    }
+                    Err(ref err) if is_no_intersection(err) => {
+                        next_tools.push(fb);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            active_tools = next_tools;
+        }
+        active_targets.extend(active_tools);
+    }
+    if !any_trimmed {
+        return Err(FeatureError::NonManifold(
+            "surface_trim found no 1D intersection curve between target and tool faces".to_string(),
+        ));
+    }
+    let final_faces = if active_targets.len() > 1 {
+        let sew_cfg = SewConfig {
+            max_tolerance: spec.tolerance_mm.max(1e-5),
+            ..SewConfig::default()
+        };
+        let sew_rep = sew_faces(&mut work, &active_targets, &sew_cfg)?;
+        let mut sewn = Vec::new();
+        for sh_id in &sew_rep.open_shells {
+            if let Some(sh) = work.shells.get(*sh_id) {
+                sewn.extend_from_slice(&sh.faces);
+            }
+        }
+        for s_id in &sew_rep.solids {
+            if let Some(s) = work.solids.get(*s_id)
+                && let Some(sh) = work.shells.get(s.outer_shell)
+            {
+                sewn.extend_from_slice(&sh.faces);
+            }
+        }
+        if sewn.is_empty() {
+            active_targets
+                .into_iter()
+                .filter(|fid| work.faces.contains(*fid))
+                .collect()
+        } else {
+            sewn
+        }
+    } else {
+        active_targets
+    };
+    pack_faces_into_open_shell_solid(&work, &final_faces, origin)
 }
 
 /// Extends `face_id` on `target` along `spec.side` by `spec.distance_mm`.
@@ -6077,12 +7169,363 @@ pub fn kernel_surface_knit(
     Ok((ks, false, hist))
 }
 
+fn is_non_rational_distinct_quad(ns: &NurbsSurface) -> Result<bool, FeatureError> {
+    if ns
+        .control_points()
+        .iter()
+        .any(|c| (c[3] - 1.0).abs() > 1e-12)
+    {
+        return Ok(false);
+    }
+    let (u0, u1) = ns.domain_u();
+    let (v0, v1) = ns.domain_v();
+    let corners = [
+        ns.eval(u0, v0).map_err(BrepError::from)?,
+        ns.eval(u1, v0).map_err(BrepError::from)?,
+        ns.eval(u1, v1).map_err(BrepError::from)?,
+        ns.eval(u0, v1).map_err(BrepError::from)?,
+    ];
+    for (i, &pi) in corners.iter().enumerate() {
+        for &pj in corners.iter().skip(i + 1) {
+            if norm3(sub3(pi, pj)) <= 1e-4 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn add_oriented_quad_face(
+    model: &mut BrepModel,
+    shell_id: ShellId,
+    surf: NurbsSurface,
+    face_sense: bool,
+    ccw_coedges: &[(EdgeId, bool, Option<Curve2d>); 4],
+) -> Result<FaceId, FeatureError> {
+    if face_sense {
+        Ok(model.add_face_with_loops(shell_id, Surface::Nurbs(surf), true, ccw_coedges, &[])?)
+    } else {
+        let cw: Vec<(EdgeId, bool, Option<Curve2d>)> = ccw_coedges
+            .iter()
+            .rev()
+            .map(|(eid, s, pc)| (*eid, !*s, pc.clone()))
+            .collect();
+        Ok(model.add_face_with_loops(shell_id, Surface::Nurbs(surf), false, &cw, &[])?)
+    }
+}
+
+fn line_pillar_edge(
+    model: &mut BrepModel,
+    v_bot: VertexId,
+    p_bot: [f64; 3],
+    v_top: VertexId,
+    p_top: [f64; 3],
+) -> Option<(EdgeId, f64)> {
+    let seg = sub3(p_top, p_bot);
+    let len = norm3(seg);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let eid = model.add_edge(
+        v_bot,
+        v_top,
+        Curve::Line {
+            origin: p_bot,
+            dir: scale3(seg, 1.0 / len),
+        },
+        (0.0, len),
+    );
+    Some((eid, len))
+}
+
+fn quad_domain_coedges(
+    edges: [EdgeId; 4],
+    u_dom: (f64, f64),
+    v_dom: (f64, f64),
+) -> [(EdgeId, bool, Option<Curve2d>); 4] {
+    let (u0, u1) = u_dom;
+    let (v0, v1) = v_dom;
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    [
+        (
+            edges[0],
+            true,
+            Some(Curve2d::Line {
+                origin: [u0, v0],
+                dir: [du, 0.0],
+            }),
+        ),
+        (
+            edges[1],
+            true,
+            Some(Curve2d::Line {
+                origin: [u1, v0],
+                dir: [0.0, dv],
+            }),
+        ),
+        (
+            edges[2],
+            false,
+            Some(Curve2d::Line {
+                origin: [u0, v1],
+                dir: [du, 0.0],
+            }),
+        ),
+        (
+            edges[3],
+            false,
+            Some(Curve2d::Line {
+                origin: [u0, v0],
+                dir: [0.0, dv],
+            }),
+        ),
+    ]
+}
+
+fn wall_pcurve(dom: (f64, f64), v_const: f64, reversed: bool) -> Curve2d {
+    let (d0, d1) = dom;
+    let span = d1 - d0;
+    if reversed {
+        Curve2d::Line {
+            origin: [d1 / span, v_const],
+            dir: [-1.0 / span, 0.0],
+        }
+    } else {
+        Curve2d::Line {
+            origin: [-d0 / span, v_const],
+            dir: [1.0 / span, 0.0],
+        }
+    }
+}
+
+fn try_thicken_full_domain_nurbs_face(
+    target: &KernelSolid,
+    spec: &ThickenSpec,
+    origin: OriginFeature,
+) -> Result<Option<(KernelSolid, EvolutionHistory)>, FeatureError> {
+    let face_ids = target.face_ids();
+    if face_ids.len() != 1 {
+        return Ok(None);
+    }
+    let Some(face) = target.model.faces.get(face_ids[0]) else {
+        return Ok(None);
+    };
+    let Surface::Nurbs(ref orig_ns) = face.surface else {
+        return Ok(None);
+    };
+    if !is_full_domain_nurbs_face(&target.model, face, orig_ns)
+        || !is_non_rational_distinct_quad(orig_ns)?
+    {
+        return Ok(None);
+    }
+
+    let (d_top, d_bot) = if spec.symmetric {
+        let half = 0.5 * spec.thickness_mm.abs();
+        (half, -half)
+    } else if spec.thickness_mm > 0.0 {
+        (spec.thickness_mm, 0.0)
+    } else {
+        (0.0, spec.thickness_mm)
+    };
+    let signed_top = if face.sense { d_top } else { -d_top };
+    let signed_bot = if face.sense { d_bot } else { -d_bot };
+    let fit_tol = (spec.tolerance_mm * 0.01).clamp(1e-5, 1e-4);
+
+    let top_ns = offset_nurbs_surface_separable(orig_ns, signed_top, fit_tol)?;
+    let bot_ns = offset_nurbs_surface_separable(orig_ns, signed_bot, fit_tol)?;
+    if !is_non_rational_distinct_quad(&top_ns)? || !is_non_rational_distinct_quad(&bot_ns)? {
+        return Ok(None);
+    }
+
+    let (tu0, tu1) = top_ns.domain_u();
+    let (tv0, tv1) = top_ns.domain_v();
+    let (bu0, bu1) = bot_ns.domain_u();
+    let (bv0, bv1) = bot_ns.domain_v();
+    if (tu1 - tu0) <= 1e-12 || (tv1 - tv0) <= 1e-12 || (bu1 - bu0) <= 1e-12 || (bv1 - bv0) <= 1e-12
+    {
+        return Ok(None);
+    }
+
+    let tp = [
+        top_ns.eval(tu0, tv0).map_err(BrepError::from)?,
+        top_ns.eval(tu1, tv0).map_err(BrepError::from)?,
+        top_ns.eval(tu1, tv1).map_err(BrepError::from)?,
+        top_ns.eval(tu0, tv1).map_err(BrepError::from)?,
+    ];
+    let bp = [
+        bot_ns.eval(bu0, bv0).map_err(BrepError::from)?,
+        bot_ns.eval(bu1, bv0).map_err(BrepError::from)?,
+        bot_ns.eval(bu1, bv1).map_err(BrepError::from)?,
+        bot_ns.eval(bu0, bv1).map_err(BrepError::from)?,
+    ];
+
+    let mut model = BrepModel::new();
+    let (solid_id, shell_id) = model.create_solid_shell();
+    let tv = [
+        model.add_vertex(tp[0])?,
+        model.add_vertex(tp[1])?,
+        model.add_vertex(tp[2])?,
+        model.add_vertex(tp[3])?,
+    ];
+    let bv = [
+        model.add_vertex(bp[0])?,
+        model.add_vertex(bp[1])?,
+        model.add_vertex(bp[2])?,
+        model.add_vertex(bp[3])?,
+    ];
+
+    let top_curves = [
+        top_ns.isocurve_v(tv0).map_err(BrepError::from)?,
+        top_ns.isocurve_u(tu1).map_err(BrepError::from)?,
+        top_ns.isocurve_v(tv1).map_err(BrepError::from)?,
+        top_ns.isocurve_u(tu0).map_err(BrepError::from)?,
+    ];
+    let bot_curves = [
+        bot_ns.isocurve_v(bv0).map_err(BrepError::from)?,
+        bot_ns.isocurve_u(bu1).map_err(BrepError::from)?,
+        bot_ns.isocurve_v(bv1).map_err(BrepError::from)?,
+        bot_ns.isocurve_u(bu0).map_err(BrepError::from)?,
+    ];
+
+    let top_doms = [(tu0, tu1), (tv0, tv1), (tu0, tu1), (tv0, tv1)];
+    let bot_doms = [(bu0, bu1), (bv0, bv1), (bu0, bu1), (bv0, bv1)];
+    let top_edges = [
+        model.add_edge(
+            tv[0],
+            tv[1],
+            Curve::Nurbs(top_curves[0].clone()),
+            top_doms[0],
+        ),
+        model.add_edge(
+            tv[1],
+            tv[2],
+            Curve::Nurbs(top_curves[1].clone()),
+            top_doms[1],
+        ),
+        model.add_edge(
+            tv[3],
+            tv[2],
+            Curve::Nurbs(top_curves[2].clone()),
+            top_doms[2],
+        ),
+        model.add_edge(
+            tv[0],
+            tv[3],
+            Curve::Nurbs(top_curves[3].clone()),
+            top_doms[3],
+        ),
+    ];
+    let bot_edges = [
+        model.add_edge(
+            bv[0],
+            bv[1],
+            Curve::Nurbs(bot_curves[0].clone()),
+            bot_doms[0],
+        ),
+        model.add_edge(
+            bv[1],
+            bv[2],
+            Curve::Nurbs(bot_curves[1].clone()),
+            bot_doms[1],
+        ),
+        model.add_edge(
+            bv[3],
+            bv[2],
+            Curve::Nurbs(bot_curves[2].clone()),
+            bot_doms[2],
+        ),
+        model.add_edge(
+            bv[0],
+            bv[3],
+            Curve::Nurbs(bot_curves[3].clone()),
+            bot_doms[3],
+        ),
+    ];
+
+    let mut pillars = Vec::with_capacity(4);
+    for ((&v_bot, &p_bot), (&v_top, &p_top)) in
+        bv.iter().zip(bp.iter()).zip(tv.iter().zip(tp.iter()))
+    {
+        let Some(p) = line_pillar_edge(&mut model, v_bot, p_bot, v_top, p_top) else {
+            return Ok(None);
+        };
+        pillars.push(p);
+    }
+
+    let out_sense = face.sense;
+    let top_coedges = quad_domain_coedges(top_edges, (tu0, tu1), (tv0, tv1));
+    let bot_coedges = quad_domain_coedges(bot_edges, (bu0, bu1), (bv0, bv1));
+    let _ = add_oriented_quad_face(&mut model, shell_id, top_ns, out_sense, &top_coedges)?;
+    let _ = add_oriented_quad_face(&mut model, shell_id, bot_ns, !out_sense, &bot_coedges)?;
+
+    for (k, &rev) in [false, false, true, true].iter().enumerate() {
+        let (bc, tc) = if rev {
+            (bot_curves[k].reverse(), top_curves[k].reverse())
+        } else {
+            (bot_curves[k].clone(), top_curves[k].clone())
+        };
+        let wall_surf = NurbsSurface::interpolate_g2(&[bc, tc], None, None, None, None)
+            .map_err(BrepError::from)?;
+        let (pe_start, plen_start) = pillars[k];
+        let (pe_end, plen_end) = pillars[(k + 1) % 4];
+        let wall_coedges = [
+            (bot_edges[k], !rev, Some(wall_pcurve(bot_doms[k], 0.0, rev))),
+            (
+                pe_end,
+                true,
+                Some(Curve2d::Line {
+                    origin: [1.0, 0.0],
+                    dir: [0.0, 1.0 / plen_end],
+                }),
+            ),
+            (top_edges[k], rev, Some(wall_pcurve(top_doms[k], 1.0, rev))),
+            (
+                pe_start,
+                false,
+                Some(Curve2d::Line {
+                    origin: [0.0, 0.0],
+                    dir: [0.0, 1.0 / plen_start],
+                }),
+            ),
+        ];
+        let _ = add_oriented_quad_face(&mut model, shell_id, wall_surf, out_sense, &wall_coedges)?;
+    }
+
+    let ks = KernelSolid::new(model, solid_id)?;
+    if ks.validate().is_err() {
+        return Ok(None);
+    }
+    let mut hist = EvolutionHistory::new();
+    enrich_step_history(None, None, &ks, origin, HistoryRoleKind::Shell, &mut hist)?;
+    Ok(Some((ks, hist)))
+}
+
 /// Thickens an open surface shell into a validated watertight closed solid.
 pub fn kernel_thicken(
     target: &KernelSolid,
     spec: &ThickenSpec,
     origin: OriginFeature,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if !spec.thickness_mm.is_finite() || spec.thickness_mm.abs() <= 1e-12 {
+        return Err(FeatureError::Kernel(BrepError::DegenerateTopology(
+            format!(
+                "thicken thickness_mm must be finite and non-zero, got {}",
+                spec.thickness_mm
+            ),
+        )));
+    }
+    if !spec.tolerance_mm.is_finite() || spec.tolerance_mm <= 0.0 {
+        return Err(FeatureError::Kernel(BrepError::DegenerateTopology(
+            format!(
+                "thicken tolerance_mm must be finite and positive, got {}",
+                spec.tolerance_mm
+            ),
+        )));
+    }
+    if let Some(res) = try_thicken_full_domain_nurbs_face(target, spec, origin)? {
+        return Ok(res);
+    }
     let shell_faces = target.face_ids();
     if shell_faces.is_empty() {
         return Err(FeatureError::NonManifold(

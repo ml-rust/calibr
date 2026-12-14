@@ -100,6 +100,8 @@ fn kernel_boundary_surface_populates_neighbor_tangent_constraints_and_fills_smoo
     let spec = BoundarySurfaceSpec {
         body: BodyId(1),
         boundary_curves: boundary_curves.clone(),
+        boundary_sketches: Vec::new(),
+        boundary_edges: Vec::new(),
         tolerance_mm: 1e-3,
         continuity: BoundaryContinuitySpec::G2,
     };
@@ -136,22 +138,30 @@ fn kernel_boundary_surface_populates_neighbor_tangent_constraints_and_fills_smoo
             .all(|c| c.continuity == BoundaryContinuity::G1)
     );
 
-    // 3. Verify kernel_boundary_surface with target succeeds and matches sphere normals <= 0.1 deg.
+    // 3. Verify kernel_boundary_surface preserves existing 5 sphere faces + adds 5 NURBS fill faces
+    //    matching sphere normals <= 0.1 deg.
     let (filled, _hist) = kernel_boundary_surface(Some(&target), &spec, OriginFeature::new(10, 0))?;
     filled.validate_open_shell()?;
     let fill_fids = filled.face_ids();
-    assert_eq!(fill_fids.len(), 5);
+    assert_eq!(fill_fids.len(), 10);
 
+    let mut sphere_count = 0usize;
+    let mut nurbs_count = 0usize;
     let mut max_angle_deg = 0.0_f64;
     for fid in fill_fids {
         let face = filled
             .model
             .faces
             .get(fid)
-            .ok_or("missing filled face in kernel_boundary_surface result")?;
+            .ok_or("missing face in kernel_boundary_surface result")?;
         let Surface::Nurbs(ref ns) = face.surface else {
-            return Err("expected NURBS fill face".into());
+            if matches!(face.surface, Surface::Sphere { .. }) {
+                sphere_count += 1;
+                continue;
+            }
+            return Err("expected NURBS fill or preserved Sphere face".into());
         };
+        nurbs_count += 1;
         let (u0, u1) = ns.domain_u();
         let (v0, _) = ns.domain_v();
         for k in 0..=16 {
@@ -167,6 +177,8 @@ fn kernel_boundary_surface_populates_neighbor_tangent_constraints_and_fills_smoo
             }
         }
     }
+    assert_eq!(sphere_count, 5);
+    assert_eq!(nurbs_count, 5);
     assert!(
         max_angle_deg <= 0.1,
         "boundary_surface G2 fill max normal angle error {max_angle_deg:.4} deg > 0.1 deg"
@@ -582,5 +594,416 @@ fn is_edge_concave_classifies_box_and_inner_corner_edges() -> Result<(), Box<dyn
         }
     }
     assert_eq!(boss_concave, 4);
+    Ok(())
+}
+
+#[test]
+fn kernel_surface_trim_multi_face_target_and_tool_preserves_trimmed_shells()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Build a 2-face target open shell on z = 0 covering x in [-10, 10], y in [-10, 10].
+    let (t_left, _) = kernel_loft_surface(
+        &LoftSurfaceSpec {
+            body: BodyId(1),
+            sections: vec![
+                vec![[-10.0, -10.0, 0.0], [0.0, -10.0, 0.0]],
+                vec![[-10.0, 10.0, 0.0], [0.0, 10.0, 0.0]],
+            ],
+            section_sketches: Vec::new(),
+            section_edges: Vec::new(),
+            start_condition: NurbsLoftEndCondition::Free,
+            end_condition: NurbsLoftEndCondition::Free,
+            guides: Vec::new(),
+            guide_sketches: Vec::new(),
+            guide_edges: Vec::new(),
+            continuity: BoundaryContinuitySpec::default(),
+        },
+        OriginFeature::new(1, 0),
+    )?;
+    let (t_right, _) = kernel_loft_surface(
+        &LoftSurfaceSpec {
+            body: BodyId(1),
+            sections: vec![
+                vec![[0.0, -10.0, 0.0], [10.0, -10.0, 0.0]],
+                vec![[0.0, 10.0, 0.0], [10.0, 10.0, 0.0]],
+            ],
+            section_sketches: Vec::new(),
+            section_edges: Vec::new(),
+            start_condition: NurbsLoftEndCondition::Free,
+            end_condition: NurbsLoftEndCondition::Free,
+            guides: Vec::new(),
+            guide_sketches: Vec::new(),
+            guide_edges: Vec::new(),
+            continuity: BoundaryContinuitySpec::default(),
+        },
+        OriginFeature::new(2, 0),
+    )?;
+    let (target_2face, _, _) = kernel_surface_knit(
+        &[&t_left, &t_right],
+        &SurfaceKnitSpec {
+            body: BodyId(1),
+            source_bodies: vec![BodyId(1)],
+            tolerance_mm: 0.01,
+            fill_holes: false,
+            consume_sources: true,
+        },
+        OriginFeature::new(3, 0),
+    )?;
+    assert_eq!(target_2face.face_ids().len(), 2);
+
+    // Build a 2-face intersecting tool open shell on y = 0 covering x in [-10, 10], z in [-5, 5]
+    // with +Y surface normal (`du = +X`, `dv = -Z` -> `du x dv = +Y`).
+    let (tool_left, _) = kernel_loft_surface(
+        &LoftSurfaceSpec {
+            body: BodyId(2),
+            sections: vec![
+                vec![[-10.0, 0.0, 5.0], [0.0, 0.0, 5.0]],
+                vec![[-10.0, 0.0, -5.0], [0.0, 0.0, -5.0]],
+            ],
+            section_sketches: Vec::new(),
+            section_edges: Vec::new(),
+            start_condition: NurbsLoftEndCondition::Free,
+            end_condition: NurbsLoftEndCondition::Free,
+            guides: Vec::new(),
+            guide_sketches: Vec::new(),
+            guide_edges: Vec::new(),
+            continuity: BoundaryContinuitySpec::default(),
+        },
+        OriginFeature::new(4, 0),
+    )?;
+    let (tool_right, _) = kernel_loft_surface(
+        &LoftSurfaceSpec {
+            body: BodyId(2),
+            sections: vec![
+                vec![[0.0, 0.0, 5.0], [10.0, 0.0, 5.0]],
+                vec![[0.0, 0.0, -5.0], [10.0, 0.0, -5.0]],
+            ],
+            section_sketches: Vec::new(),
+            section_edges: Vec::new(),
+            start_condition: NurbsLoftEndCondition::Free,
+            end_condition: NurbsLoftEndCondition::Free,
+            guides: Vec::new(),
+            guide_sketches: Vec::new(),
+            guide_edges: Vec::new(),
+            continuity: BoundaryContinuitySpec::default(),
+        },
+        OriginFeature::new(5, 0),
+    )?;
+    let (tool_2face, _, _) = kernel_surface_knit(
+        &[&tool_left, &tool_right],
+        &SurfaceKnitSpec {
+            body: BodyId(2),
+            source_bodies: vec![BodyId(2)],
+            tolerance_mm: 0.01,
+            fill_holes: false,
+            consume_sources: true,
+        },
+        OriginFeature::new(6, 0),
+    )?;
+    assert_eq!(tool_2face.face_ids().len(), 2);
+
+    let (trimmed, _) = kernel_surface_trim(
+        &target_2face,
+        &tool_2face,
+        &SurfaceTrimSpec {
+            target_body: BodyId(1),
+            tool_body: BodyId(2),
+            keep_target_positive: true,
+            keep_tool_positive: true,
+            keep_tool: true,
+            consume_tool: true,
+            tolerance_mm: 0.01,
+        },
+        OriginFeature::new(7, 0),
+    )?;
+    trimmed.validate_open_shell()?;
+    assert_eq!(
+        trimmed.face_ids().len(),
+        4,
+        "expected both target faces (trimmed to y>=0) and both tool faces (trimmed to z>=0)"
+    );
+    let solid_rec = trimmed
+        .model
+        .solids
+        .get(trimmed.solid)
+        .ok_or("missing trimmed solid")?;
+    for sh_id in
+        std::iter::once(solid_rec.outer_shell).chain(solid_rec.inner_shells.iter().copied())
+    {
+        let sh = trimmed
+            .model
+            .shells
+            .get(sh_id)
+            .ok_or("missing trimmed shell")?;
+        assert!(!sh.faces.is_empty());
+        assert_eq!(
+            partition_connected_face_components(&trimmed.model, &sh.faces).len(),
+            1,
+            "trimmed shell {sh_id:?} must be edge-connected"
+        );
+    }
+
+    let verts = trimmed.vertex_ids();
+    assert!(!verts.is_empty());
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for vid in verts {
+        let p = trimmed
+            .model
+            .vertices
+            .get(vid)
+            .ok_or("missing vertex in trimmed open shell")?
+            .point;
+        assert!(
+            p[1] >= -1e-4 || p[2] >= -1e-4,
+            "unexpected vertex outside trimmed positive region: {p:?}"
+        );
+        max_y = max_y.max(p[1]);
+        max_z = max_z.max(p[2]);
+    }
+    for eid in trimmed.edge_ids() {
+        let edge = trimmed
+            .model
+            .edges
+            .get(eid)
+            .ok_or("missing edge in trimmed open shell")?;
+        let (t0, t1) = edge.t_range;
+        for step in 0..=4 {
+            let t = t0 + (t1 - t0) * ((step as f64) / 4.0);
+            let p = edge.curve.try_eval(t)?;
+            assert!(
+                p[1] >= -1e-4 || p[2] >= -1e-4,
+                "unexpected edge point outside trimmed positive region: {p:?}"
+            );
+        }
+    }
+    assert!(max_y > 5.0, "expected trimmed target to extend to y > 5");
+    assert!(max_z > 2.5, "expected trimmed tool to extend to z > 2.5");
+    Ok(())
+}
+
+#[test]
+fn kernel_loft_surface_continuity_g0_g1_g2_produce_distinct_valid_geometry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sections = vec![
+        vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        vec![[0.0, 5.0, 4.0], [5.0, 5.0, 4.0], [10.0, 5.0, 4.0]],
+        vec![[0.0, 10.0, 0.0], [5.0, 10.0, 0.0], [10.0, 10.0, 0.0]],
+    ];
+    let mut surfaces = Vec::new();
+    for (idx, cont) in [
+        BoundaryContinuitySpec::G0,
+        BoundaryContinuitySpec::G1,
+        BoundaryContinuitySpec::G2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ks, _) = kernel_loft_surface(
+            &LoftSurfaceSpec {
+                body: BodyId(1),
+                sections: sections.clone(),
+                section_sketches: Vec::new(),
+                section_edges: Vec::new(),
+                start_condition: NurbsLoftEndCondition::Free,
+                end_condition: NurbsLoftEndCondition::Free,
+                guides: Vec::new(),
+                guide_sketches: Vec::new(),
+                guide_edges: Vec::new(),
+                continuity: cont,
+            },
+            OriginFeature::new(10 + idx as u64, 0),
+        )?;
+        ks.validate_open_shell()?;
+        let fid = ks.face_ids()[0];
+        let face = ks.model.faces.get(fid).ok_or("missing loft face")?;
+        let Surface::Nurbs(ref ns) = face.surface else {
+            return Err("expected NURBS loft face".into());
+        };
+        let (u0, u1) = ns.domain_u();
+        let (v0, v1) = ns.domain_v();
+        let p_q = ns.eval(0.5 * (u0 + u1), v0 + 0.25 * (v1 - v0))?;
+        surfaces.push((ns.degree_v(), p_q[2]));
+    }
+    assert_eq!(surfaces[0].0, 1, "G0 loft must have degree_v == 1");
+    assert_eq!(surfaces[1].0, 3, "G1 loft must have degree_v == 3");
+    assert_eq!(surfaces[2].0, 5, "G2 loft must have degree_v == 5");
+    assert!(
+        (surfaces[0].1 - surfaces[1].1).abs() > 1e-3,
+        "expected G0 and G1 loft quarter-span Z to differ: {} vs {}",
+        surfaces[0].1,
+        surfaces[1].1
+    );
+    assert!(
+        (surfaces[1].1 - surfaces[2].1).abs() > 1e-4,
+        "expected G1 and G2 loft quarter-span Z to differ: {} vs {}",
+        surfaces[1].1,
+        surfaces[2].1
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_sweep_surface_continuity_g0_g1_g2_produce_distinct_valid_geometry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let profile = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 4.0], [0.0, 0.0, 8.0]];
+    let rail = vec![
+        [0.0, 0.0, 0.0],
+        [5.0, 4.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [15.0, -4.0, 0.0],
+        [20.0, 0.0, 0.0],
+    ];
+    let mut results = Vec::new();
+    for (idx, cont) in [
+        BoundaryContinuitySpec::G0,
+        BoundaryContinuitySpec::G1,
+        BoundaryContinuitySpec::G2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ks, _) = kernel_sweep_surface(
+            &SweepSurfaceSpec {
+                body: BodyId(1),
+                profile_points: profile.clone(),
+                profile_sketch: None,
+                profile_edge: None,
+                rail_points: rail.clone(),
+                rail_sketch: None,
+                rail_edge: None,
+                rail2_points: None,
+                rail2_sketch: None,
+                rail2_edge: None,
+                spine_samples: 0,
+                tolerance_mm: 1e-2,
+                continuity: cont,
+            },
+            OriginFeature::new(20 + idx as u64, 0),
+        )?;
+        ks.validate_open_shell()?;
+        let fid = ks.face_ids()[0];
+        let face = ks.model.faces.get(fid).ok_or("missing sweep face")?;
+        let Surface::Nurbs(ref ns) = face.surface else {
+            return Err("expected NURBS sweep face".into());
+        };
+        let (u0, u1) = ns.domain_u();
+        let (v0, v1) = ns.domain_v();
+        let p_mid = ns.eval(0.5 * (u0 + u1), v0 + 0.37 * (v1 - v0))?;
+        results.push((ns.degree_v(), p_mid));
+    }
+    assert_eq!(results[0].0, 1, "G0 sweep must have degree_v == 1");
+    assert_eq!(results[1].0, 3, "G1 sweep must have degree_v == 3");
+    assert_eq!(results[2].0, 5, "G2 sweep must have degree_v == 5");
+    assert!(
+        norm3(sub3(results[0].1, results[1].1)) > 1e-4,
+        "expected G0 and G1 sweep geometry to differ"
+    );
+    assert!(
+        norm3(sub3(results[1].1, results[2].1)) > 1e-6,
+        "expected G1 and G2 sweep geometry to differ"
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_offset_solid_supports_open_surface_shell() -> Result<(), Box<dyn std::error::Error>> {
+    let (open_sheet, _) = kernel_loft_surface(
+        &LoftSurfaceSpec {
+            body: BodyId(1),
+            sections: vec![
+                vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+                vec![[0.0, 8.0, 0.0], [10.0, 8.0, 0.0]],
+            ],
+            section_sketches: Vec::new(),
+            section_edges: Vec::new(),
+            start_condition: NurbsLoftEndCondition::Free,
+            end_condition: NurbsLoftEndCondition::Free,
+            guides: Vec::new(),
+            guide_sketches: Vec::new(),
+            guide_edges: Vec::new(),
+            continuity: BoundaryContinuitySpec::G2,
+        },
+        OriginFeature::new(30, 0),
+    )?;
+    open_sheet.validate_open_shell()?;
+    let (offset_sheet, _) = kernel_offset_solid(&open_sheet, 2.0)?;
+    offset_sheet.validate_open_shell()?;
+    let (thick, _) = kernel_thicken(
+        &offset_sheet,
+        &ThickenSpec {
+            body: BodyId(1),
+            thickness_mm: 3.0,
+            symmetric: false,
+            tolerance_mm: 1e-2,
+        },
+        OriginFeature::new(31, 0),
+    )?;
+    thick.validate()?;
+    let props = thick.mass_properties(1.0)?;
+    assert!((props.volume - 240.0).abs() < 1e-2);
+    Ok(())
+}
+
+#[test]
+fn kernel_thicken_curved_loft_after_knit_completes_valid_solid()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (loft, _) = kernel_loft_surface(
+        &LoftSurfaceSpec {
+            body: BodyId(1),
+            sections: vec![
+                vec![
+                    [0.0, 0.0, 0.0],
+                    [10.0, 0.0, 0.0],
+                    [20.0, 0.0, 0.0],
+                    [22.5, 5.0, 0.0],
+                    [25.0, 10.0, 0.0],
+                ],
+                vec![
+                    [0.0, 0.0, 20.0],
+                    [10.0, 0.0, 20.0],
+                    [20.0, 0.0, 20.0],
+                    [22.5, 5.0, 20.0],
+                    [25.0, 10.0, 20.0],
+                ],
+            ],
+            section_sketches: Vec::new(),
+            section_edges: Vec::new(),
+            start_condition: NurbsLoftEndCondition::Free,
+            end_condition: NurbsLoftEndCondition::Free,
+            guides: Vec::new(),
+            guide_sketches: Vec::new(),
+            guide_edges: Vec::new(),
+            continuity: BoundaryContinuitySpec::G2,
+        },
+        OriginFeature::new(32, 0),
+    )?;
+    let (knitted, is_closed, _) = kernel_surface_knit(
+        &[&loft],
+        &SurfaceKnitSpec {
+            body: BodyId(1),
+            source_bodies: vec![BodyId(1)],
+            tolerance_mm: 0.05,
+            fill_holes: false,
+            consume_sources: true,
+        },
+        OriginFeature::new(33, 0),
+    )?;
+    assert!(!is_closed);
+    knitted.validate_open_shell()?;
+
+    let (thick, _) = kernel_thicken(
+        &knitted,
+        &ThickenSpec {
+            body: BodyId(1),
+            thickness_mm: 2.0,
+            symmetric: false,
+            tolerance_mm: 1e-2,
+        },
+        OriginFeature::new(34, 0),
+    )?;
+    thick.validate()?;
+    assert_eq!(thick.topology_counts(), (8, 12, 6));
+    let props = thick.mass_properties(1.0)?;
+    assert!(props.volume > 800.0 && props.volume < 2000.0);
     Ok(())
 }

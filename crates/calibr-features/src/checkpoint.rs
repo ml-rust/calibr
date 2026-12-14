@@ -20,7 +20,7 @@ use crate::evaluator::{
     DatumAxis, DatumPlane, DatumPoint, EvalOutput, TappedHoleMetadata, UpdatedBody,
 };
 use crate::kernel::KernelSolid;
-use crate::sheet_metal::SheetMetalModel;
+use crate::sheet_metal::{ChainedSheetMetalPart, ContourFlangeSpec, SheetMetalModel};
 use crate::spec::{BodyRole, FeatureOp, ProfileSource};
 
 /// Computes a deterministic BLAKE3 hash over a resolved [`FeatureOp`] and any referenced sketch.
@@ -62,6 +62,35 @@ pub(crate) fn hash_feature_op(
         }
         FeatureOp::NurbsLoft(lf) => {
             for name in &lf.section_sketches {
+                referenced_sketches.insert(name.clone());
+            }
+        }
+        FeatureOp::LoftSurface(ls) => {
+            for name in &ls.section_sketches {
+                referenced_sketches.insert(name.clone());
+            }
+            for name in &ls.guide_sketches {
+                referenced_sketches.insert(name.clone());
+            }
+        }
+        FeatureOp::SweepSurface(ss) => {
+            if let Some(name) = &ss.profile_sketch {
+                referenced_sketches.insert(name.clone());
+            }
+            if let Some(name) = &ss.rail_sketch {
+                referenced_sketches.insert(name.clone());
+            }
+            if let Some(name) = &ss.rail2_sketch {
+                referenced_sketches.insert(name.clone());
+            }
+        }
+        FeatureOp::BoundarySurface(bs) => {
+            for name in &bs.boundary_sketches {
+                referenced_sketches.insert(name.clone());
+            }
+        }
+        FeatureOp::SheetContourFlange(sc) => {
+            if let Some(name) = &sc.profile_sketch {
                 referenced_sketches.insert(name.clone());
             }
         }
@@ -135,6 +164,8 @@ pub(crate) fn encode_eval_output(output: &EvalOutput) -> Result<Vec<u8>, Feature
         emitted_datum_axis: output.emitted_datum_axis.clone(),
         emitted_datum_point: output.emitted_datum_point.clone(),
         updated_sheet_model: output.updated_sheet_model.clone(),
+        updated_chained_sheet: output.updated_chained_sheet.clone(),
+        updated_contour_sheet: output.updated_contour_sheet.clone(),
         emitted_tapped_hole: output.emitted_tapped_hole.clone(),
     };
 
@@ -180,6 +211,8 @@ pub(crate) fn decode_eval_output(bytes: &[u8]) -> Result<EvalOutput, FeatureErro
         emitted_datum_axis: dto.emitted_datum_axis,
         emitted_datum_point: dto.emitted_datum_point,
         updated_sheet_model: dto.updated_sheet_model,
+        updated_chained_sheet: dto.updated_chained_sheet,
+        updated_contour_sheet: dto.updated_contour_sheet,
         emitted_tapped_hole: dto.emitted_tapped_hole,
     })
 }
@@ -208,6 +241,10 @@ struct CachedEvalOutput {
     emitted_datum_axis: Option<DatumAxis>,
     emitted_datum_point: Option<DatumPoint>,
     updated_sheet_model: Option<(BodyId, SheetMetalModel)>,
+    #[serde(default)]
+    updated_chained_sheet: Option<(BodyId, ChainedSheetMetalPart)>,
+    #[serde(default)]
+    updated_contour_sheet: Option<(BodyId, ContourFlangeSpec)>,
     #[serde(default)]
     emitted_tapped_hole: Option<(BodyId, TappedHoleMetadata)>,
 }

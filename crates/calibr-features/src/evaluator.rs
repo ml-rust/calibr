@@ -28,19 +28,21 @@ use crate::kernel::{
     kernel_boundary_surface, kernel_chamfer, kernel_combine_mass, kernel_cone, kernel_draft,
     kernel_extrude, kernel_extrude_drafted, kernel_far_side_seat, kernel_fillet,
     kernel_helix_thread, kernel_hole, kernel_loft_surface, kernel_nurbs_loft, kernel_nurbs_sweep,
-    kernel_offset_solid, kernel_prism, kernel_revolve, kernel_rib, kernel_sew_flush_solids,
-    kernel_shell, kernel_sphere, kernel_surface_extend, kernel_surface_knit, kernel_surface_trim,
-    kernel_sweep_profile_chain_solid, kernel_sweep_surface, kernel_teardrop_hole, kernel_text3d,
-    kernel_thicken, kernel_torus, kernel_variable_fillet, kernel_wedge, make_thin_wall_profile,
-    profile2d_to_nurbs_section, propagate_tangent_chain, shift_profile_along_normal,
-    transform_solid,
+    kernel_offset_open_shell, kernel_offset_solid, kernel_prism, kernel_revolve, kernel_rib,
+    kernel_sew_flush_solids, kernel_shell, kernel_sphere, kernel_surface_extend,
+    kernel_surface_knit, kernel_surface_trim, kernel_sweep_profile_chain_solid,
+    kernel_sweep_surface, kernel_teardrop_hole, kernel_text3d, kernel_thicken, kernel_torus,
+    kernel_variable_fillet, kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section,
+    propagate_tangent_chain, shift_profile_along_normal, transform_solid,
 };
 use crate::pattern::{
     PatternResult, eval_circular_pattern_with_skips, eval_linear_pattern_grid, eval_mirror_feature,
 };
 use crate::sheet_metal::{
-    FlangeSpec, FlatPattern, HemSpec, JogSpec, SheetMetalModel, SheetMetalPart,
-    build_sheet_metal_model_solid, unfold_sheet_metal_model,
+    ChainedFlangeSpec, ChainedSheetMetalPart, ContourFlangeSpec, FlangeEdge, FlangeSpec,
+    FlatPattern, HemSpec, JogSpec, SheetMetalModel, SheetMetalPart,
+    build_chained_sheet_metal_solid, build_contour_flange_solid, build_sheet_metal_model_solid,
+    unfold_chained_sheet_metal, unfold_contour_flange, unfold_sheet_metal_model,
 };
 use crate::spec::{
     AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, BoundarySurfaceSpec, ChamferMode,
@@ -49,9 +51,10 @@ use crate::spec::{
     ExtrudeEndCondition, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp,
     GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, LoftSurfaceSpec, MirrorOp,
     NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
-    RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec,
-    ShellSpec, SketchPlaneSpec, SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec,
-    SweepSurfaceSpec, ThickenSpec, VariableFilletSpec, VertexSelector, parse_feature_op,
+    RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetChainedFlangeSpec, SheetContourFlangeSpec,
+    SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec, ShellSpec, SketchPlaneSpec, SurfaceExtendSpec,
+    SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec, ThickenSpec, VariableFilletSpec,
+    VertexSelector, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -448,6 +451,8 @@ pub(crate) struct EvalOutput {
     pub(crate) emitted_datum_axis: Option<DatumAxis>,
     pub(crate) emitted_datum_point: Option<DatumPoint>,
     pub(crate) updated_sheet_model: Option<(BodyId, SheetMetalModel)>,
+    pub(crate) updated_chained_sheet: Option<(BodyId, ChainedSheetMetalPart)>,
+    pub(crate) updated_contour_sheet: Option<(BodyId, ContourFlangeSpec)>,
     pub(crate) emitted_tapped_hole: Option<(BodyId, TappedHoleMetadata)>,
 }
 
@@ -462,6 +467,8 @@ impl EvalOutput {
             emitted_datum_axis: None,
             emitted_datum_point: None,
             updated_sheet_model: None,
+            updated_chained_sheet: None,
+            updated_contour_sheet: None,
             emitted_tapped_hole: None,
         }
     }
@@ -605,12 +612,30 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
         FeatureOp::NurbsSweep(sw) => touch.touch_target(sw.target),
         FeatureOp::NurbsLoft(lf) => touch.touch_target(lf.target),
         FeatureOp::LoftSurface(ls) => {
+            for (bid, _) in &ls.section_edges {
+                touch.reads.insert(*bid);
+            }
+            for (bid, _) in &ls.guide_edges {
+                touch.reads.insert(*bid);
+            }
             touch.writes.insert(ls.body);
         }
         FeatureOp::SweepSurface(ss) => {
+            if let Some((bid, _)) = &ss.profile_edge {
+                touch.reads.insert(*bid);
+            }
+            if let Some((bid, _)) = &ss.rail_edge {
+                touch.reads.insert(*bid);
+            }
+            if let Some((bid, _)) = &ss.rail2_edge {
+                touch.reads.insert(*bid);
+            }
             touch.writes.insert(ss.body);
         }
         FeatureOp::BoundarySurface(bs) => {
+            for (bid, _) in &bs.boundary_edges {
+                touch.reads.insert(*bid);
+            }
             touch.reads.insert(bs.body);
             touch.writes.insert(bs.body);
         }
@@ -657,6 +682,15 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
         FeatureOp::SheetJog(sj) => {
             touch.reads.insert(sj.target_body);
             touch.writes.insert(sj.target_body);
+            touch.global_alloc = true;
+        }
+        FeatureOp::SheetContourFlange(sc) => {
+            touch.writes.insert(sc.body);
+            touch.global_alloc = true;
+        }
+        FeatureOp::SheetChainedFlange(scf) => {
+            touch.reads.insert(scf.target_body);
+            touch.writes.insert(scf.target_body);
             touch.global_alloc = true;
         }
         FeatureOp::Boolean(b) => {
@@ -723,6 +757,8 @@ struct DagEvalState {
     body_names: BTreeMap<BodyId, String>,
     datums: DatumRegistry,
     sheet_models: BTreeMap<BodyId, SheetMetalModel>,
+    chained_sheets: BTreeMap<BodyId, ChainedSheetMetalPart>,
+    contour_sheets: BTreeMap<BodyId, ContourFlangeSpec>,
     tapped_holes: BTreeMap<BodyId, Vec<TappedHoleMetadata>>,
 }
 
@@ -733,6 +769,7 @@ struct WaveEvalCtx<'a> {
     sketches: &'a BTreeMap<String, Sketch2d>,
     datums: &'a DatumRegistry,
     sheet_models: &'a BTreeMap<BodyId, SheetMetalModel>,
+    chained_sheets: &'a BTreeMap<BodyId, ChainedSheetMetalPart>,
     parallel: bool,
 }
 
@@ -758,6 +795,8 @@ fn evaluate_dag_waves(
     let mut feature_histories: BTreeMap<FeatureId, Vec<EvolutionHistory>> = BTreeMap::new();
     let mut datums = DatumRegistry::default();
     let mut sheet_models: BTreeMap<BodyId, SheetMetalModel> = BTreeMap::new();
+    let mut chained_sheets: BTreeMap<BodyId, ChainedSheetMetalPart> = BTreeMap::new();
+    let mut contour_sheets: BTreeMap<BodyId, ContourFlangeSpec> = BTreeMap::new();
     let mut tapped_holes: BTreeMap<BodyId, Vec<TappedHoleMetadata>> = BTreeMap::new();
     let mut feature_keys: BTreeMap<FeatureId, ContentHash> = BTreeMap::new();
     let mut body_keys: BTreeMap<BodyId, ContentHash> = BTreeMap::new();
@@ -876,6 +915,7 @@ fn evaluate_dag_waves(
             sketches,
             datums: &datums,
             sheet_models: &sheet_models,
+            chained_sheets: &chained_sheets,
             parallel: cfg.parallel,
         };
 
@@ -928,6 +968,8 @@ fn evaluate_dag_waves(
             for rem_id in out.removed_bodies {
                 slots.remove(&rem_id);
                 sheet_models.remove(&rem_id);
+                chained_sheets.remove(&rem_id);
+                contour_sheets.remove(&rem_id);
                 body_keys.remove(&rem_id);
             }
             for body in out.updated_bodies {
@@ -964,6 +1006,12 @@ fn evaluate_dag_waves(
             if let Some((bid, sm)) = out.updated_sheet_model {
                 sheet_models.insert(bid, sm);
             }
+            if let Some((bid, ch)) = out.updated_chained_sheet {
+                chained_sheets.insert(bid, ch);
+            }
+            if let Some((bid, cf)) = out.updated_contour_sheet {
+                contour_sheets.insert(bid, cf);
+            }
             if let Some((bid, th)) = out.emitted_tapped_hole {
                 tapped_holes.entry(bid).or_default().push(th);
             }
@@ -981,6 +1029,8 @@ fn evaluate_dag_waves(
         body_names,
         datums,
         sheet_models,
+        chained_sheets,
+        contour_sheets,
         tapped_holes,
     })
 }
@@ -1075,9 +1125,9 @@ fn evaluate_single_feature(
         FeatureOp::VariableFillet(vf) => eval_variable_fillet_feature(fid, vf, slots, origin),
         FeatureOp::NurbsSweep(sw) => eval_nurbs_sweep_feature(fid, sw, ctx, origin),
         FeatureOp::NurbsLoft(lf) => eval_nurbs_loft_feature(fid, lf, ctx, origin),
-        FeatureOp::LoftSurface(ls) => eval_loft_surface_feature(fid, ls, origin),
-        FeatureOp::SweepSurface(ss) => eval_sweep_surface_feature(fid, ss, origin),
-        FeatureOp::BoundarySurface(bs) => eval_boundary_surface_feature(fid, bs, slots, origin),
+        FeatureOp::LoftSurface(ls) => eval_loft_surface_feature(fid, ls, ctx, origin),
+        FeatureOp::SweepSurface(ss) => eval_sweep_surface_feature(fid, ss, ctx, origin),
+        FeatureOp::BoundarySurface(bs) => eval_boundary_surface_feature(fid, bs, ctx, origin),
         FeatureOp::SurfaceTrim(st) => eval_surface_trim_feature(fid, st, slots, origin),
         FeatureOp::SurfaceExtend(se) => eval_surface_extend_feature(fid, se, slots, origin),
         FeatureOp::SurfaceKnit(sk) => eval_surface_knit_feature(fid, sk, slots, origin),
@@ -1088,6 +1138,17 @@ fn evaluate_single_feature(
         }
         FeatureOp::SheetHem(sh) => eval_sheet_hem_feature(fid, sh, slots, ctx.sheet_models, origin),
         FeatureOp::SheetJog(sj) => eval_sheet_jog_feature(fid, sj, slots, ctx.sheet_models, origin),
+        FeatureOp::SheetContourFlange(sc) => {
+            eval_sheet_contour_flange_feature(fid, sc, ctx, origin)
+        }
+        FeatureOp::SheetChainedFlange(scf) => eval_sheet_chained_flange_feature(
+            fid,
+            scf,
+            slots,
+            ctx.sheet_models,
+            ctx.chained_sheets,
+            origin,
+        ),
         FeatureOp::Boolean(b) => eval_boolean_feature(fid, b, slots, origin),
         FeatureOp::LinearPattern(lp) => {
             eval_linear_pattern_feature(fid, lp, ctx, origin, ctx.parallel, next_auto_body_id)
@@ -3119,6 +3180,18 @@ fn eval_offset_solid_feature(
     let base = slots
         .get(&off.body)
         .ok_or(FeatureError::MissingBody(off.body))?;
+    if base.role == BodyRole::Surface {
+        let (out_solid, hist) = kernel_offset_open_shell(&base.solid, off.distance, origin)?;
+        return finalize_single_body_edit(
+            fid,
+            off.body,
+            base,
+            out_solid,
+            hist,
+            origin,
+            HistoryRoleKind::Surface,
+        );
+    }
     let (out_solid, hist) = kernel_offset_solid(&base.solid, off.distance)?;
     finalize_single_body_edit(
         fid,
@@ -4086,6 +4159,219 @@ fn eval_sheet_jog_feature(
         direction: sj.direction,
     });
     rebuild_sheet_metal_body(fid, sj.target_body, base, model, origin)
+}
+
+fn eval_sheet_contour_flange_feature(
+    fid: FeatureId,
+    sc: &SheetContourFlangeSpec,
+    ctx: &WaveEvalCtx<'_>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let profile_points_mm = if let Some(ref sketch_name) = sc.profile_sketch {
+        sample_sketch_polyline_2d(sketch_name, ctx)?
+    } else {
+        sc.profile_points_mm.clone()
+    };
+    let spec = ContourFlangeSpec {
+        name: sc.name.clone(),
+        profile_points_mm,
+        thickness_mm: sc.thickness_mm,
+        inner_radius_mm: sc.inner_radius_mm,
+        extrude_width_mm: sc.extrude_width_mm,
+        allowance: sc.allowance.clone(),
+    };
+    let (solid, mut hist) = build_contour_flange_solid(&spec, origin)?;
+    enrich_step_history(
+        None,
+        None,
+        &solid,
+        origin,
+        HistoryRoleKind::SheetMetal,
+        &mut hist,
+    )?;
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: sc.body,
+            name: Some(sc.name.clone()),
+            role: Some(BodyRole::Solid),
+            solid,
+            history: vec![hist.clone()],
+        }],
+        emitted_histories: vec![hist],
+        updated_contour_sheet: Some((sc.body, spec)),
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_sheet_chained_flange_feature(
+    fid: FeatureId,
+    scf: &SheetChainedFlangeSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    sheet_models: &BTreeMap<BodyId, SheetMetalModel>,
+    chained_sheets: &BTreeMap<BodyId, ChainedSheetMetalPart>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&scf.target_body)
+        .ok_or(FeatureError::MissingBody(scf.target_body))?;
+    let mut chained = if let Some(existing) = chained_sheets.get(&scf.target_body) {
+        existing.clone()
+    } else if let Some(sm) = sheet_models.get(&scf.target_body) {
+        if !sm.hems.is_empty() || !sm.jogs.is_empty() || sm.part.flanges.len() > 1 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "sheet_chained_flange {fid} requires a single-edge sheet base/flange on body {}",
+                scf.target_body
+            )));
+        }
+        let attach_edge = sm
+            .part
+            .flanges
+            .first()
+            .and_then(|f| {
+                FlangeEdge::from_segment(
+                    f.edge_start,
+                    f.edge_end,
+                    sm.part.base_width_mm,
+                    sm.part.base_depth_mm,
+                )
+            })
+            .unwrap_or(FlangeEdge::Right);
+        let (base_length_mm, width_mm) = match attach_edge {
+            FlangeEdge::Front | FlangeEdge::Back => (sm.part.base_depth_mm, sm.part.base_width_mm),
+            FlangeEdge::Left | FlangeEdge::Right => (sm.part.base_width_mm, sm.part.base_depth_mm),
+        };
+        let chained_flanges = sm
+            .part
+            .flanges
+            .first()
+            .map(|f| {
+                vec![ChainedFlangeSpec {
+                    id: f.id,
+                    parent_flange_id: 0,
+                    length_mm: f.length_mm,
+                    angle_rad: f.angle_rad,
+                    inner_radius_mm: f.inner_radius_mm,
+                    direction: f.direction,
+                    relief: f.relief,
+                }]
+            })
+            .unwrap_or_default();
+        ChainedSheetMetalPart {
+            name: sm.part.name.clone(),
+            thickness_mm: sm.part.thickness_mm,
+            base_length_mm,
+            width_mm,
+            attach_edge,
+            allowance: sm.part.allowance.clone(),
+            chained_flanges,
+        }
+    } else {
+        return Err(FeatureError::InvalidParameter(format!(
+            "sheet_chained_flange {fid} targets body {} which is not a sheet-metal body",
+            scf.target_body
+        )));
+    };
+
+    let parent_flange_id = if scf.parent_flange_id == 0 {
+        chained.chained_flanges.last().map_or(0, |f| f.id)
+    } else {
+        scf.parent_flange_id
+    };
+    chained.chained_flanges.push(ChainedFlangeSpec {
+        id: scf.flange_id,
+        parent_flange_id,
+        length_mm: scf.length_mm,
+        angle_rad: scf.angle_rad,
+        inner_radius_mm: scf.inner_radius_mm,
+        direction: scf.direction,
+        relief: scf.relief,
+    });
+
+    let (solid, mut hist) = build_chained_sheet_metal_solid(&chained, origin)?;
+    enrich_step_history(
+        Some((&base.solid, &base.history)),
+        None,
+        &solid,
+        origin,
+        HistoryRoleKind::SheetMetal,
+        &mut hist,
+    )?;
+    let mut next_chain = base.history.clone();
+    next_chain.push(hist.clone());
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: scf.target_body,
+            name: None,
+            role: None,
+            solid,
+            history: next_chain,
+        }],
+        emitted_histories: vec![hist],
+        updated_chained_sheet: Some((scf.target_body, chained)),
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn sample_sketch_polyline_2d(
+    sketch_name: &str,
+    ctx: &WaveEvalCtx<'_>,
+) -> Result<Vec<[f64; 2]>, FeatureError> {
+    let mut pts = Vec::new();
+    let push_pt = |pts: &mut Vec<[f64; 2]>, p: [f64; 2]| {
+        if pts
+            .last()
+            .is_none_or(|&prev: &[f64; 2]| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 1e-7)
+        {
+            pts.push(p);
+        }
+    };
+    if let Some(sk) = ctx.sketches.get(sketch_name) {
+        for seg in sk.segments.values() {
+            if seg.is_construction {
+                continue;
+            }
+            for pseg in sketch_kind_to_profile_segments(&seg.kind)? {
+                let (d0, d1) = pseg.domain();
+                let steps = match pseg {
+                    ProfileSegment2d::Line { .. } => 1,
+                    _ => 8,
+                };
+                for k in 0..=steps {
+                    let t = d0 + (d1 - d0) * (k as f64 / steps as f64);
+                    push_pt(&mut pts, pseg.eval(t)?);
+                }
+            }
+        }
+    } else if ctx.sketch_registry.contains_key(sketch_name) {
+        let prof = resolve_profile(
+            &ProfileSource::Sketch {
+                name: sketch_name.to_string(),
+                region_index: 0,
+            },
+            ctx.sketch_registry,
+            ctx.sketches,
+            ctx.datums,
+        )?;
+        for pseg in &prof.outer.segments {
+            let (d0, d1) = pseg.domain();
+            let steps = match pseg {
+                ProfileSegment2d::Line { .. } => 1,
+                _ => 8,
+            };
+            for k in 0..=steps {
+                let t = d0 + (d1 - d0) * (k as f64 / steps as f64);
+                push_pt(&mut pts, pseg.eval(t)?);
+            }
+        }
+    } else {
+        return Err(FeatureError::MissingSketch(sketch_name.to_string()));
+    }
+    if pts.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "contour flange sketch `{sketch_name}` produced fewer than 2 points"
+        )));
+    }
+    Ok(pts)
 }
 
 fn rebuild_sheet_metal_body(
@@ -5209,8 +5495,18 @@ fn finalize_bodies(
 ) -> Result<FinalizedBodies, FeatureError> {
     let mut flat_patterns: BTreeMap<BodyId, FlatPattern> = BTreeMap::new();
     for (&bid, sm) in &state.sheet_models {
-        if state.slots.contains_key(&bid) {
+        if !state.chained_sheets.contains_key(&bid) && state.slots.contains_key(&bid) {
             flat_patterns.insert(bid, unfold_sheet_metal_model(sm)?);
+        }
+    }
+    for (&bid, ch) in &state.chained_sheets {
+        if state.slots.contains_key(&bid) {
+            flat_patterns.insert(bid, unfold_chained_sheet_metal(ch)?);
+        }
+    }
+    for (&bid, cf) in &state.contour_sheets {
+        if state.slots.contains_key(&bid) {
+            flat_patterns.insert(bid, unfold_contour_flange(cf)?);
         }
     }
 
@@ -5287,12 +5583,150 @@ fn finalize_bodies_seq(
         .collect()
 }
 
+fn sample_sketch_curve_3d(
+    sketch_name: &str,
+    ctx: &WaveEvalCtx<'_>,
+) -> Result<Vec<[f64; 3]>, FeatureError> {
+    let mut pts = Vec::new();
+    let push_pt = |pts: &mut Vec<[f64; 3]>, p: [f64; 3]| {
+        if pts
+            .last()
+            .is_none_or(|&prev: &[f64; 3]| dist3(prev, p) > 1e-7)
+        {
+            pts.push(p);
+        }
+    };
+    let sample_seg_2d = |pts: &mut Vec<[f64; 3]>,
+                         pseg: &ProfileSegment2d,
+                         origin: [f64; 3],
+                         u_axis: [f64; 3],
+                         v_axis: [f64; 3]|
+     -> Result<(), FeatureError> {
+        let (d0, d1) = pseg.domain();
+        let steps = match pseg {
+            ProfileSegment2d::Line { .. } => 2,
+            _ => 16,
+        };
+        for k in 0..=steps {
+            let t = d0 + (d1 - d0) * (k as f64 / steps as f64);
+            let uv = pseg.eval(t)?;
+            let p3 = [
+                origin[0] + uv[0] * u_axis[0] + uv[1] * v_axis[0],
+                origin[1] + uv[0] * u_axis[1] + uv[1] * v_axis[1],
+                origin[2] + uv[0] * u_axis[2] + uv[1] * v_axis[2],
+            ];
+            push_pt(pts, p3);
+        }
+        Ok(())
+    };
+
+    if let Some(sk) = ctx.sketches.get(sketch_name) {
+        for seg in sk.segments.values() {
+            if seg.is_construction {
+                continue;
+            }
+            for pseg in sketch_kind_to_profile_segments(&seg.kind)? {
+                sample_seg_2d(
+                    &mut pts,
+                    &pseg,
+                    sk.plane.origin,
+                    sk.plane.u_axis,
+                    sk.plane.v_axis,
+                )?;
+            }
+        }
+    } else if ctx.sketch_registry.contains_key(sketch_name) {
+        let prof = resolve_profile(
+            &ProfileSource::Sketch {
+                name: sketch_name.to_string(),
+                region_index: 0,
+            },
+            ctx.sketch_registry,
+            ctx.sketches,
+            ctx.datums,
+        )?;
+        for pseg in &prof.outer.segments {
+            sample_seg_2d(&mut pts, pseg, prof.plane_origin, prof.u_axis, prof.v_axis)?;
+        }
+    } else {
+        return Err(FeatureError::MissingSketch(sketch_name.to_string()));
+    }
+
+    if pts.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "surface sketch `{sketch_name}` produced fewer than 2 curve points"
+        )));
+    }
+    Ok(pts)
+}
+
+fn sample_edge_selector_3d(
+    fid: FeatureId,
+    body_id: BodyId,
+    sel: &EdgeSelector,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+) -> Result<Vec<[f64; 3]>, FeatureError> {
+    let slot = slots
+        .get(&body_id)
+        .ok_or(FeatureError::MissingBody(body_id))?;
+    let eids = resolve_edge_selector(&slot.solid, &slot.history, sel, fid)?;
+    let mut pts = Vec::new();
+    let push_pt = |pts: &mut Vec<[f64; 3]>, p: [f64; 3]| {
+        if pts
+            .last()
+            .is_none_or(|&prev: &[f64; 3]| dist3(prev, p) > 1e-7)
+        {
+            pts.push(p);
+        }
+    };
+    for eid in eids {
+        let edge = slot.solid.model.edges.get(eid).ok_or_else(|| {
+            FeatureError::InvalidParameter(format!("missing edge {eid:?} on body {body_id}"))
+        })?;
+        let (t0, t1) = edge.t_range;
+        let steps = match edge.curve {
+            cadr::brep::Curve::Line { .. } => 2,
+            _ => 16,
+        };
+        for k in 0..=steps {
+            let t = t0 + (t1 - t0) * (k as f64 / steps as f64);
+            push_pt(&mut pts, edge.curve.try_eval(t)?);
+        }
+    }
+    if pts.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "surface edge selector in feature {fid} produced fewer than 2 points"
+        )));
+    }
+    Ok(pts)
+}
+
 fn eval_loft_surface_feature(
     fid: FeatureId,
     ls: &LoftSurfaceSpec,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
-    let (solid, hist) = kernel_loft_surface(ls, origin)?;
+    let mut resolved_sections = ls.sections.clone();
+    for sk_name in &ls.section_sketches {
+        resolved_sections.push(sample_sketch_curve_3d(sk_name, ctx)?);
+    }
+    for (bid, sel) in &ls.section_edges {
+        resolved_sections.push(sample_edge_selector_3d(fid, *bid, sel, ctx.slots)?);
+    }
+    let mut resolved_guides = ls.guides.clone();
+    for sk_name in &ls.guide_sketches {
+        resolved_guides.push(sample_sketch_curve_3d(sk_name, ctx)?);
+    }
+    for (bid, sel) in &ls.guide_edges {
+        resolved_guides.push(sample_edge_selector_3d(fid, *bid, sel, ctx.slots)?);
+    }
+    let resolved = LoftSurfaceSpec {
+        sections: resolved_sections,
+        guides: resolved_guides,
+        ..ls.clone()
+    };
+    let (solid, hist) = kernel_loft_surface(&resolved, origin)?;
     Ok(eval_primitive_output(
         fid,
         ls.body,
@@ -5305,9 +5739,37 @@ fn eval_loft_surface_feature(
 fn eval_sweep_surface_feature(
     fid: FeatureId,
     ss: &SweepSurfaceSpec,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
-    let (solid, hist) = kernel_sweep_surface(ss, origin)?;
+    let profile_points = if let Some(ref sk_name) = ss.profile_sketch {
+        sample_sketch_curve_3d(sk_name, ctx)?
+    } else if let Some((bid, ref sel)) = ss.profile_edge {
+        sample_edge_selector_3d(fid, bid, sel, ctx.slots)?
+    } else {
+        ss.profile_points.clone()
+    };
+    let rail_points = if let Some(ref sk_name) = ss.rail_sketch {
+        sample_sketch_curve_3d(sk_name, ctx)?
+    } else if let Some((bid, ref sel)) = ss.rail_edge {
+        sample_edge_selector_3d(fid, bid, sel, ctx.slots)?
+    } else {
+        ss.rail_points.clone()
+    };
+    let rail2_points = if let Some(ref sk_name) = ss.rail2_sketch {
+        Some(sample_sketch_curve_3d(sk_name, ctx)?)
+    } else if let Some((bid, ref sel)) = ss.rail2_edge {
+        Some(sample_edge_selector_3d(fid, bid, sel, ctx.slots)?)
+    } else {
+        ss.rail2_points.clone()
+    };
+    let resolved = SweepSurfaceSpec {
+        profile_points,
+        rail_points,
+        rail2_points,
+        ..ss.clone()
+    };
+    let (solid, hist) = kernel_sweep_surface(&resolved, origin)?;
     Ok(eval_primitive_output(
         fid,
         ss.body,
@@ -5320,11 +5782,22 @@ fn eval_sweep_surface_feature(
 fn eval_boundary_surface_feature(
     fid: FeatureId,
     bs: &BoundarySurfaceSpec,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
-    let target = slots.get(&bs.body).map(|slot| &slot.solid);
-    let (solid, hist) = kernel_boundary_surface(target, bs, origin)?;
+    let target = ctx.slots.get(&bs.body).map(|slot| &slot.solid);
+    let mut boundary_curves = bs.boundary_curves.clone();
+    for sk_name in &bs.boundary_sketches {
+        boundary_curves.push(sample_sketch_curve_3d(sk_name, ctx)?);
+    }
+    for (bid, sel) in &bs.boundary_edges {
+        boundary_curves.push(sample_edge_selector_3d(fid, *bid, sel, ctx.slots)?);
+    }
+    let resolved = BoundarySurfaceSpec {
+        boundary_curves,
+        ..bs.clone()
+    };
+    let (solid, hist) = kernel_boundary_surface(target, &resolved, origin)?;
     Ok(eval_primitive_output(
         fid,
         bs.body,

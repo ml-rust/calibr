@@ -1258,6 +1258,50 @@ pub struct SheetJogSpec {
     pub direction: BendDirection,
 }
 
+/// CST parametric sheet-metal contour flange feature specification (`sheet_metal::v2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SheetContourFlangeSpec {
+    /// Target body created for the sheet-metal contour flange.
+    pub body: BodyId,
+    /// Human-readable sheet-metal part name.
+    pub name: String,
+    /// Ordered 2D outside-mold-line polyline vertices `[x, z]` in millimeters (`>= 2` points).
+    #[serde(default)]
+    pub profile_points_mm: Vec<[f64; 2]>,
+    /// Optional named 2D [`Sketch2d`] profile overriding [`Self::profile_points_mm`] when present.
+    #[serde(default)]
+    pub profile_sketch: Option<String>,
+    /// Uniform sheet thickness in millimeters (`> 0`).
+    pub thickness_mm: f64,
+    /// Automatic inside bend radius at interior corners in millimeters (`>= 0`).
+    pub inner_radius_mm: f64,
+    /// Extruded flange width perpendicular to the 2D profile plane in millimeters (`> 0`).
+    pub extrude_width_mm: f64,
+    /// Bend allowance / bend deduction calculation model.
+    pub allowance: BendAllowanceModel,
+}
+
+/// CST parametric sheet-metal multi-stage chained flange feature specification (`sheet_metal::v2`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetChainedFlangeSpec {
+    /// Existing sheet-metal body to extend.
+    pub target_body: BodyId,
+    /// Stable flange identifier (`> 0`).
+    pub flange_id: u32,
+    /// Parent flange identifier (`0` attaches to base tab, or an earlier flange's `id`).
+    pub parent_flange_id: u32,
+    /// Outside mold line leg length in millimeters (`> 0`).
+    pub length_mm: f64,
+    /// Bend sweep angle in radians (`0 < angle_rad < PI`).
+    pub angle_rad: f64,
+    /// Inside bend radius in millimeters (`>= 0`).
+    pub inner_radius_mm: f64,
+    /// Fold direction (`Up` or `Down`).
+    pub direction: BendDirection,
+    /// Corner or transition relief cutout.
+    pub relief: ReliefKind,
+}
+
 /// Parametric analytic sphere primitive specification.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SphereSpec {
@@ -1428,7 +1472,14 @@ pub struct LoftSurfaceSpec {
     /// Target surface body identifier.
     pub body: BodyId,
     /// Ordered open or closed 3D cross-section point sequences (`>= 2` sections, each `>= 2` points).
+    #[serde(default)]
     pub sections: Vec<Vec<[f64; 3]>>,
+    /// Optional named 2D [`Sketch2d`] section profiles lifted into 3D cross-section curves.
+    #[serde(default)]
+    pub section_sketches: Vec<String>,
+    /// Optional B-Rep edge selectors `(body, edge_selector)` lifted into 3D cross-section curves.
+    #[serde(default)]
+    pub section_edges: Vec<(BodyId, EdgeSelector)>,
     /// Continuity condition at the start section (`v = 0`).
     #[serde(default)]
     pub start_condition: NurbsLoftEndCondition,
@@ -1438,6 +1489,15 @@ pub struct LoftSurfaceSpec {
     /// Optional 3D guide rail point sequences for Gordon surface skinning.
     #[serde(default)]
     pub guides: Vec<Vec<[f64; 3]>>,
+    /// Optional named 2D [`Sketch2d`] guide paths lifted into 3D guide rails.
+    #[serde(default)]
+    pub guide_sketches: Vec<String>,
+    /// Optional B-Rep edge selectors `(body, edge_selector)` lifted into 3D guide rails.
+    #[serde(default)]
+    pub guide_edges: Vec<(BodyId, EdgeSelector)>,
+    /// Geometric continuity order enforced across boundary seams (`G0`, `G1`, or `G2`).
+    #[serde(default)]
+    pub continuity: BoundaryContinuitySpec,
 }
 
 /// Parametric open 1-rail or 2-rail NURBS sweep surface feature specification.
@@ -1446,18 +1506,41 @@ pub struct SweepSurfaceSpec {
     /// Target surface body identifier.
     pub body: BodyId,
     /// Ordered 3D profile interpolation points (`>= 2` points).
+    #[serde(default)]
     pub profile_points: Vec<[f64; 3]>,
+    /// Optional named 2D [`Sketch2d`] profile curve lifted into 3D.
+    #[serde(default)]
+    pub profile_sketch: Option<String>,
+    /// Optional B-Rep edge selector `(body, edge_selector)` used as the sweep profile.
+    #[serde(default)]
+    pub profile_edge: Option<(BodyId, EdgeSelector)>,
     /// Primary 3D guide rail / spine interpolation points (`>= 2` points).
+    #[serde(default)]
     pub rail_points: Vec<[f64; 3]>,
+    /// Optional named 2D [`Sketch2d`] primary rail path lifted into 3D.
+    #[serde(default)]
+    pub rail_sketch: Option<String>,
+    /// Optional B-Rep edge selector `(body, edge_selector)` used as the primary guide rail.
+    #[serde(default)]
+    pub rail_edge: Option<(BodyId, EdgeSelector)>,
     /// Optional second 3D guide rail points for two-rail surface sweep (`>= 2` points).
     #[serde(default)]
     pub rail2_points: Option<Vec<[f64; 3]>>,
+    /// Optional named 2D [`Sketch2d`] second rail path lifted into 3D.
+    #[serde(default)]
+    pub rail2_sketch: Option<String>,
+    /// Optional B-Rep edge selector `(body, edge_selector)` used as the second guide rail.
+    #[serde(default)]
+    pub rail2_edge: Option<(BodyId, EdgeSelector)>,
     /// Number of RMF frame samples for single-rail sweep (`0` selects automatic default).
     #[serde(default)]
     pub spine_samples: usize,
     /// Endpoint matching tolerance in millimeters for two-rail sweeps (`> 0`).
     #[serde(default = "default_surface_tol_mm")]
     pub tolerance_mm: f64,
+    /// Geometric continuity order enforced along sweep boundaries (`G0`, `G1`, or `G2`).
+    #[serde(default)]
+    pub continuity: BoundaryContinuitySpec,
 }
 
 /// Geometric continuity order enforced across boundary edges adjacent to existing faces.
@@ -1480,7 +1563,14 @@ pub struct BoundarySurfaceSpec {
     /// Target surface body identifier.
     pub body: BodyId,
     /// Ordered boundary curve point sequences forming a closed loop (`>= 2` curves, each `>= 2` points).
+    #[serde(default)]
     pub boundary_curves: Vec<Vec<[f64; 3]>>,
+    /// Optional named 2D [`Sketch2d`] boundary curves lifted into 3D.
+    #[serde(default)]
+    pub boundary_sketches: Vec<String>,
+    /// Optional B-Rep edge selectors `(body, edge_selector)` forming the fill boundary loop.
+    #[serde(default)]
+    pub boundary_edges: Vec<(BodyId, EdgeSelector)>,
     /// Endpoint chaining and coplanarity tolerance in millimeters (`> 0`).
     #[serde(default = "default_surface_tol_mm")]
     pub tolerance_mm: f64,
@@ -1650,6 +1740,10 @@ pub enum FeatureOp {
     SheetHem(SheetHemSpec),
     /// Sheet-metal stepped offset bend-pair jog feature.
     SheetJog(SheetJogSpec),
+    /// Sheet-metal contour flange feature (`sheet_metal::v2`).
+    SheetContourFlange(SheetContourFlangeSpec),
+    /// Sheet-metal multi-stage chained flange feature (`sheet_metal::v2`).
+    SheetChainedFlange(SheetChainedFlangeSpec),
     /// Multi-body Boolean operation.
     Boolean(BooleanOpSpec),
     /// Linear solid pattern.
@@ -2035,6 +2129,12 @@ pub fn parse_feature_op(
         "sheet_edge_flange" => parse_sheet_edge_flange_op(decl, params, default_body),
         "sheet_hem" => parse_sheet_hem_op(decl, params, default_body),
         "sheet_jog" => parse_sheet_jog_op(decl, params, default_body),
+        "sheet_contour_flange" | "contour_flange" => {
+            parse_sheet_contour_flange_op(decl, params, default_body)
+        }
+        "sheet_chained_flange" | "chained_flange" => {
+            parse_sheet_chained_flange_op(decl, params, default_body)
+        }
         other => Err(FeatureError::UnsupportedFeature(format!(
             "unsupported feature kind `{other}` in feature {} `{}`",
             decl.id, decl.name
@@ -2750,6 +2850,81 @@ fn parse_sheet_jog_op(
     }))
 }
 
+fn parse_sheet_contour_flange_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let name = opt_string(decl, "name").unwrap_or_else(|| decl.name.clone());
+    let profile_sketch = opt_string(decl, "profile_sketch").or_else(|| opt_string(decl, "sketch"));
+    let profile_points_mm = match opt_string(decl, "profile_points")
+        .or_else(|| opt_string(decl, "points"))
+        .or_else(|| opt_string(decl, "profile"))
+    {
+        Some(raw) => parse_len_points2(&raw, params)?,
+        None if profile_sketch.is_some() => Vec::new(),
+        None => {
+            return Err(missing_param(
+                decl,
+                "profile_points",
+                &[
+                    "profile_points",
+                    "points",
+                    "profile",
+                    "profile_sketch",
+                    "sketch",
+                ],
+            ));
+        }
+    };
+    let thickness_mm = req_len(decl, params, &["thickness", "t"])?;
+    let inner_radius_mm =
+        opt_len(decl, params, &["radius", "inner_radius", "r"])?.unwrap_or(thickness_mm);
+    let extrude_width_mm = req_len(decl, params, &["width", "extrude_width", "w"])?;
+    let allowance = parse_bend_allowance_model(decl, params)?;
+    Ok(FeatureOp::SheetContourFlange(SheetContourFlangeSpec {
+        body,
+        name,
+        profile_points_mm,
+        profile_sketch,
+        thickness_mm,
+        inner_radius_mm,
+        extrude_width_mm,
+        allowance,
+    }))
+}
+
+fn parse_sheet_chained_flange_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let target_body =
+        opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let flange_id = opt_usize(decl, params, &["flange_id", "id"])?
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or_else(|| u32::try_from(decl.id.0).unwrap_or(u32::MAX));
+    let parent_flange_id = opt_usize(decl, params, &["parent_flange_id", "parent"])?
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let length_mm = req_len(decl, params, &["length", "height", "leg"])?;
+    let angle_rad = opt_angle(decl, params, &["angle"])?.unwrap_or(FRAC_PI_2);
+    let inner_radius_mm = req_len(decl, params, &["radius", "inner_radius", "r"])?;
+    let direction = parse_bend_direction(opt_string(decl, "direction").as_deref())?;
+    let relief = parse_relief_kind(decl, params)?;
+    Ok(FeatureOp::SheetChainedFlange(SheetChainedFlangeSpec {
+        target_body,
+        flange_id,
+        parent_flange_id,
+        length_mm,
+        angle_rad,
+        inner_radius_mm,
+        direction,
+        relief,
+    }))
+}
+
 fn parse_single_face_selector(
     raw: &str,
     params: &ParameterTable,
@@ -2773,17 +2948,23 @@ fn parse_bend_allowance_model(
     decl: &FeatureDecl,
     params: &ParameterTable,
 ) -> Result<BendAllowanceModel, FeatureError> {
+    if let Some(raw_json) =
+        opt_string(decl, "bend_table_json").or_else(|| opt_string(decl, "bend_table"))
+    {
+        let table = crate::sheet_metal::BendTable::from_json(strip_quotes(raw_json.trim()))?;
+        return Ok(BendAllowanceModel::Table(table));
+    }
     if let Some(raw_model) =
         opt_string(decl, "allowance").or_else(|| opt_string(decl, "bend_model"))
     {
-        match raw_model.trim().to_ascii_lowercase().as_str() {
-            "din6935" | "din_6935" => return Ok(BendAllowanceModel::Din6935),
-            "v_die" | "table" | "standard_v_die" => {
+        match strip_quotes(raw_model.trim()).to_ascii_lowercase().as_str() {
+            "din6935" | "din_6935" | "din 6935" => return Ok(BendAllowanceModel::Din6935),
+            "v_die" | "table" | "bend_table" | "bend table" | "standard_v_die" => {
                 return Ok(BendAllowanceModel::Table(
                     crate::sheet_metal::BendTable::standard_mild_steel_v_die(),
                 ));
             }
-            "k_factor" | "k" => {}
+            "k_factor" | "k" | "k-factor" => {}
             other => {
                 return Err(FeatureError::InvalidParameter(format!(
                     "unknown sheet bend allowance model `{other}` in feature {}",
@@ -3818,17 +3999,137 @@ fn parse_curve_point_lists(
     Ok(out)
 }
 
+fn parse_surface_continuity(decl: &FeatureDecl) -> Result<BoundaryContinuitySpec, FeatureError> {
+    match opt_string(decl, "continuity") {
+        Some(raw) => match strip_quotes(raw.trim()).to_ascii_lowercase().as_str() {
+            "g0" | "position" => Ok(BoundaryContinuitySpec::G0),
+            "g1" | "tangent" => Ok(BoundaryContinuitySpec::G1),
+            "g2" | "curvature" => Ok(BoundaryContinuitySpec::G2),
+            other => Err(FeatureError::InvalidParameter(format!(
+                "invalid continuity `{other}` in feature {} (expected `g0`, `g1`, or `g2`)",
+                decl.id
+            ))),
+        },
+        None => Ok(BoundaryContinuitySpec::G2),
+    }
+}
+
+fn parse_body_edge_selector_item(
+    raw: &str,
+    params: &ParameterTable,
+    default_body: BodyId,
+    tol_mm: f64,
+    fid: FeatureId,
+) -> Result<(BodyId, EdgeSelector), FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let (body, sel_str) = if let Some((prefix, rest)) = clean.split_once(':')
+        && let Ok(bid_num) = prefix.trim().parse::<u64>()
+        && (rest.starts_with("near:")
+            || rest.starts_with("edge:")
+            || rest.starts_with("face:")
+            || rest.starts_with("vertex:")
+            || rest.eq_ignore_ascii_case("all")
+            || rest.starts_with("origin:")
+            || rest.split(':').count() >= 3)
+    {
+        (BodyId(bid_num), rest.trim())
+    } else {
+        (default_body, clean)
+    };
+    let selector = if sel_str.eq_ignore_ascii_case("all") {
+        EdgeSelector::AllEdges
+    } else if let Some(pt_raw) = sel_str.strip_prefix("near:") {
+        EdgeSelector::NearPoint {
+            point_mm: parse_len_vec3_str(pt_raw, params)?,
+            tolerance_mm: tol_mm,
+        }
+    } else if let Some(origin_body) = sel_str.strip_prefix("origin:") {
+        let (feature_id, concave_only) = parse_origin_edge_spec(origin_body, None, fid)?;
+        EdgeSelector::ByFeatureOrigin {
+            feature_id,
+            concave_only,
+        }
+    } else {
+        EdgeSelector::Anchor(Box::new(parse_entity_anchor(sel_str, EntityKindDto::Edge)?))
+    };
+    Ok((body, selector))
+}
+
+fn parse_body_edge_selector_list(
+    raw: &str,
+    params: &ParameterTable,
+    default_body: BodyId,
+    tol_mm: f64,
+    fid: FeatureId,
+) -> Result<Vec<(BodyId, EdgeSelector)>, FeatureError> {
+    let trimmed = strip_quotes(raw.trim());
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    let parts = split_top_level_items(trimmed, '|');
+    let parts = if parts.len() == 1 {
+        split_top_level_items(trimmed, ';')
+    } else {
+        parts
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let p = part.trim();
+        if !p.is_empty() {
+            out.push(parse_body_edge_selector_item(
+                p,
+                params,
+                default_body,
+                tol_mm,
+                fid,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_string_list(decl: &FeatureDecl, keys: &[&str]) -> Result<Vec<String>, FeatureError> {
+    for &k in keys {
+        if let Some(raw) = opt_string(decl, k) {
+            let trimmed = strip_quotes(raw.trim());
+            if trimmed.is_empty() || trimmed == "[]" {
+                return Ok(Vec::new());
+            }
+            let inner = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(trimmed);
+            let sep = if inner.contains('|') { '|' } else { ',' };
+            let out: Vec<String> = split_top_level_items(inner, sep)
+                .into_iter()
+                .map(|item| strip_quotes(item.trim()).to_string())
+                .filter(|item| !item.is_empty())
+                .collect();
+            return Ok(out);
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn parse_loft_surface_op(
     decl: &FeatureDecl,
     params: &ParameterTable,
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
     let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
-    let raw_sections = req_string(decl, &["sections"])?;
-    let sections = parse_curve_point_lists(&raw_sections, params)?;
-    if sections.len() < 2 {
+    let tol_mm = opt_len(decl, params, &["edge_tol", "tolerance"])?.unwrap_or(1e-2);
+    let sections = match opt_string(decl, "sections") {
+        Some(raw_sections) => parse_curve_point_lists(&raw_sections, params)?,
+        None => Vec::new(),
+    };
+    let section_sketches = parse_string_list(decl, &["section_sketches", "sketches"])?;
+    let section_edges = match opt_string(decl, "section_edges") {
+        Some(raw) => parse_body_edge_selector_list(&raw, params, body, tol_mm, decl.id)?,
+        None => Vec::new(),
+    };
+    if sections.len() + section_sketches.len() + section_edges.len() < 2 {
         return Err(FeatureError::InvalidParameter(format!(
-            "loft_surface feature {} `{}` requires at least 2 sections",
+            "loft_surface feature {} `{}` requires at least 2 sections, sketches, or edges",
             decl.id, decl.name
         )));
     }
@@ -3844,12 +4145,23 @@ fn parse_loft_surface_op(
         Some(raw) => parse_curve_point_lists(&raw, params)?,
         None => Vec::new(),
     };
+    let guide_sketches = parse_string_list(decl, &["guide_sketches"])?;
+    let guide_edges = match opt_string(decl, "guide_edges") {
+        Some(raw) => parse_body_edge_selector_list(&raw, params, body, tol_mm, decl.id)?,
+        None => Vec::new(),
+    };
+    let continuity = parse_surface_continuity(decl)?;
     Ok(FeatureOp::LoftSurface(LoftSurfaceSpec {
         body,
         sections,
+        section_sketches,
+        section_edges,
         start_condition,
         end_condition,
         guides,
+        guide_sketches,
+        guide_edges,
+        continuity,
     }))
 }
 
@@ -3859,27 +4171,94 @@ fn parse_sweep_surface_op(
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
     let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
-    let raw_profile = req_string(decl, &["profile_points", "profile"])?;
-    let profile_points = parse_len_points3(&raw_profile, params)?;
-    let raw_rail = req_string(
-        decl,
-        &["rail_points", "rail1", "rail", "spine_points", "spine"],
-    )?;
-    let rail_points = parse_len_points3(&raw_rail, params)?;
+    let tolerance_mm = opt_len(decl, params, &["tolerance", "tol"])?.unwrap_or(1e-2);
+    let profile_sketch = opt_string(decl, "profile_sketch");
+    let profile_edge = match opt_string(decl, "profile_edge") {
+        Some(raw) => Some(parse_body_edge_selector_item(
+            &raw,
+            params,
+            body,
+            tolerance_mm,
+            decl.id,
+        )?),
+        None => None,
+    };
+    let profile_points =
+        match opt_string(decl, "profile_points").or_else(|| opt_string(decl, "profile")) {
+            Some(raw) => parse_len_points3(&raw, params)?,
+            None if profile_sketch.is_some() || profile_edge.is_some() => Vec::new(),
+            None => {
+                return Err(missing_param(
+                    decl,
+                    "profile_points",
+                    &[
+                        "profile_points",
+                        "profile",
+                        "profile_sketch",
+                        "profile_edge",
+                    ],
+                ));
+            }
+        };
+    let rail_sketch = opt_string(decl, "rail_sketch");
+    let rail_edge = match opt_string(decl, "rail_edge") {
+        Some(raw) => Some(parse_body_edge_selector_item(
+            &raw,
+            params,
+            body,
+            tolerance_mm,
+            decl.id,
+        )?),
+        None => None,
+    };
+    let rail_points = match opt_string(decl, "rail_points")
+        .or_else(|| opt_string(decl, "rail1"))
+        .or_else(|| opt_string(decl, "rail"))
+        .or_else(|| opt_string(decl, "spine_points"))
+        .or_else(|| opt_string(decl, "spine"))
+    {
+        Some(raw) => parse_len_points3(&raw, params)?,
+        None if rail_sketch.is_some() || rail_edge.is_some() => Vec::new(),
+        None => {
+            return Err(missing_param(
+                decl,
+                "rail_points",
+                &["rail_points", "rail", "rail_sketch", "rail_edge"],
+            ));
+        }
+    };
     let rail2_points = match opt_string(decl, "rail2_points").or_else(|| opt_string(decl, "rail2"))
     {
         Some(raw) => Some(parse_len_points3(&raw, params)?),
         None => None,
     };
+    let rail2_sketch = opt_string(decl, "rail2_sketch");
+    let rail2_edge = match opt_string(decl, "rail2_edge") {
+        Some(raw) => Some(parse_body_edge_selector_item(
+            &raw,
+            params,
+            body,
+            tolerance_mm,
+            decl.id,
+        )?),
+        None => None,
+    };
     let spine_samples = opt_usize(decl, params, &["spine_samples", "samples"])?.unwrap_or(0);
-    let tolerance_mm = opt_len(decl, params, &["tolerance", "tol"])?.unwrap_or(1e-2);
+    let continuity = parse_surface_continuity(decl)?;
     Ok(FeatureOp::SweepSurface(SweepSurfaceSpec {
         body,
         profile_points,
+        profile_sketch,
+        profile_edge,
         rail_points,
+        rail_sketch,
+        rail_edge,
         rail2_points,
+        rail2_sketch,
+        rail2_edge,
         spine_samples,
         tolerance_mm,
+        continuity,
     }))
 }
 
@@ -3889,32 +4268,32 @@ fn parse_boundary_surface_op(
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
     let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
-    let raw_curves = req_string(decl, &["boundary_curves", "curves", "boundaries"])?;
-    let boundary_curves = parse_curve_point_lists(&raw_curves, params)?;
-    if boundary_curves.len() < 2 {
+    let tolerance_mm = opt_len(decl, params, &["tolerance", "tol"])?.unwrap_or(1e-2);
+    let boundary_curves = match opt_string(decl, "boundary_curves")
+        .or_else(|| opt_string(decl, "curves"))
+        .or_else(|| opt_string(decl, "boundaries"))
+    {
+        Some(raw_curves) => parse_curve_point_lists(&raw_curves, params)?,
+        None => Vec::new(),
+    };
+    let boundary_sketches = parse_string_list(decl, &["boundary_sketches", "sketches"])?;
+    let boundary_edges =
+        match opt_string(decl, "boundary_edges").or_else(|| opt_string(decl, "edges")) {
+            Some(raw) => parse_body_edge_selector_list(&raw, params, body, tolerance_mm, decl.id)?,
+            None => Vec::new(),
+        };
+    if boundary_curves.len() + boundary_sketches.len() + boundary_edges.len() < 2 {
         return Err(FeatureError::InvalidParameter(format!(
-            "boundary_surface feature {} `{}` requires at least 2 boundary curves",
+            "boundary_surface feature {} `{}` requires at least 2 boundary curves, sketches, or edges",
             decl.id, decl.name
         )));
     }
-    let tolerance_mm = opt_len(decl, params, &["tolerance", "tol"])?.unwrap_or(1e-2);
-    let continuity = match opt_string(decl, "continuity") {
-        Some(raw) => match strip_quotes(raw.trim()).to_ascii_lowercase().as_str() {
-            "g0" | "position" => BoundaryContinuitySpec::G0,
-            "g1" | "tangent" => BoundaryContinuitySpec::G1,
-            "g2" | "curvature" => BoundaryContinuitySpec::G2,
-            other => {
-                return Err(FeatureError::InvalidParameter(format!(
-                    "invalid boundary_surface continuity `{other}` in feature {} (expected `g0`, `g1`, or `g2`)",
-                    decl.id
-                )));
-            }
-        },
-        None => BoundaryContinuitySpec::G2,
-    };
+    let continuity = parse_surface_continuity(decl)?;
     Ok(FeatureOp::BoundarySurface(BoundarySurfaceSpec {
         body,
         boundary_curves,
+        boundary_sketches,
+        boundary_edges,
         tolerance_mm,
         continuity,
     }))

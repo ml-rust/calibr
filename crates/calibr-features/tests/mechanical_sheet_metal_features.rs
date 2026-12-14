@@ -417,3 +417,152 @@ fn nurbs_loft_with_guide_rails_builds_manifold_solid() -> Result<(), Box<dyn std
     assert!(report.volume.is_finite() && report.volume > 0.0);
     Ok(())
 }
+
+#[test]
+fn sheet_contour_flange_and_chained_flange_v2_unfold_across_bend_models()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Contour flange under DIN 6935 vs explicit K-factor must produce distinct developed lengths.
+    let contour_din_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"UChannelDIN\"\n",
+        "feature 1 sheet_contour_flange \"ContourDIN\" body=1 {\n",
+        "    profile_points = [[0 mm, 0 mm], [30 mm, 0 mm], [30 mm, 20 mm], [50 mm, 20 mm]]\n",
+        "    thickness = 2 mm\n",
+        "    radius = 2 mm\n",
+        "    width = 40 mm\n",
+        "    allowance = din6935\n",
+        "}\n",
+    );
+    let eval_din = eval_cst(contour_din_src)?;
+    let din_body = eval_din
+        .bodies
+        .get(&BodyId(1))
+        .ok_or("missing BodyId(1) for contour flange DIN6935")?;
+    let din_rep = din_body
+        .solid
+        .model
+        .check_manifold_and_euler(din_body.solid.solid)?;
+    assert_eq!(din_rep.euler_characteristic, 2);
+    assert!(din_rep.volume > 0.0);
+    let flat_din = eval_din
+        .flat_patterns
+        .get(&BodyId(1))
+        .ok_or("missing flat pattern for DIN6935 contour flange")?;
+    assert_eq!(flat_din.bend_lines.len(), 2);
+
+    let contour_k_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"UChannelK\"\n",
+        "feature 1 sheet_contour_flange \"ContourK\" body=1 {\n",
+        "    profile_points = [[0 mm, 0 mm], [30 mm, 0 mm], [30 mm, 20 mm], [50 mm, 20 mm]]\n",
+        "    thickness = 2 mm\n",
+        "    radius = 2 mm\n",
+        "    width = 40 mm\n",
+        "    allowance = k_factor\n",
+        "    k_factor = 0.40\n",
+        "}\n",
+    );
+    let eval_k = eval_cst(contour_k_src)?;
+    let flat_k = eval_k
+        .flat_patterns
+        .get(&BodyId(1))
+        .ok_or("missing flat pattern for KFactor contour flange")?;
+    assert_eq!(flat_k.bend_lines.len(), 2);
+    assert!(
+        (flat_din.bounding_rect_mm[0] - flat_k.bounding_rect_mm[0]).abs() > 1e-4
+            || (flat_din.total_cut_length_mm - flat_k.total_cut_length_mm).abs() > 1e-4,
+        "expected DIN 6935 and KFactor=0.40 flat patterns to differ"
+    );
+
+    // 2. Chained multi-generation flanges under BendTable allowance unfold recursively.
+    let chained_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"ChainedBracket\"\n",
+        "feature 1 sheet_base_flange \"BaseTab\" body=1 {\n",
+        "    width = 80 mm\n",
+        "    depth = 50 mm\n",
+        "    thickness = 2 mm\n",
+        "    allowance = bend_table\n",
+        "}\n",
+        "feature 2 sheet_chained_flange \"PrimaryWall\" body=1 deps=1 {\n",
+        "    flange_id = 1\n",
+        "    parent_flange_id = 0\n",
+        "    length = 25 mm\n",
+        "    angle = 90 deg\n",
+        "    radius = 2 mm\n",
+        "    direction = up\n",
+        "    relief = tear\n",
+        "}\n",
+        "feature 3 sheet_chained_flange \"ReturnLip\" body=1 deps=2 {\n",
+        "    flange_id = 2\n",
+        "    parent_flange_id = 1\n",
+        "    length = 12 mm\n",
+        "    angle = 90 deg\n",
+        "    radius = 2 mm\n",
+        "    direction = up\n",
+        "    relief = round\n",
+        "}\n",
+    );
+    let eval_chained = eval_cst(chained_src)?;
+    let chained_body = eval_chained
+        .bodies
+        .get(&BodyId(1))
+        .ok_or("missing BodyId(1) for chained flange")?;
+    let chained_rep = chained_body
+        .solid
+        .model
+        .check_manifold_and_euler(chained_body.solid.solid)?;
+    assert!(chained_rep.volume > 0.0);
+    let flat_chained = eval_chained
+        .flat_patterns
+        .get(&BodyId(1))
+        .ok_or("missing flat pattern for chained flange")?;
+    assert_eq!(flat_chained.bend_lines.len(), 2);
+    assert!(flat_chained.bounding_rect_mm[0] > 80.0);
+    Ok(())
+}
+
+#[test]
+fn surface_loft_sweep_and_boundary_accept_edge_selectors_and_continuity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"GuideSolid\"\n",
+        "feature 1 extrude \"Block\" body=1 {\n",
+        "    points = [[0 mm, 0 mm], [20 mm, 0 mm], [20 mm, 20 mm], [0 mm, 20 mm]]\n",
+        "    distance = 10 mm\n",
+        "}\n",
+        "body 2 \"LoftedSheet\"\n",
+        "feature 2 loft_surface \"EdgeLoft\" body=2 deps=1 {\n",
+        "    section_edges = 1:near:[10 mm, 0 mm, 0 mm] | 1:near:[10 mm, 0 mm, 10 mm]\n",
+        "    continuity = g2\n",
+        "}\n",
+        "body 3 \"SweptSheet\"\n",
+        "feature 3 sweep_surface \"EdgeSweep\" body=3 deps=1 {\n",
+        "    profile_edge = 1:near:[10 mm, 0 mm, 0 mm]\n",
+        "    rail_edge = 1:near:[0 mm, 0 mm, 5 mm]\n",
+        "    continuity = g1\n",
+        "}\n",
+        "body 4 \"BoundarySheet\"\n",
+        "feature 4 boundary_surface \"EdgeFill\" body=4 deps=1 {\n",
+        "    boundary_edges = 1:near:[10 mm, 0 mm, 0 mm] | 1:near:[20 mm, 0 mm, 5 mm] | 1:near:[10 mm, 0 mm, 10 mm] | 1:near:[0 mm, 0 mm, 5 mm]\n",
+        "    continuity = g0\n",
+        "}\n",
+    );
+
+    let eval = eval_cst(src)?;
+    for bid in [BodyId(2), BodyId(3), BodyId(4)] {
+        let body = eval.bodies.get(&bid).ok_or("missing surface body")?;
+        body.solid.validate_open_shell()?;
+        assert!(!body.solid.face_ids().is_empty());
+    }
+    Ok(())
+}

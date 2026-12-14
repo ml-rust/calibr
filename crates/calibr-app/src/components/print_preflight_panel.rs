@@ -43,6 +43,26 @@ pub fn PrintPreflightPanel() -> Element {
     } else {
         0.0
     };
+    let bed_x_mm = if cfg.bed_size_xy_mm[0].is_finite() && cfg.bed_size_xy_mm[0] > 0.0 {
+        cfg.bed_size_xy_mm[0]
+    } else {
+        250.0
+    };
+    let bed_y_mm = if cfg.bed_size_xy_mm[1].is_finite() && cfg.bed_size_xy_mm[1] > 0.0 {
+        cfg.bed_size_xy_mm[1]
+    } else {
+        250.0
+    };
+    let max_z_mm = if cfg.max_z_mm.is_finite() && cfg.max_z_mm > 0.0 {
+        cfg.max_z_mm
+    } else {
+        250.0
+    };
+    let min_wall_mm = if cfg.min_wall_thickness_mm.is_finite() && cfg.min_wall_thickness_mm >= 0.0 {
+        cfg.min_wall_thickness_mm
+    } else {
+        0.8
+    };
 
     rsx! {
         if let Some(card) = summary_el {
@@ -105,6 +125,126 @@ pub fn PrintPreflightPanel() -> Element {
                             app.print_preflight.config.build_plate_z_mm = v;
                             app.recompute_print_preflight();
                             sync_bridge(&bridge.read(), &app);
+                        }
+                        Err(err) => {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
+            }
+            UnitExprInput {
+                id: Some("preflight.bed_x".to_owned()),
+                label: "Bed X".to_owned(),
+                value: format!("{bed_x_mm:.1}"),
+                unit: "mm".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_length_mm(&raw) && v > 0.0 {
+                        app.print_preflight.config.bed_size_xy_mm[0] = v;
+                        app.recompute_print_preflight();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_length_mm(&raw) {
+                        Ok(v) if v > 0.0 => {
+                            app.print_preflight.config.bed_size_xy_mm[0] = v;
+                            app.recompute_print_preflight();
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                        Ok(_) => {
+                            app.toast = Some((true, "Bed X must be positive".to_owned()));
+                        }
+                        Err(err) => {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
+            }
+            UnitExprInput {
+                id: Some("preflight.bed_y".to_owned()),
+                label: "Bed Y".to_owned(),
+                value: format!("{bed_y_mm:.1}"),
+                unit: "mm".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_length_mm(&raw) && v > 0.0 {
+                        app.print_preflight.config.bed_size_xy_mm[1] = v;
+                        app.recompute_print_preflight();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_length_mm(&raw) {
+                        Ok(v) if v > 0.0 => {
+                            app.print_preflight.config.bed_size_xy_mm[1] = v;
+                            app.recompute_print_preflight();
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                        Ok(_) => {
+                            app.toast = Some((true, "Bed Y must be positive".to_owned()));
+                        }
+                        Err(err) => {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
+            }
+            UnitExprInput {
+                id: Some("preflight.max_z".to_owned()),
+                label: "Max Z".to_owned(),
+                value: format!("{max_z_mm:.1}"),
+                unit: "mm".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_length_mm(&raw) && v > 0.0 {
+                        app.print_preflight.config.max_z_mm = v;
+                        app.recompute_print_preflight();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_length_mm(&raw) {
+                        Ok(v) if v > 0.0 => {
+                            app.print_preflight.config.max_z_mm = v;
+                            app.recompute_print_preflight();
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                        Ok(_) => {
+                            app.toast = Some((true, "Max Z must be positive".to_owned()));
+                        }
+                        Err(err) => {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
+            }
+            UnitExprInput {
+                id: Some("preflight.min_wall".to_owned()),
+                label: "Min Wall".to_owned(),
+                value: format!("{min_wall_mm:.2}"),
+                unit: "mm".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_length_mm(&raw) && v >= 0.0 {
+                        app.print_preflight.config.min_wall_thickness_mm = v;
+                        app.recompute_print_preflight();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_length_mm(&raw) {
+                        Ok(v) if v >= 0.0 => {
+                            app.print_preflight.config.min_wall_thickness_mm = v;
+                            app.recompute_print_preflight();
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                        Ok(_) => {
+                            app.toast = Some((true, "Min wall thickness must be non-negative".to_owned()));
                         }
                         Err(err) => {
                             app.toast = Some((true, format!("{err}")));
@@ -184,6 +324,28 @@ fn summary_card(
                 span { class: "field-label", "Open Surfaces" }
                 span { class: "field-value mono", "{report.open_surface_count}" }
             }
+            div { class: "readout-row field-stacked",
+                span { class: "field-label", "Build Volume" }
+                span {
+                    class: "field-value mono",
+                    if report.scene_exceeds_build_volume || report.build_volume_exceeded_count > 0 {
+                        "Exceeded (+{report.scene_exceeded_dimensions_mm[0]:.1}, +{report.scene_exceeded_dimensions_mm[1]:.1}, +{report.scene_exceeded_dimensions_mm[2]:.1} mm)"
+                    } else {
+                        "Within Bounds"
+                    }
+                }
+            }
+            div { class: "readout-row field-stacked",
+                span { class: "field-label", "Thin Walls" }
+                span {
+                    class: "field-value mono",
+                    if let Some(min_w) = report.min_wall_thickness_mm {
+                        "{report.total_thin_wall_triangles} tris (min {min_w:.2} mm)"
+                    } else {
+                        "0"
+                    }
+                }
+            }
             if report.floating_body_count > 0 {
                 div { style: "display: flex; flex-direction: row; justify-content: flex-end; margin-top: 6px;",
                     button {
@@ -242,6 +404,28 @@ fn body_finding_card(
             div { class: "readout-row",
                 span { class: "field-label", "Open Edges" }
                 span { class: "field-value mono", "{finding.open_boundary_edge_count}" }
+            }
+            div { class: "readout-row",
+                span { class: "field-label", "Build Vol" }
+                span {
+                    class: "field-value mono",
+                    if finding.exceeds_build_volume {
+                        "+{finding.exceeded_dimensions_mm[0]:.1},+{finding.exceeded_dimensions_mm[1]:.1},+{finding.exceeded_dimensions_mm[2]:.1} mm"
+                    } else {
+                        "OK"
+                    }
+                }
+            }
+            div { class: "readout-row",
+                span { class: "field-label", "Thin Walls" }
+                span {
+                    class: "field-value mono",
+                    if let Some(min_w) = finding.min_measured_wall_mm {
+                        "{finding.thin_wall_triangle_count} ({min_w:.2} mm)"
+                    } else {
+                        "0"
+                    }
+                }
             }
             if finding.floating_above_bed {
                 div { style: "display: flex; flex-direction: row; justify-content: flex-end; margin-top: 6px;",

@@ -18,14 +18,26 @@ const COLOR_FLOATING_OR_ISLAND: [f32; 4] = [0.95, 0.22, 0.22, 1.0];
 const COLOR_OVERHANG: [f32; 4] = [0.98, 0.72, 0.14, 1.0];
 /// Magenta overlay color for unmatched open-surface free boundary edges.
 const COLOR_OPEN_EDGE: [f32; 4] = [0.92, 0.20, 0.85, 1.0];
+/// Cyan overlay color for thin-wall region centroid markers.
+const COLOR_THIN_WALL: [f32; 4] = [0.16, 0.80, 0.96, 1.0];
 
 /// Interactive state for the 3D Print Pre-Flight inspector panel and viewport overlays.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrintPreflightState {
-    /// Configurable print pre-flight thresholds (overhang angle, build plate Z, tolerances).
+    /// Configurable print pre-flight thresholds (overhang angle, build plate Z, tolerances, build volume, min wall).
     pub config: PrintPreflightConfig,
     /// Most recent evaluated print pre-flight report, if computed.
     pub report: Option<PrintPreflightReport>,
+    /// Overlay line segments emitted by the most recent print pre-flight pass so non-preflight
+    /// overlays in `scene.overlays` are preserved across recomputes and clears.
+    #[serde(skip)]
+    pub(crate) emitted_overlays: Vec<OverlayLine3d>,
+}
+
+impl PartialEq for PrintPreflightState {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config && self.report == other.report
+    }
 }
 
 impl PrintPreflightState {
@@ -44,6 +56,19 @@ impl PrintPreflightState {
         if !self.config.island_contact_tol_mm.is_finite() || self.config.island_contact_tol_mm < 0.0
         {
             self.config.island_contact_tol_mm = 0.1;
+        }
+        if !self.config.bed_size_xy_mm[0].is_finite() || self.config.bed_size_xy_mm[0] <= 0.0 {
+            self.config.bed_size_xy_mm[0] = 250.0;
+        }
+        if !self.config.bed_size_xy_mm[1].is_finite() || self.config.bed_size_xy_mm[1] <= 0.0 {
+            self.config.bed_size_xy_mm[1] = 250.0;
+        }
+        if !self.config.max_z_mm.is_finite() || self.config.max_z_mm <= 0.0 {
+            self.config.max_z_mm = 250.0;
+        }
+        if !self.config.min_wall_thickness_mm.is_finite() || self.config.min_wall_thickness_mm < 0.0
+        {
+            self.config.min_wall_thickness_mm = 0.8;
         }
     }
 }
@@ -98,7 +123,10 @@ impl StudioState {
 
         let mut overlays: Vec<OverlayLine3d> = Vec::new();
         for (finding, body_src) in report.bodies.iter().zip(visible_bodies.iter()) {
-            if finding.floating_above_bed || finding.disconnected_island {
+            if finding.floating_above_bed
+                || finding.disconnected_island
+                || finding.exceeds_build_volume
+            {
                 push_aabb_wireframe(
                     &mut overlays,
                     finding.bbox_min_mm,
@@ -107,13 +135,20 @@ impl StudioState {
                 );
             }
 
+            let extent = (finding.bbox_max_mm[0] - finding.bbox_min_mm[0])
+                .max(finding.bbox_max_mm[1] - finding.bbox_min_mm[1])
+                .max(finding.bbox_max_mm[2] - finding.bbox_min_mm[2]);
+            let half = (extent * 0.03).clamp(0.6, 3.0);
+
             if !finding.overhang_centroids_mm.is_empty() {
-                let extent = (finding.bbox_max_mm[0] - finding.bbox_min_mm[0])
-                    .max(finding.bbox_max_mm[1] - finding.bbox_min_mm[1])
-                    .max(finding.bbox_max_mm[2] - finding.bbox_min_mm[2]);
-                let half = (extent * 0.03).clamp(0.6, 3.0);
                 for &c in &finding.overhang_centroids_mm {
                     push_cross_marker(&mut overlays, c, half, COLOR_OVERHANG);
+                }
+            }
+
+            if !finding.thin_wall_centroids_mm.is_empty() {
+                for &c in &finding.thin_wall_centroids_mm {
+                    push_cross_marker(&mut overlays, c, half, COLOR_THIN_WALL);
                 }
             }
 
@@ -128,14 +163,23 @@ impl StudioState {
             }
         }
 
-        self.scene.overlays = overlays;
+        strip_emitted_overlays(
+            &mut self.scene.overlays,
+            &self.print_preflight.emitted_overlays,
+        );
+        self.print_preflight.emitted_overlays = overlays.clone();
+        self.scene.overlays.extend(overlays);
         self.print_preflight.report = Some(report);
         self.bump_scene_revision();
     }
 
-    /// Clears all 3D print pre-flight highlight overlays from the viewport.
+    /// Clears only 3D print pre-flight highlight overlays while preserving unrelated overlays.
     pub fn clear_print_preflight_highlights(&mut self) {
-        self.scene.overlays.clear();
+        strip_emitted_overlays(
+            &mut self.scene.overlays,
+            &self.print_preflight.emitted_overlays,
+        );
+        self.print_preflight.emitted_overlays.clear();
         self.bump_scene_revision();
     }
 
@@ -300,6 +344,21 @@ fn finite_or(value: f64, fallback: f64) -> f64 {
     if value.is_finite() { value } else { fallback }
 }
 
+fn strip_emitted_overlays(scene_overlays: &mut Vec<OverlayLine3d>, emitted: &[OverlayLine3d]) {
+    if emitted.is_empty() || scene_overlays.is_empty() {
+        return;
+    }
+    let mut cursor = 0_usize;
+    scene_overlays.retain(|seg| {
+        if let Some(rel) = emitted[cursor..].iter().position(|e| e == seg) {
+            cursor += rel + 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 fn scene_body_min_z(body: &SceneBody) -> Option<f64> {
     let min_z = body
         .mesh
@@ -460,6 +519,63 @@ mod tests {
 
         app.clear_print_preflight_highlights();
         assert!(app.scene.overlays.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recompute_print_preflight_preserves_non_preflight_overlays_across_updates_and_clear()
+    -> Result<(), String> {
+        use calibr::view::OverlayLine3d;
+
+        let mut app = StudioState::default();
+        let mut model = BrepModel::new();
+        let float_solid = model
+            .make_box([0.0, 0.0, 20.0], [20.0, 20.0, 30.0])
+            .map_err(|e| format!("{e}"))?;
+        app.scene
+            .add_solid(
+                BodyId(1),
+                "FloatingPart",
+                &model,
+                float_solid,
+                TessellationLod::Drag,
+                DisplayMaterial::aluminum(),
+            )
+            .map_err(|e| format!("{e}"))?;
+
+        let custom_line = OverlayLine3d {
+            start: [100.0, 200.0, 300.0],
+            end: [110.0, 210.0, 310.0],
+            color: [0.1, 0.9, 0.2, 1.0],
+        };
+        app.scene.overlays.push(custom_line);
+
+        app.open_print_preflight();
+        assert!(
+            app.scene.overlays.contains(&custom_line),
+            "non-preflight overlay must be preserved after open_print_preflight"
+        );
+        assert!(
+            app.scene.overlays.len() > 1,
+            "preflight overlays must be layered on top of non-preflight overlays"
+        );
+
+        let count_first = app.scene.overlays.len();
+        app.print_preflight.config.max_overhang_deg = 30.0;
+        app.recompute_print_preflight();
+        assert!(app.scene.overlays.contains(&custom_line));
+        assert_eq!(
+            app.scene.overlays.len(),
+            count_first,
+            "recomputing must replace old preflight overlays without duplicating them"
+        );
+
+        app.clear_print_preflight_highlights();
+        assert_eq!(
+            app.scene.overlays,
+            vec![custom_line],
+            "clear_print_preflight_highlights must only remove preflight overlays"
+        );
         Ok(())
     }
 }

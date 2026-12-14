@@ -995,6 +995,11 @@ fn closing_unit2_specialized_inspector_panel_actions_execute_real_computations()
     assert!(state.ergo.report.is_some());
 
     // Print Preflight
+    let pre_pp_overlays = state.scene.overlays.len();
+    assert!(
+        pre_pp_overlays > 0,
+        "expected prior Mold/Ergo actions to leave non-preflight overlays"
+    );
     let pp_recomp = state.dispatch_action(&StudioAction::PrintPreflightRecompute)?;
     assert!(pp_recomp.ok);
     assert!(pp_recomp.data["body_count"].as_u64().unwrap_or(0) > 0);
@@ -1003,7 +1008,8 @@ fn closing_unit2_specialized_inspector_panel_actions_execute_real_computations()
 
     let pp_clear = state.dispatch_action(&StudioAction::PrintPreflightClearHighlights)?;
     assert!(pp_clear.ok);
-    assert_eq!(pp_clear.data["overlay_count"], json!(0));
+    assert_eq!(pp_clear.data["overlay_count"], json!(pre_pp_overlays));
+    assert!(state.print_preflight.emitted_overlays.is_empty());
 
     // Render Studio
     let rs_qual = state.dispatch_action(&StudioAction::RenderStudioSetQuality {

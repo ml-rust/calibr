@@ -403,7 +403,7 @@ fn render_parameters_section(
                 }
                 button {
                     id: "sidebar.params.more",
-                    class: if more_open { "browser-icon-btn open active" } else { "browser-icon-btn open" },
+                    class: if more_open { "browser-icon-btn open active" } else { "browser-icon-btn" },
                     title: "Parameter actions",
                     onmounted: move |evt| {
                         let data = evt.data();
@@ -1337,7 +1337,7 @@ fn render_features_section(
                                     class: if more_open {
                                         "browser-icon-btn open active"
                                     } else {
-                                        "browser-icon-btn open"
+                                        "browser-icon-btn"
                                     },
                                     title: "Feature actions",
                                     onmounted: move |evt| {
@@ -1689,7 +1689,7 @@ fn render_bodies_section(
                                     class: if more_open {
                                         "browser-icon-btn open active"
                                     } else {
-                                        "browser-icon-btn open"
+                                        "browser-icon-btn"
                                     },
                                     title: "Body actions",
                                     onmounted: move |evt| {
@@ -1891,7 +1891,7 @@ pub(super) fn ModelBrowser() -> Element {
                     class: if header_more_open {
                         "browser-icon-btn open active"
                     } else {
-                        "browser-icon-btn open"
+                        "browser-icon-btn"
                     },
                     title: "Model browser actions",
                     onmounted: move |evt| {
@@ -1981,7 +1981,7 @@ pub(super) fn ModelBrowser() -> Element {
                             class: if root_more_open {
                                 "browser-icon-btn open active"
                             } else {
-                                "browser-icon-btn open"
+                                "browser-icon-btn"
                             },
                             title: "Document actions",
                             onmounted: move |evt| {

@@ -5466,10 +5466,10 @@
   align-items: center;
   justify-content: center;
   gap: 3px;
-  width: 5.6rem;
+  width: 6rem;
   height: 5.2rem;
   min-height: 5.2rem;
-  padding: 4px 2px;
+  padding: 4px 1px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   border-left: 3px solid transparent;
@@ -5506,8 +5506,9 @@
 
 .rail-item-label,
 .rail-label {
-  font-size: 10.5px;
+  font-size: 9.5px;
   font-weight: 500;
+  letter-spacing: -0.02em;
   line-height: 1.1;
   max-width: 100%;
   white-space: nowrap;

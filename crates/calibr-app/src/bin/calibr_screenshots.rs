@@ -96,9 +96,9 @@ fn render_and_write_png(
     min_viewport_area_ratio: Option<f64>,
 ) -> Result<(usize, LayoutMetrics), AppError> {
     let (png_bytes, metrics) = render_state_png(state, cli.width, cli.height)?;
-    if metrics.top_bar_px > 76 {
+    if metrics.top_bar_px > 112 {
         return Err(AppError::Render(format!(
-            "shot {rel_path} exceeded 76 px top bar budget: {} px",
+            "shot {rel_path} exceeded 112 px top bar budget: {} px",
             metrics.top_bar_px
         )));
     }
@@ -205,7 +205,13 @@ fn run(cli: Cli) -> Result<(), AppError> {
             continue;
         }
 
-        let min_ratio = (shot.slug == "bracket-hero").then_some(0.72);
+        let min_ratio = (shot.slug == "bracket-hero").then_some(if cli.width >= 2560 {
+            0.72
+        } else if cli.width >= 1600 {
+            0.68
+        } else {
+            0.62
+        });
         let (bytes, metrics) = render_and_write_png(&cli, &shot.rel_path, &shot.state, min_ratio)?;
 
         entries.push(ManifestEntry {

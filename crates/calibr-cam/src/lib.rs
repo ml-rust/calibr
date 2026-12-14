@@ -1,6 +1,7 @@
 //! CNC CAM toolpath generation (2.5D milling, 3+2/5-axis surface finishing, lathe turning),
 //! uniform dexel stock removal verification, and modal G-code post-processors for Calibr.
 
+pub mod brep_features;
 pub mod collision;
 pub mod dexel;
 pub mod error;
@@ -9,6 +10,9 @@ pub mod post;
 pub mod toolpath;
 pub mod tools;
 
+pub use brep_features::{
+    BrepHoleFeature, BrepMachiningFeatures, BrepPocketFeature, extract_brep_machining_features,
+};
 pub use collision::{
     CollisionReport, DEFAULT_HOLDER_LENGTH_MM, check_indexed_collisions, check_toolpath_collisions,
 };

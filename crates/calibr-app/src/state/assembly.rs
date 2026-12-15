@@ -621,7 +621,8 @@ impl StudioState {
         let (solid, history) = self.body_solid_and_history(bid).ok_or_else(|| {
             AppError::Render(format!("missing B-Rep solid for assembly body {}", bid.0))
         })?;
-        let mut best_face: Option<(cadr::brep::FaceId, f64, f64, [f64; 3], [f64; 3])> = None;
+        type BestFaceCandidate = (cadr::brep::FaceId, f64, f64, [f64; 3], [f64; 3]);
+        let mut best_face: Option<BestFaceCandidate> = None;
         for (fid, face) in solid.model.faces.iter() {
             let is_cyl = matches!(face.surface, Surface::Cylinder { .. });
             let is_planar = matches!(face.surface, Surface::Plane { .. });
@@ -1230,7 +1231,7 @@ impl StudioState {
         diags
     }
 
-    pub(super) fn scene_body_centroid(&self, bid: BodyId) -> [f64; 3] {
+    pub(crate) fn scene_body_centroid(&self, bid: BodyId) -> [f64; 3] {
         let Some(body) = self.scene.bodies.get(&bid) else {
             return [0.0, 0.0, 0.0];
         };

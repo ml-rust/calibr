@@ -95,7 +95,7 @@ fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 142-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 145-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -1502,6 +1502,30 @@ pub(crate) fn studio_action_input_schema() -> Value {
         branch(
             "motion_toggle_play",
             "Toggle Motion simulation playback.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "motion_set_body_fixed",
+            "Pin or unpin a rigid body to inertial ground in the Motion workbench.",
+            props(&[
+                ("body_id", json!({ "type": "integer", "minimum": 1 })),
+                ("fixed", json!({ "type": "boolean" })),
+            ]),
+            &["body_id", "fixed"],
+        ),
+        branch(
+            "tool_setup_set_param",
+            "Update one parameter on the open ToolSetup inspector panel.",
+            props(&[
+                ("param", json!({ "type": "string", "minLength": 1 })),
+                ("value", json!({ "type": "string" })),
+            ]),
+            &["param", "value"],
+        ),
+        branch(
+            "tool_setup_apply",
+            "Apply and close the open ToolSetup inspector panel.",
             props(&[]),
             &[],
         ),

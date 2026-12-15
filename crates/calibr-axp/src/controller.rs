@@ -952,6 +952,22 @@ pub enum StudioAction {
     MotionReset,
     /// Toggles Motion simulation playback (`playing` state).
     MotionTogglePlay,
+    /// Pins or unpins a rigid body to inertial ground in the Motion workbench.
+    MotionSetBodyFixed {
+        /// Target body identifier (`>= 1`).
+        body_id: u64,
+        /// Ground lock state (`true` fixes body, `false` frees body).
+        fixed: bool,
+    },
+    /// Updates one parameter field on the open interactive `ToolSetup` inspector panel.
+    ToolSetupSetParam {
+        /// Parameter key on the active `ToolSetup` panel.
+        param: String,
+        /// String expression, identifier, option label, or boolean flag to assign.
+        value: String,
+    },
+    /// Executes and closes the open interactive `ToolSetup` inspector panel.
+    ToolSetupApply,
     /// Runs closed-loop FP64 CAD-FEA design optimization and stages a non-destructive ghost-diff review card.
     AssistantOptimizeDesign {
         /// Minimum required Factor of Safety (`min_fos >= target`, default `2.5` when no other constraint is set).
@@ -1133,6 +1149,9 @@ impl StudioAction {
             Self::MotionScrub { .. } => "motion_scrub",
             Self::MotionReset => "motion_reset",
             Self::MotionTogglePlay => "motion_toggle_play",
+            Self::MotionSetBodyFixed { .. } => "motion_set_body_fixed",
+            Self::ToolSetupSetParam { .. } => "tool_setup_set_param",
+            Self::ToolSetupApply => "tool_setup_apply",
             Self::AssistantOptimizeDesign { .. } => "assistant_optimize_design",
         }
     }

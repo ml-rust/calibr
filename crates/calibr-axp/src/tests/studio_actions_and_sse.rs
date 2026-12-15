@@ -501,6 +501,9 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::MotionScrub { .. } => "motion_scrub",
             StudioAction::MotionReset => "motion_reset",
             StudioAction::MotionTogglePlay => "motion_toggle_play",
+            StudioAction::MotionSetBodyFixed { .. } => "motion_set_body_fixed",
+            StudioAction::ToolSetupSetParam { .. } => "tool_setup_set_param",
+            StudioAction::ToolSetupApply => "tool_setup_apply",
             StudioAction::AssistantOptimizeDesign { .. } => "assistant_optimize_design",
         }
     }
@@ -926,6 +929,15 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         StudioAction::MotionScrub { step: 0 },
         StudioAction::MotionReset,
         StudioAction::MotionTogglePlay,
+        StudioAction::MotionSetBodyFixed {
+            body_id: 1,
+            fixed: true,
+        },
+        StudioAction::ToolSetupSetParam {
+            param: "hw_size".to_owned(),
+            value: "M8".to_owned(),
+        },
+        StudioAction::ToolSetupApply,
         StudioAction::AssistantOptimizeDesign {
             min_fos: Some(2.5),
             max_disp_mm: Some(0.5),
@@ -939,7 +951,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             target_edge_mm: Some(6.0),
         },
     ];
-    assert_eq!(samples.len(), 142);
+    assert_eq!(samples.len(), 145);
 
     let schema = studio_action_input_schema();
     let branches = schema

@@ -15,8 +15,8 @@ use calibr::view::{
 use super::core::{orbit_camera_by, pan_camera_by, zoom_camera_by};
 use super::explode::translate_scene_body_delta;
 use super::gizmo::{
-    build_gizmo_patch_with, compute_gizmo_delta, resolve_explode_drag_axis,
-    step_feature_builder_gizmo_drag,
+    build_gizmo_patch_with, compute_gizmo_delta, format_length_mm_in_unit,
+    resolve_explode_drag_axis, step_feature_builder_gizmo_drag,
 };
 use super::picking::{hover_pick_with_bvh, pixel_pick_tolerance_for};
 use super::sketch::{
@@ -41,6 +41,17 @@ pub enum PointerButtonKind {
     Auxiliary,
 }
 
+/// Pending ViewCube click recorded on pointer press until drag deadzone or release resolves it.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingViewCubeClick {
+    /// Resolved ViewCube region, camera direction, and up hint at press time.
+    pub hit: calibr::view::ViewCubeHit,
+    /// Pointer X coordinate at press time in viewport-local pixels.
+    pub start_x: f64,
+    /// Pointer Y coordinate at press time in viewport-local pixels.
+    pub start_y: f64,
+}
+
 /// Active viewport pointer drag state stored off-VDOM so `viewport` and `root` handlers share it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PointerDragState {
@@ -56,6 +67,8 @@ pub struct PointerDragState {
     pub moved_px: f64,
     /// `true` once drag engagement threshold has been crossed.
     pub drag_engaged: bool,
+    /// Deferred ViewCube click pending deadzone check for click-vs-orbit disambiguation.
+    pub pending_viewcube: Option<PendingViewCubeClick>,
 }
 
 /// Captured invariant context for off-VDOM 60 Hz gizmo drag preview evaluation.
@@ -136,8 +149,14 @@ pub struct ViewportLiveData {
     pub preview_bodies: Option<BTreeMap<BodyId, SceneBody>>,
     /// Live formatted `dim_hud` delta readout produced during gizmo drag.
     pub gizmo_dim_label: Option<String>,
+    /// Active display length unit label mirrored from `StudioState::unit_label`.
+    pub unit_label: String,
     /// `true` when a gizmo drag preview updated ahead of `StudioState`.
     pub gizmo_dirty: bool,
+    /// Live ViewCube hover highlight flag updated off-VDOM without cloning `CadScene`.
+    pub viewcube_hovered: bool,
+    /// `true` when `viewcube_hovered` differs from the last synced `StudioState`.
+    pub viewcube_hover_dirty: bool,
     /// Cached SAH BVH paired with the `geometry_revision` it was built for.
     pub bvh_cache: Option<(u64, Arc<SceneBvh>)>,
     /// `StudioState::geometry_revision` currently tracked by this live slice.
@@ -193,7 +212,10 @@ impl ViewportLiveData {
             last_gizmo_screen: None,
             preview_bodies: None,
             gizmo_dim_label: None,
+            unit_label: state.unit_label.clone(),
             gizmo_dirty: false,
+            viewcube_hovered: state.viewcube_hovered || state.scene.viewcube_hovered,
+            viewcube_hover_dirty: false,
             bvh_cache: state.bvh_cache.clone(),
             bvh_geometry_revision: state.geometry_revision,
             synced_scene_revision: state.scene_revision,
@@ -221,6 +243,8 @@ pub struct LiveBridgeDelta {
     pub preview_bodies: Option<BTreeMap<BodyId, SceneBody>>,
     /// Updated 3D gizmo handles when a Feature Builder handle moves live during drag.
     pub gizmo_handles: Option<Vec<GizmoHandle>>,
+    /// Updated ViewCube hover flag when `viewcube_hover_dirty` was set.
+    pub viewcube_hovered: Option<bool>,
 }
 
 /// Sketch overlay fields transferred by [`LiveBridgeDelta`].
@@ -286,6 +310,7 @@ impl ViewportLiveSlice {
         let in_2d = state.in_sketch_session()
             || matches!(state.active_profile, WorkspaceProfile::Drafting2d);
         let in_sim = state.workspace == WorkspaceMode::Sim || state.active_sim_collector.is_some();
+        let vc_hovered = state.viewcube_hovered || state.scene.viewcube_hovered;
         let tab_id = active_tab_id_for_state(state);
         let tab_or_layout_changed = data.synced_layout_revision != state.layout_revision
             || data.synced_active_tab_id != tab_id;
@@ -301,6 +326,8 @@ impl ViewportLiveSlice {
             && data.osnap_enabled == state.osnap_enabled
             && data.ortho_enabled == state.ortho_enabled
             && data.hovered_sketch_constraint == state.hovered_sketch_constraint
+            && data.viewcube_hovered == vc_hovered
+            && data.unit_label == state.unit_label
         {
             return;
         }
@@ -309,6 +336,7 @@ impl ViewportLiveSlice {
             data.hover_dirty = false;
             data.sketch_dirty = false;
             data.gizmo_dirty = false;
+            data.viewcube_hover_dirty = false;
             data.preview_bodies = None;
             data.gizmo_context = None;
             data.last_gizmo_screen = None;
@@ -325,11 +353,15 @@ impl ViewportLiveSlice {
             data.hover = state.scene.hover;
             data.hovered_faces = state.scene.selection.hovered_faces.clone();
         }
+        if !data.viewcube_hover_dirty {
+            data.viewcube_hovered = vc_hovered;
+        }
         data.active_tool = state.active_tool;
         data.in_sketch_2d = in_2d;
         data.in_sim = in_sim;
         data.osnap_enabled = state.osnap_enabled;
         data.ortho_enabled = state.ortho_enabled;
+        data.unit_label.clone_from(&state.unit_label);
         if !data.sketch_dirty {
             data.active_sketch = state.active_sketch.clone();
             data.sketch_draw_anchor = state.sketch_draw_anchor;
@@ -393,7 +425,38 @@ impl ViewportLiveSlice {
             d.pointer_drag.action.is_some()
                 || d.pointer_drag.button.is_some()
                 || d.pointer_drag.drag_engaged
+                || d.pointer_drag.pending_viewcube.is_some()
         })
+    }
+
+    /// Returns the live ViewCube hover highlight flag currently stored in this slice.
+    #[must_use]
+    pub fn viewcube_hovered(&self) -> bool {
+        self.data.lock().ok().is_some_and(|d| d.viewcube_hovered)
+    }
+
+    /// Updates the live ViewCube hover highlight flag off-VDOM, returning `true` when changed.
+    pub fn set_viewcube_hovered_live(&self, hovered: bool) -> bool {
+        let Ok(mut data) = self.data.lock() else {
+            return false;
+        };
+        if data.viewcube_hovered == hovered {
+            return false;
+        }
+        data.viewcube_hovered = hovered;
+        data.viewcube_hover_dirty = true;
+        drop(data);
+        self.bump_revision();
+        true
+    }
+
+    /// Returns the live formatted gizmo dimension HUD readout, if any.
+    #[must_use]
+    pub fn gizmo_dim_label(&self) -> Option<String> {
+        self.data
+            .lock()
+            .ok()
+            .and_then(|d| d.gizmo_dim_label.clone())
     }
 
     /// Unconditionally resets all live fields and dirty flags from `state` after `StudioState` syncs.
@@ -728,6 +791,7 @@ impl ViewportLiveSlice {
                 pixel_pick_tolerance_for(&data.camera, data.viewport_size, 1.0).max(0.15);
             let camera = data.camera;
             let viewport_size = data.viewport_size;
+            let unit_label = data.unit_label.clone();
             let data_ref = &mut *data;
             let Some(ref mut drag) = data_ref.active_gizmo_drag else {
                 return false;
@@ -743,7 +807,7 @@ impl ViewportLiveSlice {
                     mm_per_px,
                 );
                 data_ref.last_gizmo_screen = Some([screen_x, screen_y]);
-                data_ref.gizmo_dim_label = Some(format!("{next_val:.2} mm"));
+                data_ref.gizmo_dim_label = Some(format_length_mm_in_unit(next_val, &unit_label));
                 data_ref.gizmo_dirty = true;
                 drop(data);
                 self.bump_revision();
@@ -885,7 +949,12 @@ impl ViewportLiveSlice {
         let Ok(data) = self.data.lock() else {
             return None;
         };
-        if !data.camera_dirty && !data.hover_dirty && !data.sketch_dirty && !data.gizmo_dirty {
+        if !data.camera_dirty
+            && !data.hover_dirty
+            && !data.sketch_dirty
+            && !data.gizmo_dirty
+            && !data.viewcube_hover_dirty
+        {
             return None;
         }
         let sketch_override = if data.sketch_dirty {
@@ -919,6 +988,7 @@ impl ViewportLiveSlice {
                 None
             },
             gizmo_handles,
+            viewcube_hovered: data.viewcube_hover_dirty.then_some(data.viewcube_hovered),
         })
     }
 
@@ -957,6 +1027,16 @@ impl ViewportLiveSlice {
             }
             data.in_sim = in_sim;
             data.hover_dirty = false;
+        }
+        if data.viewcube_hover_dirty {
+            if state.viewcube_hovered != data.viewcube_hovered
+                || state.scene.viewcube_hovered != data.viewcube_hovered
+            {
+                state.viewcube_hovered = data.viewcube_hovered;
+                state.scene.viewcube_hovered = data.viewcube_hovered;
+                state.bump_scene_revision();
+            }
+            data.viewcube_hover_dirty = false;
         }
         if data.sketch_dirty {
             if (state.active_sketch.is_none() || data.active_sketch_drag.is_some())

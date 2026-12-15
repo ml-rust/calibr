@@ -9,7 +9,8 @@ use calibr_axp::{ActivityPhase, ActorKind};
 
 use super::{
     DocumentSessionSnapshot, DocumentTabEntry, DocumentTabSummary, InspectorPanel,
-    SketchSessionState, StudioState, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
+    PendingCloseAction, SketchSessionState, StudioState, WorkspaceMode, WorkspaceProfile,
+    palette_items_for_profile,
 };
 use crate::document::CommandHistory;
 use crate::error::AppError;
@@ -227,10 +228,7 @@ impl StudioState {
         let resolved = pref.resolve(system_theme.or_else(crate::settings::detect_os_theme_hint));
         self.apply_resolved_theme(resolved);
         self.toast = Some((false, format!("Theme: {}", pref.label())));
-        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-        if !self.automation_enabled {
-            let _ = self.copilot.settings.save_default();
-        }
+        self.save_settings_if_interactive();
         resolved
     }
 
@@ -245,10 +243,7 @@ impl StudioState {
             ThemeMode::Light => crate::settings::ThemePreference::Light,
         };
         self.apply_resolved_theme(next);
-        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-        if !self.automation_enabled {
-            let _ = self.copilot.settings.save_default();
-        }
+        self.save_settings_if_interactive();
     }
 
     /// Toggles the expanded/collapsed state of a body node in the Left Dock feature tree.
@@ -394,6 +389,12 @@ impl StudioState {
     /// Switches active workspace mode (`Part`, `Surface`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`, `Render`).
     pub fn set_workspace(&mut self, mode: WorkspaceMode) {
         let prev_workspace = self.workspace;
+        if prev_workspace != mode {
+            let _ = self.cancel_gizmo_drag();
+            if matches!(self.inspector, InspectorPanel::FeatureBuilder(_)) {
+                self.close_feature_builder();
+            }
+        }
         if mode != WorkspaceMode::Assembly
             && (self.exploded_view || self.inspector == InspectorPanel::ExplodedView)
         {
@@ -479,6 +480,8 @@ impl StudioState {
             self.inspector_dismissed = false;
             self.toast = None;
             self.focused_semantic_id = None;
+            self.active_gizmo_handles.clear();
+            self.bump_sketch_revision();
             self.bump_layout_revision();
         }
         self.sync_active_tab_metadata();
@@ -507,10 +510,7 @@ impl StudioState {
         self.copilot.settings.studio.nav_preset =
             crate::settings::nav_preset_slug(preset).to_owned();
         self.toast = Some((false, format!("Navigation preset: {}", preset.label())));
-        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-        if !self.automation_enabled {
-            let _ = self.copilot.settings.save_default();
-        }
+        self.save_settings_if_interactive();
         preset
     }
 
@@ -722,6 +722,7 @@ impl StudioState {
         self.dim_hud = None;
         self.file_prompt = None;
         self.dirty_close_prompt = false;
+        self.pending_close_action = None;
         self.material_library_modal.open = false;
         self.design_table_modal.open = false;
         self.show_start_hub = false;
@@ -766,7 +767,7 @@ impl StudioState {
         }
     }
 
-    pub(super) fn save_settings_if_interactive(&self) {
+    pub(crate) fn save_settings_if_interactive(&self) {
         #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         if !self.automation_enabled {
             let _ = self.copilot.settings.save_default();
@@ -998,6 +999,13 @@ impl StudioState {
         self.world_callouts = snap.world_callouts;
         self.colored_callouts = snap.colored_callouts;
         self.witness_lines = snap.witness_lines;
+        self.scene.theme = self.theme;
+        if self.exploded_view {
+            let trail_color = self.explode_trail_color();
+            for line in &mut self.witness_lines {
+                line.2 = trail_color;
+            }
+        }
         self.active_tool = None;
         self.active_gizmo_handles.clear();
         self.active_gizmo_drag = None;
@@ -1202,8 +1210,41 @@ impl StudioState {
         true
     }
 
-    /// Closes the document tab at `idx` when more than one tab is open.
+    /// Returns `true` when the active document or any background open tab has unsaved edits.
+    #[must_use]
+    pub fn has_any_dirty_tab(&self) -> bool {
+        self.is_dirty()
+            || self
+                .open_tabs
+                .iter()
+                .enumerate()
+                .any(|(i, tab)| i != self.active_tab_idx && tab.dirty)
+    }
+
+    /// Closes the document tab at `idx` when clean and more than one tab is open.
+    ///
+    /// Opens [`Self::dirty_close_prompt`] with [`PendingCloseAction::CloseTab`] when the target
+    /// tab has unsaved edits.
     pub fn close_document_tab(&mut self, idx: usize) -> bool {
+        self.ensure_open_tabs_initialized();
+        if idx >= self.open_tabs.len() {
+            return false;
+        }
+        let tab_dirty = if idx == self.active_tab_idx {
+            self.is_dirty()
+        } else {
+            self.open_tabs[idx].dirty
+        };
+        if tab_dirty {
+            self.dirty_close_prompt = true;
+            self.pending_close_action = Some(PendingCloseAction::CloseTab(idx));
+            return false;
+        }
+        self.close_document_tab_force(idx)
+    }
+
+    /// Closes the document tab at `idx` unconditionally when more than one tab is open.
+    pub(crate) fn close_document_tab_force(&mut self, idx: usize) -> bool {
         self.ensure_open_tabs_initialized();
         if self.open_tabs.len() <= 1 || idx >= self.open_tabs.len() {
             return false;

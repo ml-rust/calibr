@@ -204,6 +204,10 @@ pub struct StudioState {
     pub hovered_file: Option<PathBuf>,
     /// Dirty-close confirmation guard modal shown when closing with unsaved edits.
     pub dirty_close_prompt: bool,
+    /// Deferred close target (`CloseTab(idx)` or `ExitWindow`) awaiting dirty-close confirmation.
+    pub pending_close_action: Option<super::PendingCloseAction>,
+    /// Signals the native window event loop to exit cleanly after confirming or discarding edits.
+    pub pending_window_exit: bool,
     /// Currently isolated body identifier (all other bodies hidden), if any.
     pub isolated_body: Option<BodyId>,
     /// Captured per-body visibility flags saved before entering isolate mode so un-isolating restores prior hidden states.
@@ -477,6 +481,8 @@ impl Default for StudioState {
             file_prompt: None,
             hovered_file: None,
             dirty_close_prompt: false,
+            pending_close_action: None,
+            pending_window_exit: false,
             isolated_body: None,
             pre_isolation_visibility: BTreeMap::new(),
             isolated_instance: None,

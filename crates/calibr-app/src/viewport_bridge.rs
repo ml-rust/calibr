@@ -372,8 +372,8 @@ pub(crate) fn snapshot_studio_state(state: &StudioState) -> Arc<StudioState> {
 pub(crate) type StudioSnapshotProvider =
     Arc<dyn Fn() -> Result<Arc<StudioState>, String> + Send + Sync>;
 
-/// Owned lightweight live orbit, hover, and preview overrides applied at render time
-/// without mutating or cloning `Arc<CadScene>` or `scene.bodies`.
+/// Owned lightweight live orbit, hover, gizmo, and preview overrides applied at render time
+/// without mutating or cloning `Arc<CadScene>` or `ViewportSnapshot`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveOverridesOwned {
     /// Live camera override during off-VDOM orbit, pan, or zoom.
@@ -384,8 +384,18 @@ pub(crate) struct LiveOverridesOwned {
     pub hovered_faces: Option<BTreeSet<(BodyId, FaceId)>>,
     /// Staged preview body meshes during interactive gizmo drag.
     pub preview_bodies: Option<BTreeMap<BodyId, SceneBody>>,
+    /// Live 3D gizmo handles updated during interactive drag.
+    pub gizmo_handles: Option<Vec<GizmoHandle>>,
+    /// Live ViewCube hover highlight flag updated off-VDOM.
+    pub viewcube_hovered: Option<bool>,
     /// Monotonic revision counter matching `ViewportLiveSlice::revision()`.
     pub live_revision: u64,
+    /// Monotonic revision bumped only when `active_sketch` changes during live drag.
+    pub sketch_live_revision: u64,
+    /// Monotonic revision bumped when live 2D sketch preview cursor/scribble state changes.
+    pub sketch_preview_live_revision: u64,
+    /// Monotonic revision bumped only when live `gizmo_handles` change.
+    pub gizmo_live_revision: u64,
 }
 
 impl LiveOverridesOwned {
@@ -396,6 +406,7 @@ impl LiveOverridesOwned {
             || self.hover.is_some()
             || self.hovered_faces.is_some()
             || self.preview_bodies.is_some()
+            || self.viewcube_hovered.is_some()
     }
 
     /// Borrows this owned override set as a zero-copy [`LiveFrameOverrides`] for GPU rendering.
@@ -406,7 +417,7 @@ impl LiveOverridesOwned {
             hover: self.hover,
             hovered_faces: self.hovered_faces.as_ref(),
             preview_bodies: self.preview_bodies.as_ref(),
-            viewcube_hovered: None,
+            viewcube_hovered: self.viewcube_hovered,
         }
     }
 
@@ -414,6 +425,15 @@ impl LiveOverridesOwned {
     #[must_use]
     pub(crate) fn effective_camera<'a>(&'a self, base: &'a OrbitCamera) -> &'a OrbitCamera {
         self.camera.as_ref().unwrap_or(base)
+    }
+
+    /// Returns the effective gizmo handle slice (`self.gizmo_handles` when overridden, otherwise `base`).
+    #[must_use]
+    pub(crate) fn effective_gizmo_handles<'a>(
+        &'a self,
+        base: &'a [GizmoHandle],
+    ) -> &'a [GizmoHandle] {
+        self.gizmo_handles.as_deref().unwrap_or(base)
     }
 
     /// Applies any active overrides onto a cloned [`CadScene`] for CPU fallback rendering.
@@ -433,6 +453,9 @@ impl LiveOverridesOwned {
             for (bid, body) in preview_bodies {
                 scene.bodies.insert(*bid, body.clone());
             }
+        }
+        if let Some(hovered) = self.viewcube_hovered {
+            scene.viewcube_hovered = hovered;
         }
         scene
     }
@@ -580,6 +603,21 @@ pub fn sync_bridge_live(
             BTreeSet::new()
         }
     });
+    let active_sketch_changed = delta
+        .sketch_override
+        .as_ref()
+        .is_some_and(|sk| sk.active_sketch.as_ref() != guard.latest.active_sketch.as_ref());
+    let should_clear_render_frame =
+        delta.camera.is_some() && guard.latest.render_frame_rgba.is_some();
+    let current_gizmo_slice = guard
+        .live_overrides
+        .gizmo_handles
+        .as_deref()
+        .unwrap_or(&guard.latest.gizmo_handles);
+    let gizmo_handles_changed = delta
+        .gizmo_handles
+        .as_deref()
+        .is_some_and(|handles| handles != current_gizmo_slice);
     {
         let live_ov = Arc::make_mut(&mut guard.live_overrides);
         live_ov.live_revision = delta.live_revision;
@@ -593,12 +631,23 @@ pub fn sync_bridge_live(
         if let Some(preview_bodies) = delta.preview_bodies {
             live_ov.preview_bodies = Some(preview_bodies);
         }
+        if let Some(hovered) = delta.viewcube_hovered {
+            live_ov.viewcube_hovered = Some(hovered);
+        }
+        if gizmo_handles_changed {
+            live_ov.gizmo_handles = delta.gizmo_handles;
+            live_ov.gizmo_live_revision = live_ov.gizmo_live_revision.saturating_add(1);
+        }
+        if active_sketch_changed {
+            live_ov.sketch_live_revision = live_ov.sketch_live_revision.saturating_add(1);
+        }
+        if delta.sketch_override.is_some() {
+            live_ov.sketch_preview_live_revision =
+                live_ov.sketch_preview_live_revision.saturating_add(1);
+        }
     }
-    if delta.camera.is_some() && guard.latest.render_frame_rgba.is_some() {
+    if should_clear_render_frame {
         Arc::make_mut(&mut guard.latest).render_frame_rgba = None;
-    }
-    if let Some(gizmo_handles) = delta.gizmo_handles {
-        Arc::make_mut(&mut guard.latest).gizmo_handles = gizmo_handles;
     }
     if let Some(sk) = delta.sketch_override {
         let snap = Arc::make_mut(&mut guard.latest);
@@ -647,6 +696,7 @@ pub(crate) fn build_overlay_scene(
     build_overlay_scene_with_camera(
         snap,
         &snap.scene.camera,
+        &snap.gizmo_handles,
         vp_w,
         vp_h,
         dpi_scale,
@@ -657,6 +707,7 @@ pub(crate) fn build_overlay_scene(
 fn build_overlay_scene_with_camera(
     snap: &ViewportSnapshot,
     cam: &OrbitCamera,
+    gizmo_handles: &[GizmoHandle],
     vp_w: u32,
     vp_h: u32,
     dpi_scale: f32,
@@ -801,7 +852,7 @@ fn build_overlay_scene_with_camera(
         }
     }
 
-    for g_line in gizmo_handles_to_overlay_lines(&snap.gizmo_handles) {
+    for g_line in gizmo_handles_to_overlay_lines(gizmo_handles) {
         if let (Some(pa), Some(pb)) = (
             cam.project_point(g_line.start, vp_w, vp_h),
             cam.project_point(g_line.end, vp_w, vp_h),
@@ -1419,12 +1470,13 @@ fn build_sketch_plane_grid_lines_with_camera(
 /// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
 /// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overrides`.
 pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
-    build_overlay_3d_lines_with_camera(snap, &snap.scene.camera)
+    build_overlay_3d_lines_with_camera(snap, &snap.scene.camera, &snap.gizmo_handles)
 }
 
 fn build_overlay_3d_lines_with_camera(
     snap: &ViewportSnapshot,
     cam: &OrbitCamera,
+    gizmo_handles: &[GizmoHandle],
 ) -> Vec<GpuOverlayLine3d> {
     if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
         return Vec::new();
@@ -1445,7 +1497,7 @@ fn build_overlay_3d_lines_with_camera(
         });
     }
 
-    for g_line in gizmo_handles_to_overlay_lines(&snap.gizmo_handles) {
+    for g_line in gizmo_handles_to_overlay_lines(gizmo_handles) {
         lines.push(GpuOverlayLine3d {
             start: g_line.start,
             end: g_line.end,
@@ -1765,7 +1817,7 @@ impl CameraCacheKey {
     }
 }
 
-fn has_sketch_or_callouts(snap: &ViewportSnapshot) -> bool {
+fn has_sketch_or_callouts(snap: &ViewportSnapshot, gizmo_handles: &[GizmoHandle]) -> bool {
     if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
         return false;
     }
@@ -1774,7 +1826,7 @@ fn has_sketch_or_callouts(snap: &ViewportSnapshot) -> bool {
         || !snap.active_measures.is_empty()
         || snap.world_triad_anchor.is_some()
         || !snap.witness_lines.is_empty()
-        || !snap.gizmo_handles.is_empty()
+        || !gizmo_handles.is_empty()
         || !snap.overlay_3d_lines.is_empty()
         || !snap.world_callouts.is_empty()
         || !snap.colored_callouts.is_empty()
@@ -1787,6 +1839,9 @@ struct CachedOverlay {
     sketch_revision: u64,
     scene_revision: u64,
     sketch_live_revision: u64,
+    sketch_preview_live_revision: u64,
+    gizmo_live_revision: u64,
+    hovered_sketch_constraint: Option<SketchConstraintId>,
     size: (u32, u32),
     scale_bits: u32,
     theme: ThemeMode,
@@ -1872,16 +1927,33 @@ impl CalibrViewportWidget {
         let scale_bits = dpi_scale.to_bits();
         let in_drawing = snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some();
         let sketch_live_revision = if snap.active_sketch.is_some() {
-            live_overrides.live_revision
+            live_overrides.sketch_live_revision
         } else {
             0
         };
+        let sketch_preview_live_revision = if include_sketch_preview && snap.active_sketch.is_some()
+        {
+            live_overrides.sketch_preview_live_revision
+        } else {
+            0
+        };
+        let gizmo_live_revision = live_overrides.gizmo_live_revision;
+        let hovered_sketch_constraint = if snap.active_sketch.is_some() {
+            snap.hovered_sketch_constraint
+        } else {
+            None
+        };
+        let gizmo_handles = live_overrides.effective_gizmo_handles(&snap.gizmo_handles);
         let cam = live_overrides.effective_camera(&snap.scene.camera);
-        let camera_key = has_sketch_or_callouts(snap).then(|| CameraCacheKey::from_camera(cam));
+        let camera_key =
+            has_sketch_or_callouts(snap, gizmo_handles).then(|| CameraCacheKey::from_camera(cam));
         if let Some(c) = self.cached_overlay.as_ref()
             && c.sketch_revision == snap.sketch_revision
             && c.scene_revision == snap.scene_revision
             && c.sketch_live_revision == sketch_live_revision
+            && c.sketch_preview_live_revision == sketch_preview_live_revision
+            && c.gizmo_live_revision == gizmo_live_revision
+            && c.hovered_sketch_constraint == hovered_sketch_constraint
             && c.size == (width, height)
             && c.scale_bits == scale_bits
             && c.theme == snap.theme
@@ -1894,6 +1966,7 @@ impl CalibrViewportWidget {
         let overlay = Arc::new(build_overlay_scene_with_camera(
             snap,
             cam,
+            gizmo_handles,
             width,
             height,
             dpi_scale,
@@ -1903,6 +1976,9 @@ impl CalibrViewportWidget {
             sketch_revision: snap.sketch_revision,
             scene_revision: snap.scene_revision,
             sketch_live_revision,
+            sketch_preview_live_revision,
+            gizmo_live_revision,
+            hovered_sketch_constraint,
             size: (width, height),
             scale_bits,
             theme: snap.theme,
@@ -1950,9 +2026,10 @@ impl CalibrViewportWidget {
         });
         let gpu_overlay = if needs_gpu_render {
             let cam = live_overrides.effective_camera(&snap.scene.camera);
+            let gizmo_handles = live_overrides.effective_gizmo_handles(&snap.gizmo_handles);
             Some((
                 self.get_or_build_overlay(snap, live_overrides, width, height, dpi_scale, false),
-                build_overlay_3d_lines_with_camera(snap, cam),
+                build_overlay_3d_lines_with_camera(snap, cam, gizmo_handles),
             ))
         } else {
             None
@@ -2820,6 +2897,30 @@ mod tests {
         assert!(
             Arc::ptr_eq(&ov_before, &ov_after),
             "CachedOverlay must return the cached Arc<OverlayScene> on camera-only orbit ticks"
+        );
+
+        // Updating gizmo_handles bumps gizmo_live_revision and invalidates CachedOverlay while
+        // still keeping guard.latest intact.
+        state.open_feature_builder(crate::state::FeatureBuilderKind::Chamfer);
+        let handle = *state
+            .active_gizmo_handles
+            .first()
+            .ok_or_else(|| "missing Chamfer handle".to_owned())?;
+        state.start_gizmo_drag_for_handle(handle.id, handle.kind, [400.0, 400.0]);
+        live.reset_from_state(&state);
+        live.seed_gizmo_context_from_state(&state);
+        assert!(live.update_gizmo_drag_live(400.0, 340.0));
+        assert!(sync_bridge_live(&bridge, &live));
+        let (snap_gizmo, ov_gizmo_source) = bridge
+            .lock()
+            .map_err(|e| e.to_string())
+            .map(|g| (Arc::clone(&g.latest), Arc::clone(&g.live_overrides)))?;
+        assert!(ov_gizmo_source.gizmo_live_revision > live_ov.gizmo_live_revision);
+        let ov_after_gizmo =
+            widget.get_or_build_overlay(&snap_gizmo, &ov_gizmo_source, 800, 600, 1.0, false);
+        assert!(
+            !Arc::ptr_eq(&ov_after, &ov_after_gizmo),
+            "CachedOverlay must rebuild when gizmo_live_revision advances"
         );
         Ok(())
     }

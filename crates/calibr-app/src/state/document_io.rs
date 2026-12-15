@@ -353,6 +353,7 @@ impl StudioState {
         }
         self.file_prompt = None;
         self.dirty_close_prompt = false;
+        self.sync_active_tab_metadata();
         self.record_recent_file(path.display().to_string());
         self.toast = Some((false, format!("Saved {} ({} B)", path.display(), src.len())));
         Ok(src.len())

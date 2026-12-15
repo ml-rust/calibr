@@ -22,13 +22,16 @@ use dioxus_native::{CustomWidgetAttr, NodeHandle};
 
 use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
-use crate::components::root::{LiveMountedNodes, ViewportInputFocus, register_mounted_node};
+use crate::components::root::{
+    LiveMountedNodes, ViewportInputFocus, finish_save_and_pending_close, register_mounted_node,
+    trigger_save_document,
+};
 use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
-    PointerButtonKind, PointerDragState, PopupDragMode, PopupDragState, StudioState,
-    ViewportLiveSlice, WorkspaceMode, WorkspaceProfile,
+    PendingCloseAction, PendingViewCubeClick, PointerButtonKind, PointerDragState, PopupDragMode,
+    PopupDragState, StudioState, ViewportLiveSlice, WorkspaceMode, WorkspaceProfile,
 };
 use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge, sync_bridge_live,
@@ -234,7 +237,9 @@ pub fn Viewport() -> Element {
     let mut stage_mounted: CopyValue<Option<Rc<MountedData>>> = use_hook(|| CopyValue::new(None));
     let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
     let vp_focus = try_consume_context::<Signal<Option<ViewportInputFocus>>>();
-    let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
+    let window_ctx = try_consume_context::<Arc<dyn Window>>();
+    let has_window = window_ctx.is_some();
+    let mut live_gizmo_dim_label: Signal<Option<String>> = use_signal(|| None);
 
     let widget_attr = use_hook(|| {
         let widget = CalibrViewportWidget::new(bridge.read().clone());
@@ -404,9 +409,14 @@ pub fn Viewport() -> Element {
     let live_move = viewport_live.clone();
     let live_up = viewport_live.clone();
     let live_cancel = viewport_live.clone();
+    let live_leave = viewport_live.clone();
     let live_wheel = viewport_live.clone();
     let live_proj = viewport_live.clone();
     let live_fit = viewport_live.clone();
+    let live_hud = viewport_live.clone();
+    let live_file_save = viewport_live.clone();
+    let live_discard = viewport_live.clone();
+    let live_dirty_save = viewport_live.clone();
     let live_iso = viewport_live;
 
     rsx! {
@@ -491,6 +501,14 @@ pub fn Viewport() -> Element {
                         let _ = nh.release_pointer_capture(pid);
                     }
                     let _ = live_cancel.take_pointer_drag();
+                    if live_gizmo_dim_label.peek().is_some() {
+                        live_gizmo_dim_label.set(None);
+                    }
+                },
+                onmouseleave: move |_| {
+                    if live_leave.set_viewcube_hovered_live(false) {
+                        sync_bridge_live(&bridge.read(), &live_leave);
+                    }
                 },
                 onmousedown: move |evt| {
                     let coords = evt.element_coordinates();
@@ -503,6 +521,7 @@ pub fn Viewport() -> Element {
                         meta: mods_in.meta(),
                     };
                     let mut consumed = false;
+                    let mut pending_viewcube: Option<PendingViewCubeClick> = None;
                     let action = {
                         let mut app = state.write();
                         live_down.flush_to_state(&mut app);
@@ -530,15 +549,11 @@ pub fn Viewport() -> Element {
                                 1.0,
                             )
                         {
-                            match hit.region {
-                                calibr::view::ViewCubeRegion::Face(face) => app.snap_view(face),
-                                calibr::view::ViewCubeRegion::Edge(_)
-                                | calibr::view::ViewCubeRegion::Corner(_) => {
-                                    app.snap_view_direction(hit.direction, Some(hit.up));
-                                }
-                            }
-                            consumed = true;
-                            sync_bridge(&bridge.read(), &app);
+                            pending_viewcube = Some(PendingViewCubeClick {
+                                hit,
+                                start_x: coords.x,
+                                start_y: coords.y,
+                            });
                             live_down.reset_from_state(&app);
                             None
                         } else if btn == Some(PointerButtonKind::Primary)
@@ -574,6 +589,9 @@ pub fn Viewport() -> Element {
                     };
                     if consumed {
                         live_down.set_pointer_drag(PointerDragState::default());
+                        if live_gizmo_dim_label.peek().is_some() {
+                            live_gizmo_dim_label.set(None);
+                        }
                     } else {
                         live_down.set_pointer_drag(PointerDragState {
                             action,
@@ -581,7 +599,9 @@ pub fn Viewport() -> Element {
                             last_x: coords.x,
                             last_y: coords.y,
                             moved_px: 0.0,
-                            drag_engaged: btn != Some(PointerButtonKind::Secondary),
+                            drag_engaged: pending_viewcube.is_none()
+                                && btn != Some(PointerButtonKind::Secondary),
+                            pending_viewcube,
                         });
                     }
                 },
@@ -591,10 +611,46 @@ pub fn Viewport() -> Element {
                     if let Some((w, h)) = bridge_size(&bridge.read()) {
                         live_move.set_viewport_size(w, h);
                     }
+                    if let Some(vc) = cur.pending_viewcube {
+                        let dx = coords.x - cur.last_x;
+                        let dy = coords.y - cur.last_y;
+                        let total_dist = (coords.x - vc.start_x).hypot(coords.y - vc.start_y);
+                        let next_moved = cur.moved_px + dx.hypot(dy);
+                        if total_dist >= RIGHT_CLICK_DRAG_DEADZONE_PX
+                            || next_moved >= RIGHT_CLICK_DRAG_DEADZONE_PX
+                        {
+                            live_move.set_pointer_drag(PointerDragState {
+                                action: Some(NavAction::Orbit),
+                                button: cur.button,
+                                last_x: coords.x,
+                                last_y: coords.y,
+                                moved_px: next_moved.max(total_dist),
+                                drag_engaged: true,
+                                pending_viewcube: None,
+                            });
+                            live_move.orbit_by_live(coords.x - vc.start_x, coords.y - vc.start_y);
+                            sync_bridge_live(&bridge.read(), &live_move);
+                        } else {
+                            live_move.set_pointer_drag(PointerDragState {
+                                action: None,
+                                button: cur.button,
+                                last_x: coords.x,
+                                last_y: coords.y,
+                                moved_px: next_moved,
+                                drag_engaged: false,
+                                pending_viewcube: Some(vc),
+                            });
+                        }
+                        return;
+                    }
                     if live_move.is_gizmo_or_sketch_active(cur.action.is_none()) {
                         if live_move.has_active_gizmo_drag() {
                             if live_move.update_gizmo_drag_live(coords.x, coords.y) {
                                 sync_bridge_live(&bridge.read(), &live_move);
+                                let next_label = live_move.gizmo_dim_label();
+                                if *live_gizmo_dim_label.peek() != next_label {
+                                    live_gizmo_dim_label.set(next_label);
+                                }
                             }
                             return;
                         }
@@ -619,6 +675,7 @@ pub fn Viewport() -> Element {
                             last_y: coords.y,
                             moved_px: next_moved,
                             drag_engaged: engaged,
+                            pending_viewcube: None,
                         });
                         if !engaged {
                             return;
@@ -631,16 +688,16 @@ pub fn Viewport() -> Element {
                         }
                         sync_bridge_live(&bridge.read(), &live_move);
                     } else if cur.button.is_none() {
-                        // ViewCube hover detection (writes state only on transition to avoid VDOM churn).
-                        let (show_vc, cur_vc_hovered, fallback_vp_size, fallback_cam) = {
+                        // Zero-clone ViewCube hover detection routed through ViewportLiveSlice.
+                        let (show_vc, fallback_vp_size, fallback_cam) = {
                             let app = state.peek();
                             (
                                 app.scene.show_viewcube && app.workspace != WorkspaceMode::Drawing,
-                                app.viewcube_hovered,
                                 app.viewport_size,
                                 app.scene.camera,
                             )
                         };
+                        let cur_vc_hovered = live_move.viewcube_hovered();
                         let (vp_w, vp_h) = bridge_size(&bridge.read()).unwrap_or(fallback_vp_size);
                         let cam = live_move.camera().unwrap_or(fallback_cam);
                         let next_vc_hovered = show_vc
@@ -653,14 +710,10 @@ pub fn Viewport() -> Element {
                                 1.0,
                             )
                             .is_some();
-                        if next_vc_hovered != cur_vc_hovered {
-                            let mut app = state.write();
-                            live_move.flush_to_state(&mut app);
-                            app.viewcube_hovered = next_vc_hovered;
-                            app.scene.viewcube_hovered = next_vc_hovered;
-                            app.bump_scene_revision();
-                            sync_bridge(&bridge.read(), &app);
-                            live_move.reset_from_state(&app);
+                        if next_vc_hovered != cur_vc_hovered
+                            && live_move.set_viewcube_hovered_live(next_vc_hovered)
+                        {
+                            sync_bridge_live(&bridge.read(), &live_move);
                         }
                         // Live cached-BVH hover picking (repaints only when hovered entity changes).
                         if !next_vc_hovered
@@ -678,11 +731,29 @@ pub fn Viewport() -> Element {
                             last_y: coords.y,
                             moved_px: cur.moved_px + dx.hypot(dy),
                             drag_engaged: cur.drag_engaged,
+                            pending_viewcube: cur.pending_viewcube,
                         });
                     }
                 },
                 onmouseup: move |evt| {
                     let cur = live_up.take_pointer_drag();
+                    if live_gizmo_dim_label.peek().is_some() {
+                        live_gizmo_dim_label.set(None);
+                    }
+                    if let Some(vc) = cur.pending_viewcube {
+                        let mut app = state.write();
+                        live_up.flush_to_state(&mut app);
+                        match vc.hit.region {
+                            calibr::view::ViewCubeRegion::Face(face) => app.snap_view(face),
+                            calibr::view::ViewCubeRegion::Edge(_)
+                            | calibr::view::ViewCubeRegion::Corner(_) => {
+                                app.snap_view_direction(vc.hit.direction, Some(vc.hit.up));
+                            }
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                        live_up.reset_from_state(&app);
+                        return;
+                    }
                     {
                         let mut app = state.write();
                         live_up.flush_to_state(&mut app);
@@ -1273,6 +1344,13 @@ pub fn Viewport() -> Element {
 
             // Floating viewport numeric/expression HUD (`Tab` between dims, `Enter` commit)
             if let Some(hud) = dim_hud {
+                {
+                    let live_dim_override = if live_hud.has_active_gizmo_drag() {
+                        live_gizmo_dim_label.read().clone()
+                    } else {
+                        None
+                    };
+                    rsx! {
                 div { class: "dim-hud-wrap",
                     div { class: "dim-hud",
                     div { class: "dim-hud-header",
@@ -1287,11 +1365,16 @@ pub fn Viewport() -> Element {
                                 "dim-hud-row"
                             };
                             let unit_badge = infer_dim_hud_unit(name);
+                            let display_val = if idx == 0 {
+                                live_dim_override.as_ref().unwrap_or(val)
+                            } else {
+                                val
+                            };
                             rsx! {
                                 UnitExprInput {
                                     key: "hud-{idx}-{name}",
                                     label: name.clone(),
-                                    value: val.clone(),
+                                    value: display_val.clone(),
                                     unit: unit_badge.to_owned(),
                                     focused: idx == hud.active_idx,
                                     wrapper_class: Some(row_cls.to_owned()),
@@ -1390,6 +1473,8 @@ pub fn Viewport() -> Element {
                         }
                     }
                 }
+                }
+                    }
                 }
             }
 
@@ -1766,6 +1851,7 @@ pub fn Viewport() -> Element {
                                 onclick: move |_| {
                                     let mut app = state.write();
                                     app.file_prompt = None;
+                                    app.pending_close_action = None;
                                     app.text_input_focused = false;
                                 },
                                 "×"
@@ -1798,13 +1884,17 @@ pub fn Viewport() -> Element {
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         app.file_prompt = None;
+                                        app.pending_close_action = None;
                                         app.text_input_focused = false;
                                     },
                                     "Cancel"
                                 }
                                 button {
                                     class: "primary-btn",
-                                    onclick: move |_| {
+                                    onclick: {
+                                        let win_save = window_ctx.clone();
+                                        let live_save = live_file_save.clone();
+                                        move |_| {
                                         let prompt = state.read().file_prompt.clone();
                                         if let Some(fp) = prompt {
                                             match fp.mode {
@@ -1824,13 +1914,26 @@ pub fn Viewport() -> Element {
                                                 }
                                                 FilePromptMode::Save => {
                                                     let mut app = state.write();
+                                                    live_save.flush_to_state(&mut app);
                                                     let path = Path::new(&fp.path_input);
-                                                    if let Err(err) = app.save_document(path) {
-                                                        app.toast = Some((true, format!("{err}")));
+                                                    match app.save_document(path) {
+                                                        Ok(_) => {
+                                                            app.text_input_focused = false;
+                                                            finish_save_and_pending_close(
+                                                                &mut app,
+                                                                win_save.as_ref(),
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            app.toast =
+                                                                Some((true, format!("{err}")));
+                                                        }
                                                     }
                                                     sync_bridge(&bridge.read(), &app);
+                                                    live_save.reset_from_state(&app);
                                                 }
                                             }
+                                        }
                                         }
                                     },
                                     match prompt.mode {
@@ -1853,7 +1956,9 @@ pub fn Viewport() -> Element {
                             button {
                                 class: "icon-btn",
                                 onclick: move |_| {
-                                    state.write().dirty_close_prompt = false;
+                                    let mut app = state.write();
+                                    app.dirty_close_prompt = false;
+                                    app.pending_close_action = None;
                                 },
                                 "×"
                             }
@@ -1866,33 +1971,100 @@ pub fn Viewport() -> Element {
                                 button {
                                     class: "secondary-btn",
                                     onclick: move |_| {
-                                        state.write().dirty_close_prompt = false;
+                                        let mut app = state.write();
+                                        app.dirty_close_prompt = false;
+                                        app.pending_close_action = None;
                                     },
                                     "Cancel"
                                 }
                                 button {
                                     class: "secondary-btn",
-                                    onclick: move |_| {
+                                    onclick: {
+                                        let win_discard = window_ctx.clone();
+                                        let live_disc = live_discard.clone();
+                                        move |_| {
                                         let mut app = state.write();
-                                        app.history.dirty = false;
+                                        let action = app.pending_close_action.take();
                                         app.dirty_close_prompt = false;
-                                        app.toast = Some((false, "Unsaved changes discarded".to_string()));
+                                        match action {
+                                            Some(PendingCloseAction::CloseTab(idx)) => {
+                                                if idx == app.active_tab_idx {
+                                                    app.history.dirty = false;
+                                                    app.sync_active_tab_metadata();
+                                                } else if let Some(tab) = app.open_tabs.get_mut(idx)
+                                                {
+                                                    tab.dirty = false;
+                                                }
+                                                if app.open_tabs.len() > 1 {
+                                                    let _ = app.close_document_tab_force(idx);
+                                                } else {
+                                                    let _ = app.dispatch_human_action(
+                                                        &calibr_axp::StudioAction::HubOpen,
+                                                    );
+                                                }
+                                            }
+                                            Some(PendingCloseAction::ExitWindow) => {
+                                                app.history.dirty = false;
+                                                for tab in &mut app.open_tabs {
+                                                    tab.dirty = false;
+                                                }
+                                                app.pending_window_exit = true;
+                                                if let Some(ref win) = win_discard {
+                                                    win.request_redraw();
+                                                }
+                                            }
+                                            None => {
+                                                app.history.dirty = false;
+                                            }
+                                        }
+                                        app.toast =
+                                            Some((false, "Unsaved changes discarded".to_string()));
+                                        sync_bridge(&bridge.read(), &app);
+                                        live_disc.reset_from_state(&app);
+                                        }
                                     },
                                     "Discard Changes"
                                 }
                                 button {
                                     class: "primary-btn",
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        let target_path = app
-                                            .history
-                                            .file_path
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                std::path::PathBuf::from(&app.doc_title)
-                                            });
-                                        if let Err(err) = app.save_document(&target_path) {
-                                            app.toast = Some((true, format!("Save failed: {err}")));
+                                    onclick: {
+                                        let win_save = window_ctx.clone();
+                                        let live_save = live_dirty_save.clone();
+                                        move |_| {
+                                        {
+                                            let mut app = state.write();
+                                            live_save.flush_to_state(&mut app);
+                                            let action = app.pending_close_action;
+                                            app.dirty_close_prompt = false;
+                                            match action {
+                                                Some(PendingCloseAction::CloseTab(idx))
+                                                    if idx != app.active_tab_idx =>
+                                                {
+                                                    let _ = app.switch_document_tab(idx);
+                                                }
+                                                Some(PendingCloseAction::ExitWindow)
+                                                    if !app.is_dirty() =>
+                                                {
+                                                    if let Some(d_idx) = app
+                                                        .open_tabs
+                                                        .iter()
+                                                        .position(|tab| tab.dirty)
+                                                    {
+                                                        let _ = app.switch_document_tab(d_idx);
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                            live_save.reset_from_state(&app);
+                                        }
+                                        trigger_save_document(
+                                            state,
+                                            bridge,
+                                            Some(&live_save),
+                                            win_save.as_ref(),
+                                            false,
+                                        );
                                         }
                                     },
                                     "Save"

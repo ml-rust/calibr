@@ -2461,14 +2461,17 @@ fn feature_builder_3d_handles_drag_and_chamfer_lifecycle() -> Result<(), AppErro
     live.seed_gizmo_context_from_state(&state);
     assert!(live.update_gizmo_drag_live(400.0, 460.0));
     assert!(sync_bridge_live(&bridge, &live));
-    let live_dir2_z = bridge
-        .lock()
-        .map_err(|_| AppError::Render("bridge mutex poisoned".to_owned()))?
-        .latest
-        .gizmo_handles
-        .get(1)
-        .map(|h| h.origin[2])
-        .ok_or_else(|| AppError::Render("missing dir2 handle on bridge".to_owned()))?;
+    let live_dir2_z = {
+        let guard = bridge
+            .lock()
+            .map_err(|_| AppError::Render("bridge mutex poisoned".to_owned()))?;
+        guard
+            .live_overrides
+            .effective_gizmo_handles(&guard.latest.gizmo_handles)
+            .get(1)
+            .map(|h| h.origin[2])
+            .ok_or_else(|| AppError::Render("missing dir2 handle on bridge".to_owned()))?
+    };
     assert!(live_dir2_z < -10.5);
     live.flush_to_state(&mut state);
     assert!(state.commit_gizmo_drag()?);
@@ -2554,4 +2557,280 @@ fn feature_builder_3d_handles_drag_and_chamfer_lifecycle() -> Result<(), AppErro
     assert_eq!(body_state.inspector, InspectorPanel::Hidden);
     assert!(body_state.active_gizmo_handles.is_empty());
     Ok(())
+}
+
+#[test]
+fn set_workspace_clears_feature_builder_handles_and_cancels_active_drag() -> Result<(), AppError> {
+    for target in [
+        WorkspaceMode::Render,
+        WorkspaceMode::Cam,
+        WorkspaceMode::Motion,
+        WorkspaceMode::Drawing,
+        WorkspaceMode::Assembly,
+    ] {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        state.open_feature_builder(FeatureBuilderKind::Chamfer);
+        assert_eq!(state.active_gizmo_handles.len(), 1);
+        assert!(matches!(state.inspector, InspectorPanel::FeatureBuilder(_)));
+
+        let handle = state.active_gizmo_handles[0];
+        state.start_gizmo_drag_for_handle(handle.id, handle.kind, [400.0, 400.0]);
+        assert!(state.active_gizmo_drag.is_some());
+        assert!(state.dim_hud.is_some());
+
+        state.set_workspace(target);
+        assert_eq!(state.workspace, target);
+        assert!(state.active_gizmo_drag.is_none());
+        assert_eq!(state.dim_hud, None);
+        assert!(
+            !matches!(state.inspector, InspectorPanel::FeatureBuilder(_)),
+            "expected workspace switch to {target:?} to close FeatureBuilder"
+        );
+        assert!(
+            state.active_gizmo_handles.is_empty(),
+            "expected workspace switch to {target:?} to clear FeatureBuilder handles"
+        );
+    }
+
+    // Reopening a Feature Builder while another drag is active cancels the stale drag and HUD.
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.open_feature_builder(FeatureBuilderKind::Chamfer);
+    let handle = state.active_gizmo_handles[0];
+    state.start_gizmo_drag_for_handle(handle.id, handle.kind, [400.0, 400.0]);
+    assert!(state.active_gizmo_drag.is_some());
+    state.open_feature_builder(FeatureBuilderKind::Fillet);
+    assert!(state.active_gizmo_drag.is_none());
+    assert!(state.dim_hud.is_none());
+    assert_eq!(
+        state.active_gizmo_handles.first().map(|h| h.kind),
+        Some(GizmoKind::FilletRadiusHandle)
+    );
+    Ok(())
+}
+
+#[test]
+fn non_blind_extrude_and_empty_scene_cut_fillet_chamfer_emit_no_handles() -> Result<(), AppError> {
+    use calibr_axp::StudioAction;
+
+    let mut state = StudioState::blank();
+    state.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: Some(0.0),
+        body_id: None,
+        face_index: None,
+    })?;
+    state.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [0.0, 0.0],
+        max: [30.0, 20.0],
+    })?;
+
+    state.open_feature_builder(FeatureBuilderKind::Extrude);
+    assert_eq!(state.active_gizmo_handles.len(), 1);
+
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "end_condition".to_owned(),
+        value: "ThroughAll".to_owned(),
+    })?;
+    assert!(
+        state.active_gizmo_handles.is_empty(),
+        "expected Extrude with ThroughAll end_condition to emit no handles"
+    );
+
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "end_condition".to_owned(),
+        value: "Up to Next".to_owned(),
+    })?;
+    assert!(
+        state.active_gizmo_handles.is_empty(),
+        "expected Extrude with Up to Next end_condition to emit no handles"
+    );
+
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "end_condition".to_owned(),
+        value: "Blind".to_owned(),
+    })?;
+    assert_eq!(state.active_gizmo_handles.len(), 1);
+
+    // Cut, Fillet, and Chamfer must emit zero handles when the scene has no bodies.
+    let mut empty = StudioState::blank();
+    assert!(empty.scene.bodies.is_empty());
+    for kind in [
+        FeatureBuilderKind::Cut,
+        FeatureBuilderKind::Fillet,
+        FeatureBuilderKind::Chamfer,
+    ] {
+        empty.open_feature_builder(kind);
+        assert!(
+            empty.active_gizmo_handles.is_empty(),
+            "expected {kind:?} on an empty scene to emit no handles"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn live_overrides_update_gizmo_revision_without_cloning_snapshot() -> Result<(), AppError> {
+    use std::sync::Arc;
+
+    use crate::state::ViewportLiveSlice;
+    use crate::viewport_bridge::{new_shared_bridge, sync_bridge_live};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.unit_label = "cm".to_owned();
+    state.open_feature_builder(FeatureBuilderKind::Chamfer);
+    let handle = *state
+        .active_gizmo_handles
+        .first()
+        .ok_or_else(|| AppError::Render("missing Chamfer handle".to_owned()))?;
+    let undo_before = state.history.undo_stack.undo_len();
+
+    let bridge = new_shared_bridge(&state);
+    let live = ViewportLiveSlice::new(&state);
+    let (snap_before, gizmo_rev_before, sketch_rev_before) = {
+        let guard = bridge
+            .lock()
+            .map_err(|_| AppError::Render("bridge mutex poisoned".to_owned()))?;
+        (
+            Arc::clone(&guard.latest),
+            guard.live_overrides.gizmo_live_revision,
+            guard.live_overrides.sketch_live_revision,
+        )
+    };
+
+    // Camera-only orbit must neither clone latest nor bump sketch/gizmo overlay revisions.
+    live.orbit_by_live(18.0, -9.0);
+    assert!(sync_bridge_live(&bridge, &live));
+    {
+        let guard = bridge
+            .lock()
+            .map_err(|_| AppError::Render("bridge mutex poisoned".to_owned()))?;
+        assert!(Arc::ptr_eq(&snap_before, &guard.latest));
+        assert_eq!(guard.live_overrides.gizmo_live_revision, gizmo_rev_before);
+        assert_eq!(guard.live_overrides.sketch_live_revision, sketch_rev_before);
+    }
+
+    // ViewCube hover transitions go through LiveOverridesOwned without cloning ViewportSnapshot.
+    assert!(live.set_viewcube_hovered_live(true));
+    assert!(sync_bridge_live(&bridge, &live));
+    {
+        let guard = bridge
+            .lock()
+            .map_err(|_| AppError::Render("bridge mutex poisoned".to_owned()))?;
+        assert!(Arc::ptr_eq(&snap_before, &guard.latest));
+        assert_eq!(guard.live_overrides.viewcube_hovered, Some(true));
+        assert_eq!(guard.live_overrides.gizmo_live_revision, gizmo_rev_before);
+    }
+
+    // Live 3D Feature Builder handle drag updates gizmo_live_revision & dim readout with 0 snapshot clones.
+    state.start_gizmo_drag_for_handle(handle.id, handle.kind, [400.0, 400.0]);
+    live.reset_from_state(&state);
+    live.seed_gizmo_context_from_state(&state);
+    assert!(live.update_gizmo_drag_live(400.0, 340.0));
+    let dim_label = live
+        .gizmo_dim_label()
+        .ok_or_else(|| AppError::Render("missing live gizmo_dim_label".to_owned()))?;
+    assert!(
+        dim_label.ends_with(" cm"),
+        "expected live readout formatted in cm, got {dim_label}"
+    );
+    assert!(sync_bridge_live(&bridge, &live));
+    {
+        let guard = bridge
+            .lock()
+            .map_err(|_| AppError::Render("bridge mutex poisoned".to_owned()))?;
+        assert!(
+            Arc::ptr_eq(&snap_before, &guard.latest),
+            "expected gizmo drag sync to keep ViewportSnapshot Arc intact"
+        );
+        assert!(guard.live_overrides.gizmo_live_revision > gizmo_rev_before);
+        assert_eq!(guard.live_overrides.sketch_live_revision, sketch_rev_before);
+        let live_handles = guard.live_overrides.gizmo_handles.as_ref().ok_or_else(|| {
+            AppError::Render("expected gizmo_handles in live_overrides".to_owned())
+        })?;
+        assert!(live_handles[0].length_mm > handle.length_mm);
+    }
+
+    live.flush_to_state(&mut state);
+    assert!(state.commit_gizmo_drag()?);
+    assert_eq!(state.history.undo_stack.undo_len(), undo_before);
+    if let InspectorPanel::FeatureBuilder(ref fb) = state.inspector {
+        assert!(
+            fb.primary_value.ends_with(" cm"),
+            "expected commit_gizmo_drag to write value in cm, got {}",
+            fb.primary_value
+        );
+    } else {
+        return Err(AppError::Render(
+            "expected FeatureBuilder panel to remain open after gizmo commit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_tab_close_document_tab_prompts_on_dirty_tab() -> Result<(), AppError> {
+    use crate::state::PendingCloseAction;
+
+    let mut state = StudioState::blank();
+    state.apply_param_edit("tab_a_len", "55 mm")?;
+    assert!(state.is_dirty());
+
+    let idx_b = state.new_document_tab();
+    assert_eq!(idx_b, 1);
+    assert_eq!(state.active_tab_idx, 1);
+    assert!(!state.is_dirty());
+    assert_eq!(state.doc_tab_summaries().len(), 2);
+
+    // Closing a dirty background tab in multi-tab mode must prompt rather than discard edits.
+    assert!(!state.close_document_tab(0));
+    assert!(state.dirty_close_prompt);
+    assert_eq!(
+        state.pending_close_action,
+        Some(PendingCloseAction::CloseTab(0))
+    );
+    assert_eq!(state.doc_tab_summaries().len(), 2);
+
+    // Clear the prompt and dirty the active tab; closing it must also prompt with CloseTab(1).
+    state.dismiss_overlays();
+    assert!(!state.dirty_close_prompt);
+    assert_eq!(state.pending_close_action, None);
+    state.apply_param_edit("tab_b_len", "12 mm")?;
+    assert!(!state.close_document_tab(1));
+    assert!(state.dirty_close_prompt);
+    assert_eq!(
+        state.pending_close_action,
+        Some(PendingCloseAction::CloseTab(1))
+    );
+    assert_eq!(state.doc_tab_summaries().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn restore_tab_snapshot_syncs_scene_theme_and_exploded_witness_lines() {
+    use calibr::view::ThemeMode;
+
+    let mut state = StudioState::blank();
+    state.apply_resolved_theme(ThemeMode::Dark);
+    let dark_trail = state.explode_trail_color();
+    state.exploded_view = true;
+    state
+        .witness_lines
+        .push(([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], dark_trail));
+
+    let idx_b = state.new_document_tab();
+    assert_eq!(idx_b, 1);
+    state.apply_resolved_theme(ThemeMode::Light);
+    let light_trail = state.explode_trail_color();
+    assert_ne!(dark_trail, light_trail);
+
+    // Switching back to tab 0 invokes restore_tab_snapshot, which must sync scene.theme and
+    // refresh active exploded witness line colors to match the current global theme.
+    assert!(state.switch_document_tab(0));
+    assert_eq!(state.theme, ThemeMode::Light);
+    assert_eq!(state.scene.theme, ThemeMode::Light);
+    assert!(state.exploded_view);
+    assert_eq!(state.witness_lines[0].2, light_trail);
 }

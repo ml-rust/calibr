@@ -188,6 +188,7 @@ pub fn TopBar() -> Element {
 
     let file_menu_select = {
         let live = viewport_live.clone();
+        let win = os_window.clone();
         Callback::new(move |choice: String| match choice.as_str() {
             "home" => {
                 let mut app = state.write();
@@ -209,10 +210,10 @@ pub fn TopBar() -> Element {
                 trigger_open_file(state, bridge);
             }
             "save" => {
-                trigger_save_document(state, bridge, false);
+                trigger_save_document(state, bridge, live.as_ref(), win.as_ref(), false);
             }
             "save_as" => {
-                trigger_save_document(state, bridge, true);
+                trigger_save_document(state, bridge, live.as_ref(), win.as_ref(), true);
             }
             "import" => {
                 trigger_import_file(state, bridge);

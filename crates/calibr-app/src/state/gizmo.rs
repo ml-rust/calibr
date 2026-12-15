@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use cadr::brep::{EdgeId, FaceId, Profile2d, ProfileLoop2d, ProfileSegment2d, TessellationLod};
 use calibr::features::EvaluatorConfig;
-use calibr::model::{BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
+use calibr::model::{
+    BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp, Quantity, Unit, parse_unit,
+};
 use calibr::sketch::extract_profiles;
 use calibr::view::{DisplayMaterial, GizmoHandle, GizmoKind, OrbitCamera, pick_gizmo_handle};
 
@@ -25,6 +27,22 @@ const EDGE_BISECTOR_FALLBACK: [f64; 3] = [
     -std::f64::consts::FRAC_1_SQRT_2,
     std::f64::consts::FRAC_1_SQRT_2,
 ];
+
+pub(super) fn format_length_mm_in_unit(val_mm: f64, unit_label: &str) -> String {
+    let unit = parse_unit(unit_label)
+        .ok()
+        .filter(|u| u.is_length())
+        .unwrap_or(Unit::Mm);
+    let converted = Quantity::from_unit(val_mm, Unit::Mm)
+        .and_then(|q| q.to_unit(unit))
+        .unwrap_or(val_mm);
+    let decimals = match unit {
+        Unit::M | Unit::Ft => 4,
+        Unit::Cm | Unit::In => 3,
+        _ => 2,
+    };
+    format!("{converted:.decimals$} {}", unit.as_str())
+}
 
 fn feature_builder_default_value(
     kind: FeatureBuilderKind,
@@ -203,10 +221,10 @@ pub(crate) fn compute_feature_builder_gizmo_delta(
         let sx = f64::from(s1[0] - s0[0]);
         let sy = f64::from(s1[1] - s0[1]);
         let len = sx.hypot(sy);
-        if len > 1e-3 {
+        if len > 2.0 {
             let dx = screen_x - drag.start_screen[0];
             let dy = screen_y - drag.start_screen[1];
-            return ((dx * sx + dy * sy) / len) * mm_per_px;
+            return ((dx * sx + dy * sy) / len) * (5.0 / len);
         }
     }
     (drag.start_screen[1] - screen_y) * mm_per_px
@@ -565,6 +583,14 @@ impl StudioState {
         if let InspectorPanel::FeatureBuilder(ref fb) = self.inspector {
             match fb.kind {
                 FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut => {
+                    if (fb.kind == FeatureBuilderKind::Cut && self.scene.bodies.is_empty())
+                        || !matches!(
+                            fb.end_condition.trim().to_ascii_lowercase().as_str(),
+                            "" | "blind"
+                        )
+                    {
+                        return;
+                    }
                     let default_depth =
                         feature_builder_default_value(fb.kind, FeatureBuilderDragTarget::Primary);
                     let primary_dist = self
@@ -637,6 +663,9 @@ impl StudioState {
                     }
                 }
                 FeatureBuilderKind::Fillet | FeatureBuilderKind::Chamfer => {
+                    if self.scene.bodies.is_empty() {
+                        return;
+                    }
                     let target_body = fb
                         .target_body_id
                         .map(BodyId)
@@ -944,7 +973,7 @@ impl StudioState {
             }
         };
         let initial_hud_val = if fb_target.is_some() {
-            format!("{fb_base_value:.2} mm")
+            format_length_mm_in_unit(fb_base_value, &self.unit_label)
         } else {
             "0.00 mm".to_string()
         };
@@ -1136,7 +1165,7 @@ impl StudioState {
             if let Some(ref mut hud) = self.dim_hud
                 && let Some(slot) = hud.fields.first_mut()
             {
-                slot.1 = format!("{next_val:.2} mm");
+                slot.1 = format_length_mm_in_unit(next_val, &self.unit_label);
             }
             self.bump_sketch_revision();
             return;
@@ -1269,7 +1298,7 @@ impl StudioState {
         if let Some(target) = drag.feature_builder_target {
             let next_val =
                 (drag.feature_builder_base_value + drag.current_delta_mm).clamp(0.1, 1000.0);
-            let formatted = format!("{next_val:.2} mm");
+            let formatted = format_length_mm_in_unit(next_val, &self.unit_label);
             let mut updated = false;
             let param_label = match target {
                 FeatureBuilderDragTarget::Primary => "parameter",

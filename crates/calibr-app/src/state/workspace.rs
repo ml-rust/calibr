@@ -1110,6 +1110,15 @@ pub enum FilePromptMode {
     Save,
 }
 
+/// Deferred close operation awaiting user confirmation in [`StudioState::dirty_close_prompt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCloseAction {
+    /// Close the document tab at the given zero-based index.
+    CloseTab(usize),
+    /// Exit the desktop application window.
+    ExitWindow,
+}
+
 /// Pure-Rust file path prompt dialog state (`Ctrl+O` / `Ctrl+S`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePromptState {

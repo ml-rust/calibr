@@ -81,17 +81,17 @@ pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start
 pub use studio_state::StudioState;
 pub use tool_setup::{ToolSetupKind, ToolSetupState};
 pub use viewport_live::{
-    LiveBridgeDelta, LiveGizmoContext, LiveSketchDelta, PointerButtonKind, PointerDragState,
-    ViewportLiveData, ViewportLiveSlice,
+    LiveBridgeDelta, LiveGizmoContext, LiveSketchDelta, PendingViewCubeClick, PointerButtonKind,
+    PointerDragState, ViewportLiveData, ViewportLiveSlice,
 };
 pub use workspace::{
     AssemblyComponentRecord, BodyTreeRow, CommandPaletteItem, CommandPaletteState,
     DockResizeTarget, DocumentTabSummary, DrawingSheetConfig, FeatureBuilderKind,
     FeatureBuilderState, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
     InspectorPanel, LEFT_DOCK_MAX_PX, LEFT_DOCK_MIN_PX, LEFT_DOCK_WIDTH_PX, LayoutMetrics,
-    MIN_VIEWPORT_WIDTH_PX, ParamRow, PartCollectorTarget, PopupDragMode, PopupDragState,
-    RIGHT_INSPECTOR_MAX_PX, RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX,
-    SidebarDragItem, SketchSessionState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX,
+    MIN_VIEWPORT_WIDTH_PX, ParamRow, PartCollectorTarget, PendingCloseAction, PopupDragMode,
+    PopupDragState, RIGHT_INSPECTOR_MAX_PX, RIGHT_INSPECTOR_MIN_PX, RIGHT_INSPECTOR_WIDTH_PX,
+    STATUS_BAR_HEIGHT_PX, SidebarDragItem, SketchSessionState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX,
     WORKSPACE_RAIL_WIDTH_PX, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
     responsive_dock_widths,
 };

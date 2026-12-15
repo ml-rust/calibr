@@ -155,7 +155,7 @@ pub(crate) fn trigger_new_document_tab(
     }
 }
 
-/// Closes `tab_idx` (or the active tab when `None`), prompting on dirty single tabs or
+/// Closes `tab_idx` (or the active tab when `None`), prompting on dirty tabs or
 /// opening the Start Hub when the last clean tab closes.
 pub(crate) fn trigger_close_document_tab(
     mut state: Signal<StudioState>,
@@ -173,8 +173,7 @@ pub(crate) fn trigger_close_document_tab(
         if let Some(slice) = viewport_live {
             slice.reset_from_state(&app);
         }
-    } else if app.is_dirty() {
-        app.dirty_close_prompt = true;
+    } else if app.dirty_close_prompt {
         sync_bridge(&bridge.read(), &app);
     } else {
         let _ = app.dispatch_human_action(&calibr_axp::StudioAction::HubOpen);
@@ -185,15 +184,64 @@ pub(crate) fn trigger_close_document_tab(
     }
 }
 
+/// Completes a deferred [`PendingCloseAction`](crate::state::PendingCloseAction) after a
+/// document save succeeds.
+pub(crate) fn finish_save_and_pending_close(
+    app: &mut StudioState,
+    window_ctx: Option<&Arc<dyn Window>>,
+) {
+    app.sync_active_tab_metadata();
+    let Some(action) = app.pending_close_action.take() else {
+        return;
+    };
+    match action {
+        crate::state::PendingCloseAction::CloseTab(idx) => {
+            if app.open_tabs.len() > 1 {
+                let _ = app.close_document_tab_force(idx);
+            } else {
+                let _ = app.dispatch_human_action(&calibr_axp::StudioAction::HubOpen);
+            }
+        }
+        crate::state::PendingCloseAction::ExitWindow => {
+            if let Some(next_dirty_idx) = app
+                .open_tabs
+                .iter()
+                .enumerate()
+                .position(|(i, tab)| i != app.active_tab_idx && tab.dirty)
+            {
+                let _ = app.switch_document_tab(next_dirty_idx);
+                app.dirty_close_prompt = true;
+                app.pending_close_action = Some(crate::state::PendingCloseAction::ExitWindow);
+            } else {
+                app.pending_window_exit = true;
+                if let Some(win) = window_ctx {
+                    win.request_redraw();
+                }
+            }
+        }
+    }
+}
+
 /// Saves the active document (or opens Save As when `save_as` is true) without holding
 /// `state.write()` across blocking native file dialogs.
 pub(crate) fn trigger_save_document(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
+    viewport_live: Option<&ViewportLiveSlice>,
+    window_ctx: Option<&Arc<dyn Window>>,
     save_as: bool,
 ) {
-    let (existing_path, default_dir, default_name) = {
+    {
         let app = state.read();
+        if app.import_in_progress || app.file_prompt.is_some() {
+            return;
+        }
+    }
+    let (existing_path, default_dir, default_name) = {
+        let mut app = state.write();
+        if let Some(slice) = viewport_live {
+            slice.flush_to_state(&mut app);
+        }
         let dir = app
             .history
             .file_path
@@ -204,10 +252,14 @@ pub(crate) fn trigger_save_document(
     };
     if !save_as && let Some(existing) = existing_path {
         let mut app = state.write();
-        if let Err(err) = app.save_document(&existing) {
-            app.toast = Some((true, format!("Save failed: {err}")));
+        match app.save_document(&existing) {
+            Ok(_) => finish_save_and_pending_close(&mut app, window_ctx),
+            Err(err) => app.toast = Some((true, format!("Save failed: {err}"))),
         }
         sync_bridge(&bridge.read(), &app);
+        if let Some(slice) = viewport_live {
+            slice.reset_from_state(&app);
+        }
         return;
     }
     if has_native_file_dialog() {
@@ -218,10 +270,16 @@ pub(crate) fn trigger_save_document(
         };
         if let Some(path) = save_file_dialog(&default_name, dir) {
             let mut app = state.write();
-            if let Err(err) = app.save_document(&path) {
-                app.toast = Some((true, format!("Save failed: {err}")));
+            match app.save_document(&path) {
+                Ok(_) => finish_save_and_pending_close(&mut app, window_ctx),
+                Err(err) => app.toast = Some((true, format!("Save failed: {err}"))),
             }
             sync_bridge(&bridge.read(), &app);
+            if let Some(slice) = viewport_live {
+                slice.reset_from_state(&app);
+            }
+        } else {
+            state.write().pending_close_action = None;
         }
     } else {
         let path_input = if save_as {
@@ -247,13 +305,17 @@ pub(crate) fn trigger_open_file(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
 ) {
-    let default_dir = state
-        .read()
-        .history
-        .file_path
-        .as_deref()
-        .and_then(std::path::Path::parent)
-        .map(std::path::Path::to_path_buf);
+    let default_dir = {
+        let app = state.read();
+        if app.import_in_progress || app.file_prompt.is_some() {
+            return;
+        }
+        app.history
+            .file_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf)
+    };
     if has_native_file_dialog() {
         if let Some(path) = open_file_dialog(default_dir.as_deref()) {
             dispatch_open_file(state, bridge, path, false, "");
@@ -270,6 +332,7 @@ pub(crate) fn trigger_open_file(
             mode: FilePromptMode::Open,
             path_input: default_path,
         });
+        sync_bridge(&bridge.read(), &app);
     }
 }
 
@@ -281,6 +344,9 @@ pub(crate) fn trigger_import_file(
 ) {
     let (default_dir, show_start_hub, default_name) = {
         let app = state.read();
+        if app.import_in_progress || app.file_prompt.is_some() {
+            return;
+        }
         let dir = app
             .history
             .file_path
@@ -1889,433 +1955,585 @@ fn GlobalShortcutsHost() -> Element {
     }
 
     let win_for_events = window_ctx;
-    dioxus_native::use_window_event(move |event, target| match event {
-        WindowEvent::Moved(_)
-        | WindowEvent::SurfaceResized(_)
-        | WindowEvent::ScaleFactorChanged { .. } =>
-        {
+    dioxus_native::use_window_event(move |event, target| {
+        if state.peek().pending_window_exit {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(win) = &win_for_events {
-                let scale = win.scale_factor() as f32;
-                if scale.is_finite() && scale > 0.0 && (state.peek().dpi_scale - scale).abs() > 1e-4
-                {
-                    state.write().dpi_scale = scale;
-                }
-                let automation_enabled = state.peek().automation_enabled;
-                if automation_enabled {
-                    let app = state.peek();
-                    let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
-                    let sz = win.surface_size();
-                    let geom = calibr_axp::WindowGeometry {
-                        x: pos.0,
-                        y: pos.1,
-                        w: sz.width.max(1),
-                        h: sz.height.max(1),
-                        scale: win.scale_factor() as f32,
-                    };
-                    crate::automation::sync_automation_snapshots(&app, Some(geom));
-                } else {
-                    let prev = pending_window_geom.get();
-                    let next = capture_window_geometry(win.as_ref(), prev);
-                    if next != prev {
-                        pending_window_geom.set(next);
-                        let next_gen = window_save_gen.get().wrapping_add(1);
-                        window_save_gen.set(next_gen);
-                        if let Ok(rt) = crate::state::shared_axp_tokio_rt() {
-                            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-                            rt.spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                                let _ = tx.send(());
-                            });
-                            let save_gen_ref = window_save_gen.clone();
-                            let pending_ref = pending_window_geom.clone();
-                            dioxus_native::prelude::spawn(async move {
-                                if rx.await.is_ok() && save_gen_ref.get() == next_gen {
-                                    state.write().copilot.settings.studio.window =
-                                        pending_ref.get();
-                                    let _ = state.peek().copilot.settings.save_default();
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        WindowEvent::ThemeChanged(winit_theme) => {
-            #[cfg(not(target_arch = "wasm32"))]
-            if state.peek().copilot.settings.studio.theme == ThemePreference::System {
-                let mode = winit_theme_to_mode(*winit_theme);
-                state.write().apply_resolved_theme(mode);
-                sync_bridge(&bridge.read(), &state.peek());
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = winit_theme;
-        }
-        WindowEvent::ModifiersChanged(mods) => {
-            modifiers.set(mods.state());
-        }
-        WindowEvent::Focused(false) => {
-            if state.peek().active_dock_resize.is_some() {
-                state.write().active_dock_resize = None;
-            }
-        }
-        WindowEvent::DragEntered { .. } => {
-            if state.read().hovered_file.is_none() {
-                state.write().hovered_file = Some(std::path::PathBuf::from(
-                    "Drop CAD file (.calibr / .step / .igs / .fcstd / .3dm / .f3d / .f3z / .stl / .3mf / .glb / .dxf / .svg / .kicad_pcb)",
-                ));
-            }
-        }
-        WindowEvent::DragLeft { .. } => {
-            state.write().hovered_file = None;
-        }
-        WindowEvent::DragDropped { .. } => {
-            let dropped = state.write().hovered_file.take();
-            if let Some(path) = dropped
-                && path.is_file()
+            if !state.peek().automation_enabled
+                && let Some(win) = &win_for_events
             {
-                dispatch_open_file(state, bridge, path, false, "Drop import failed: ");
-            } else if has_native_file_dialog() {
-                if let Some(path) = open_file_dialog(None) {
-                    dispatch_open_file(state, bridge, path, false, "Drop import failed: ");
-                }
-            } else {
-                let mut app = state.write();
-                let default_path = app.doc_title.clone();
-                app.file_prompt = Some(FilePromptState {
-                    mode: FilePromptMode::Open,
-                    path_input: default_path,
-                });
+                let next = capture_window_geometry(win.as_ref(), pending_window_geom.get());
+                pending_window_geom.set(next);
+                state.write().copilot.settings.studio.window = next;
+                state.peek().save_settings_if_interactive();
             }
+            target.exit();
+            return;
         }
-        WindowEvent::CloseRequested => {
-            let is_dirty = state.read().is_dirty();
-            if is_dirty {
-                state.write().dirty_close_prompt = true;
-            } else {
+        match event {
+            WindowEvent::Moved(_)
+            | WindowEvent::SurfaceResized(_)
+            | WindowEvent::ScaleFactorChanged { .. } =>
+            {
                 #[cfg(not(target_arch = "wasm32"))]
-                if !state.peek().automation_enabled
-                    && let Some(win) = &win_for_events
-                {
-                    let next = capture_window_geometry(win.as_ref(), pending_window_geom.get());
-                    pending_window_geom.set(next);
-                    state.write().copilot.settings.studio.window = next;
-                    let _ = state.peek().copilot.settings.save_default();
-                }
-                target.exit();
-            }
-        }
-        WindowEvent::KeyboardInput {
-            event: key_event, ..
-        } => {
-            if key_event.state != ElementState::Pressed || key_event.repeat {
-                return;
-            }
-            let mods = *modifiers.read();
-            let ctrl = mods.control_key() || mods.meta_key();
-            let alt = mods.alt_key();
-            let shift = mods.shift_key();
-            let input_focused = state.read().text_input_focused;
-
-            match &key_event.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    if overlay_portal.read().is_open() {
-                        overlay_portal.write().close();
-                        if state.peek().text_input_focused || state.peek().open_popover_id.is_some()
-                        {
-                            let mut app = state.write();
-                            app.text_input_focused = false;
-                            app.open_popover_id = None;
-                        }
-                        return;
-                    }
-                    if let Some(mut prefs) = prefs_open
-                        && *prefs.0.read()
+                if let Some(win) = &win_for_events {
+                    let scale = win.scale_factor() as f32;
+                    if scale.is_finite()
+                        && scale > 0.0
+                        && (state.peek().dpi_scale - scale).abs() > 1e-4
                     {
-                        prefs.0.set(false);
-                        return;
+                        state.write().dpi_scale = scale;
                     }
+                    let automation_enabled = state.peek().automation_enabled;
+                    if automation_enabled {
+                        let app = state.peek();
+                        let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
+                        let sz = win.surface_size();
+                        let geom = calibr_axp::WindowGeometry {
+                            x: pos.0,
+                            y: pos.1,
+                            w: sz.width.max(1),
+                            h: sz.height.max(1),
+                            scale: win.scale_factor() as f32,
+                        };
+                        crate::automation::sync_automation_snapshots(&app, Some(geom));
+                    } else {
+                        let prev = pending_window_geom.get();
+                        let next = capture_window_geometry(win.as_ref(), prev);
+                        if next != prev {
+                            pending_window_geom.set(next);
+                            let next_gen = window_save_gen.get().wrapping_add(1);
+                            window_save_gen.set(next_gen);
+                            if let Ok(rt) = crate::state::shared_axp_tokio_rt() {
+                                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                                rt.spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                    let _ = tx.send(());
+                                });
+                                let save_gen_ref = window_save_gen.clone();
+                                let pending_ref = pending_window_geom.clone();
+                                dioxus_native::prelude::spawn(async move {
+                                    if rx.await.is_ok()
+                                        && save_gen_ref.get() == next_gen
+                                        && !state.peek().automation_enabled
+                                    {
+                                        state.write().copilot.settings.studio.window =
+                                            pending_ref.get();
+                                        state.peek().save_settings_if_interactive();
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::ThemeChanged(winit_theme) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if state.peek().copilot.settings.studio.theme == ThemePreference::System {
+                    let mode = winit_theme_to_mode(*winit_theme);
+                    state.write().apply_resolved_theme(mode);
+                    sync_bridge(&bridge.read(), &state.peek());
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = winit_theme;
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                modifiers.set(mods.state());
+            }
+            WindowEvent::Focused(false) => {
+                if state.peek().active_dock_resize.is_some() {
+                    state.write().active_dock_resize = None;
+                }
+            }
+            WindowEvent::DragEntered { .. } => {
+                if state.read().hovered_file.is_none() {
+                    state.write().hovered_file = Some(std::path::PathBuf::from(
+                        "Drop CAD file (.calibr / .step / .igs / .fcstd / .3dm / .f3d / .f3z / .stl / .3mf / .glb / .dxf / .svg / .kicad_pcb)",
+                    ));
+                }
+            }
+            WindowEvent::DragLeft { .. } => {
+                state.write().hovered_file = None;
+            }
+            WindowEvent::DragDropped { .. } => {
+                let dropped = state.write().hovered_file.take();
+                if let Some(path) = dropped
+                    && path.is_file()
+                {
+                    dispatch_open_file(state, bridge, path, false, "Drop import failed: ");
+                } else if has_native_file_dialog() {
+                    if let Some(path) = open_file_dialog(None) {
+                        dispatch_open_file(state, bridge, path, false, "Drop import failed: ");
+                    }
+                } else {
                     let mut app = state.write();
-                    let has_transient_popup = app.active_gizmo_drag.is_some()
-                        || app.command_palette.is_some()
-                        || app.context_menu.is_some()
-                        || app.dim_hud.is_some()
-                        || app.file_prompt.is_some()
+                    let default_path = app.doc_title.clone();
+                    app.file_prompt = Some(FilePromptState {
+                        mode: FilePromptMode::Open,
+                        path_input: default_path,
+                    });
+                }
+            }
+            WindowEvent::CloseRequested => {
+                let has_dirty = state.read().has_any_dirty_tab();
+                if has_dirty {
+                    let mut app = state.write();
+                    app.dirty_close_prompt = true;
+                    app.pending_close_action = Some(crate::state::PendingCloseAction::ExitWindow);
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !state.peek().automation_enabled
+                        && let Some(win) = &win_for_events
+                    {
+                        let next = capture_window_geometry(win.as_ref(), pending_window_geom.get());
+                        pending_window_geom.set(next);
+                        state.write().copilot.settings.studio.window = next;
+                        state.peek().save_settings_if_interactive();
+                    }
+                    target.exit();
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => {
+                if key_event.state != ElementState::Pressed || key_event.repeat {
+                    return;
+                }
+                let mods = *modifiers.read();
+                let ctrl = mods.control_key() || mods.meta_key();
+                let alt = mods.alt_key();
+                let shift = mods.shift_key();
+                let (input_focused, has_blocking_modal, palette_open) = {
+                    let app = state.read();
+                    let palette_open = app.command_palette.is_some();
+                    let modal = app.show_start_hub
                         || app.dirty_close_prompt
-                        || app.show_start_hub;
-                    if has_transient_popup || !app.cancel_sketch_draw_or_tool() {
-                        app.dismiss_overlays();
-                    }
-                    if !app.text_input_focused {
-                        vp_focus.set(None);
-                    }
-                    sync_bridge(&bridge.read(), &app);
-                    if let Some(ref slice) = viewport_live {
-                        slice.reset_from_state(&app);
-                    }
-                }
-                Key::Named(NamedKey::Delete | NamedKey::Backspace) if !input_focused => {
-                    let mut app = state.write();
-                    if app.in_sketch_session() && app.delete_selected_sketch_items() {
+                        || app.file_prompt.is_some()
+                        || app.material_library_modal.open
+                        || app.design_table_modal.open
+                        || app.cascade_dialog.is_some()
+                        || app.startup_modal
+                        || matches!(
+                            app.inspector,
+                            crate::state::InspectorPanel::ExportModal { .. }
+                        )
+                        || palette_open;
+                    (app.text_input_focused, modal, palette_open)
+                };
+
+                match &key_event.logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        if overlay_portal.read().is_open() {
+                            overlay_portal.write().close();
+                            if state.peek().text_input_focused
+                                || state.peek().open_popover_id.is_some()
+                            {
+                                let mut app = state.write();
+                                app.text_input_focused = false;
+                                app.open_popover_id = None;
+                            }
+                            return;
+                        }
+                        if let Some(mut prefs) = prefs_open
+                            && *prefs.0.read()
+                        {
+                            prefs.0.set(false);
+                            return;
+                        }
+                        let mut app = state.write();
+                        let has_transient_popup = app.active_gizmo_drag.is_some()
+                            || app.command_palette.is_some()
+                            || app.context_menu.is_some()
+                            || app.dim_hud.is_some()
+                            || app.file_prompt.is_some()
+                            || app.dirty_close_prompt
+                            || app.material_library_modal.open
+                            || app.design_table_modal.open
+                            || app.cascade_dialog.is_some()
+                            || matches!(
+                                app.inspector,
+                                crate::state::InspectorPanel::ExportModal { .. }
+                            )
+                            || app.show_start_hub;
+                        if has_transient_popup || !app.cancel_sketch_draw_or_tool() {
+                            app.dismiss_overlays();
+                        }
+                        if !app.text_input_focused {
+                            vp_focus.set(None);
+                        }
                         sync_bridge(&bridge.read(), &app);
                         if let Some(ref slice) = viewport_live {
                             slice.reset_from_state(&app);
                         }
                     }
-                }
-                Key::Named(NamedKey::ArrowUp) if overlay_portal.read().is_open() => {
-                    overlay_portal.write().move_highlight(-1);
-                }
-                Key::Named(NamedKey::ArrowDown) if overlay_portal.read().is_open() => {
-                    overlay_portal.write().move_highlight(1);
-                }
-                Key::Named(NamedKey::Tab) => {
-                    let cur_focus = *vp_focus.read();
-                    if (!input_focused && cur_focus.is_none())
-                        || cur_focus == Some(ViewportInputFocus::DimHud)
+                    Key::Named(NamedKey::Delete | NamedKey::Backspace)
+                        if !input_focused && !has_blocking_modal =>
                     {
                         let mut app = state.write();
-                        if let Some(ref mut hud) = app.dim_hud
-                            && !hud.fields.is_empty()
-                        {
-                            let len = hud.fields.len();
-                            hud.active_idx = if shift {
-                                (hud.active_idx + len - 1) % len
-                            } else {
-                                (hud.active_idx + 1) % len
-                            };
+                        if app.in_sketch_session() && app.delete_selected_sketch_items() {
+                            sync_bridge(&bridge.read(), &app);
+                            if let Some(ref slice) = viewport_live {
+                                slice.reset_from_state(&app);
+                            }
                         }
                     }
-                }
-                Key::Named(NamedKey::Enter) => {
-                    if overlay_portal.read().is_open() {
-                        if state.peek().text_input_focused || state.peek().open_popover_id.is_some()
+                    Key::Named(NamedKey::ArrowUp) if overlay_portal.read().is_open() => {
+                        overlay_portal.write().move_highlight(-1);
+                    }
+                    Key::Named(NamedKey::ArrowDown) if overlay_portal.read().is_open() => {
+                        overlay_portal.write().move_highlight(1);
+                    }
+                    Key::Named(NamedKey::Tab) if !has_blocking_modal => {
+                        let cur_focus = *vp_focus.read();
+                        if (!input_focused && cur_focus.is_none())
+                            || cur_focus == Some(ViewportInputFocus::DimHud)
                         {
                             let mut app = state.write();
-                            app.text_input_focused = false;
-                            app.open_popover_id = None;
+                            if let Some(ref mut hud) = app.dim_hud
+                                && !hud.fields.is_empty()
+                            {
+                                let len = hud.fields.len();
+                                hud.active_idx = if shift {
+                                    (hud.active_idx + len - 1) % len
+                                } else {
+                                    (hud.active_idx + 1) % len
+                                };
+                            }
                         }
-                        let taken = overlay_portal.write().take_selection(None);
-                        if let Some((val, cb)) = taken
-                            && let Some(cb) = cb
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        if overlay_portal.read().is_open() {
+                            if state.peek().text_input_focused
+                                || state.peek().open_popover_id.is_some()
+                            {
+                                let mut app = state.write();
+                                app.text_input_focused = false;
+                                app.open_popover_id = None;
+                            }
+                            let taken = overlay_portal.write().take_selection(None);
+                            if let Some((val, cb)) = taken
+                                && let Some(cb) = cb
+                            {
+                                cb.call(val);
+                            }
+                            return;
+                        }
+                        let cur_focus = *vp_focus.read();
+                        let top_palette_cmd = if !input_focused
+                            || cur_focus == Some(ViewportInputFocus::PaletteQuery)
                         {
-                            cb.call(val);
+                            state
+                                .read()
+                                .command_palette
+                                .as_ref()
+                                .and_then(|(_, items)| {
+                                    items.first().map(|(label, _, _)| label.clone())
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(cmd_label) = top_palette_cmd {
+                            let mut app = state.write();
+                            if let Err(err) = app.execute_palette_command(&cmd_label) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            app.text_input_focused = false;
+                            vp_focus.set(None);
+                            sync_bridge(&bridge.read(), &app);
+                        } else if !has_blocking_modal
+                            && state.read().dim_hud.is_some()
+                            && (!input_focused || cur_focus == Some(ViewportInputFocus::DimHud))
+                        {
+                            let mut app = state.write();
+                            app.commit_dim_hud();
+                            app.text_input_focused = false;
+                            vp_focus.set(None);
+                            sync_bridge(&bridge.read(), &app);
+                        } else if !has_blocking_modal
+                            && (!input_focused
+                                || cur_focus == Some(ViewportInputFocus::DraftingCommand))
+                            && state.read().is_drafting_bar_visible()
+                            && !state.read().drafting_command_input.trim().is_empty()
+                        {
+                            let mut app = state.write();
+                            let raw = app.drafting_command_input.clone();
+                            if let Err(err) = app.dispatch_drafting_command(&raw) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
                         }
-                        return;
                     }
-                    let cur_focus = *vp_focus.read();
-                    let top_palette_cmd = if !input_focused
-                        || cur_focus == Some(ViewportInputFocus::PaletteQuery)
-                    {
-                        state
-                            .read()
-                            .command_palette
-                            .as_ref()
-                            .and_then(|(_, items)| items.first().map(|(label, _, _)| label.clone()))
-                    } else {
-                        None
-                    };
-                    if let Some(cmd_label) = top_palette_cmd {
-                        let mut app = state.write();
-                        if let Err(err) = app.execute_palette_command(&cmd_label) {
-                            app.toast = Some((true, format!("{err}")));
-                        }
-                        app.text_input_focused = false;
-                        vp_focus.set(None);
-                        sync_bridge(&bridge.read(), &app);
-                    } else if state.read().dim_hud.is_some()
-                        && (!input_focused || cur_focus == Some(ViewportInputFocus::DimHud))
-                    {
-                        let mut app = state.write();
-                        app.commit_dim_hud();
-                        app.text_input_focused = false;
-                        vp_focus.set(None);
-                        sync_bridge(&bridge.read(), &app);
-                    } else if (!input_focused
-                        || cur_focus == Some(ViewportInputFocus::DraftingCommand))
-                        && state.read().is_drafting_bar_visible()
-                        && !state.read().drafting_command_input.trim().is_empty()
-                    {
-                        let mut app = state.write();
-                        let raw = app.drafting_command_input.clone();
-                        if let Err(err) = app.dispatch_drafting_command(&raw) {
-                            app.toast = Some((true, format!("{err}")));
-                        }
-                        sync_bridge(&bridge.read(), &app);
-                    }
-                }
-                Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("z") => {
-                    let mut app = state.write();
-                    if let Err(err) = app.undo() {
-                        app.toast = Some((true, format!("Undo failed: {err}")));
-                    }
-                    sync_bridge(&bridge.read(), &app);
-                    if let Some(ref slice) = viewport_live {
-                        slice.reset_from_state(&app);
-                    }
-                }
-                Key::Character(ch)
-                    if (ctrl && ch.eq_ignore_ascii_case("y"))
-                        || (ctrl && shift && ch.eq_ignore_ascii_case("z")) =>
-                {
-                    let mut app = state.write();
-                    if let Err(err) = app.redo() {
-                        app.toast = Some((true, format!("Redo failed: {err}")));
-                    }
-                    sync_bridge(&bridge.read(), &app);
-                    if let Some(ref slice) = viewport_live {
-                        slice.reset_from_state(&app);
-                    }
-                }
-                Key::Character(ch) if ctrl && ch == "1" => {
-                    let mut app = state.write();
-                    app.toggle_feature_inspector();
-                    sync_bridge(&bridge.read(), &app);
-                }
-                Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("o") => {
-                    trigger_open_file(state, bridge);
-                }
-                Key::Character(ch) if ctrl && !shift && !alt && ch == "," => {
-                    if let Some(mut prefs) = prefs_open {
-                        let next = !*prefs.0.read();
-                        prefs.0.set(next);
-                    }
-                }
-                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("n") => {
-                    trigger_new_document_tab(state, bridge, viewport_live.as_ref());
-                }
-                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("s") => {
-                    trigger_save_document(state, bridge, false);
-                }
-                Key::Character(ch) if ctrl && shift && !alt && ch.eq_ignore_ascii_case("s") => {
-                    trigger_save_document(state, bridge, true);
-                }
-                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("i") => {
-                    trigger_import_file(state, bridge);
-                }
-                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("w") => {
-                    trigger_close_document_tab(state, bridge, viewport_live.as_ref(), None);
-                }
-                Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("e") => {
-                    state.write().open_export_modal();
-                }
-                Key::Named(NamedKey::F3) => {
-                    state.write().toggle_osnap();
-                }
-                Key::Named(NamedKey::F8) => {
-                    state.write().toggle_ortho();
-                }
-                Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("g") => {
-                    let mut app = state.write();
-                    if let Err(err) = app.group_maker_selection() {
-                        app.toast = Some((true, format!("Group failed: {err}")));
-                    }
-                    sync_bridge(&bridge.read(), &app);
-                }
-                Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("a") => {
-                    let mut app = state.write();
-                    app.toggle_copilot();
-                    app.assistant_save_popup_geometry();
-                }
-                Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("k") => {
-                    state.write().toggle_command_palette();
-                }
-                Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("j") => {
-                    if let Some(mut lp) = lower_panel_toggle {
-                        let job_key = active_background_job_key(&state.peek());
-                        lp.toggle_for_job(job_key);
-                    }
-                }
-                Key::Character(ch)
-                    if !ctrl && !alt && !input_focused && ch.eq_ignore_ascii_case("o") =>
-                {
-                    let mut app = state.write();
-                    if app.active_profile == WorkspaceProfile::Direct {
-                        app.active_tool = Some(CadIcon::OffsetFace);
-                        app.start_direct_edit();
-                        sync_bridge(&bridge.read(), &app);
-                    }
-                }
-                Key::Character(ch)
-                    if !ctrl
-                        && !alt
-                        && !input_focused
-                        && matches!(
-                            ch.as_bytes(),
-                            [b'e'
-                                | b'E'
-                                | b'b'
-                                | b'B'
-                                | b'f'
-                                | b'F'
-                                | b'c'
-                                | b'C'
-                                | b'q'
-                                | b'Q'
-                                | b'x'
-                                | b'X'
-                                | b'k'
-                                | b'K']
-                        ) =>
-                {
-                    let mut app = state.write();
-                    if let Some((label, icon)) =
-                        match_toolbar_shortcut(ch.as_str(), app.active_profile)
-                    {
-                        if let Err(err) = execute_toolbar_action(&mut app, label, icon) {
-                            app.toast = Some((true, format!("{err}")));
-                        }
-                        sync_bridge(&bridge.read(), &app);
-                    }
-                }
-                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("h") => {
-                    let mut app = state.write();
-                    if app.active_profile == WorkspaceProfile::Maker {
-                        if let Err(err) = app.toggle_active_body_hole_role() {
-                            app.toast = Some((true, format!("Role toggle failed: {err}")));
-                        }
-                        sync_bridge(&bridge.read(), &app);
-                    }
-                }
-                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("d") => {
-                    let mut app = state.write();
-                    if app.active_profile == WorkspaceProfile::Maker {
-                        if let Err(err) = app.drop_to_workplane() {
-                            app.toast = Some((true, format!("Drop failed: {err}")));
-                        }
-                        sync_bridge(&bridge.read(), &app);
-                    } else {
-                        app.open_dim_hud();
-                    }
-                }
-                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("n") => {
-                    state.write().open_dim_hud();
-                }
-                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("z") => {
-                    let mut app = state.write();
-                    app.toggle_zen_mode();
-                    sync_bridge(&bridge.read(), &app);
-                    if let Some(ref slice) = viewport_live {
-                        slice.reset_from_state(&app);
-                    }
-                }
-                Key::Character(ch) if !ctrl && !input_focused && ch.len() == 1 => {
-                    if let Some(byte) = ch.bytes().next()
-                        && (b'1'..=b'9').contains(&byte)
-                        && let Some(mode) = WorkspaceMode::from_digit(byte - b'0')
+                    Key::Character(ch)
+                        if !input_focused
+                            && !has_blocking_modal
+                            && ctrl
+                            && !shift
+                            && ch.eq_ignore_ascii_case("z") =>
                     {
                         let mut app = state.write();
-                        app.set_workspace(mode);
+                        if let Err(err) = app.undo() {
+                            app.toast = Some((true, format!("Undo failed: {err}")));
+                        }
                         sync_bridge(&bridge.read(), &app);
                         if let Some(ref slice) = viewport_live {
                             slice.reset_from_state(&app);
                         }
                     }
+                    Key::Character(ch)
+                        if !input_focused
+                            && !has_blocking_modal
+                            && ((ctrl && ch.eq_ignore_ascii_case("y"))
+                                || (ctrl && shift && ch.eq_ignore_ascii_case("z"))) =>
+                    {
+                        let mut app = state.write();
+                        if let Err(err) = app.redo() {
+                            app.toast = Some((true, format!("Redo failed: {err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                        if let Some(ref slice) = viewport_live {
+                            slice.reset_from_state(&app);
+                        }
+                    }
+                    Key::Character(ch) if !has_blocking_modal && ctrl && ch == "1" => {
+                        let mut app = state.write();
+                        app.toggle_feature_inspector();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal && ctrl && ch.eq_ignore_ascii_case("o") =>
+                    {
+                        trigger_open_file(state, bridge);
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal && ctrl && !shift && !alt && ch == "," =>
+                    {
+                        if let Some(mut prefs) = prefs_open {
+                            let next = !*prefs.0.read();
+                            prefs.0.set(next);
+                        }
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal
+                            && ctrl
+                            && !shift
+                            && !alt
+                            && ch.eq_ignore_ascii_case("n") =>
+                    {
+                        trigger_new_document_tab(state, bridge, viewport_live.as_ref());
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal
+                            && ctrl
+                            && !shift
+                            && !alt
+                            && ch.eq_ignore_ascii_case("s") =>
+                    {
+                        trigger_save_document(
+                            state,
+                            bridge,
+                            viewport_live.as_ref(),
+                            win_for_events.as_ref(),
+                            false,
+                        );
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal
+                            && ctrl
+                            && shift
+                            && !alt
+                            && ch.eq_ignore_ascii_case("s") =>
+                    {
+                        trigger_save_document(
+                            state,
+                            bridge,
+                            viewport_live.as_ref(),
+                            win_for_events.as_ref(),
+                            true,
+                        );
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal
+                            && ctrl
+                            && !shift
+                            && !alt
+                            && ch.eq_ignore_ascii_case("i") =>
+                    {
+                        trigger_import_file(state, bridge);
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal
+                            && ctrl
+                            && !shift
+                            && !alt
+                            && ch.eq_ignore_ascii_case("w") =>
+                    {
+                        trigger_close_document_tab(state, bridge, viewport_live.as_ref(), None);
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal && ctrl && shift && ch.eq_ignore_ascii_case("e") =>
+                    {
+                        state.write().open_export_modal();
+                    }
+                    Key::Named(NamedKey::F3) if !input_focused && !has_blocking_modal => {
+                        state.write().toggle_osnap();
+                    }
+                    Key::Named(NamedKey::F8) if !input_focused && !has_blocking_modal => {
+                        state.write().toggle_ortho();
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal
+                            && ctrl
+                            && !shift
+                            && ch.eq_ignore_ascii_case("g") =>
+                    {
+                        let mut app = state.write();
+                        if let Err(err) = app.group_maker_selection() {
+                            app.toast = Some((true, format!("Group failed: {err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal && ctrl && shift && ch.eq_ignore_ascii_case("a") =>
+                    {
+                        let mut app = state.write();
+                        app.toggle_copilot();
+                        app.assistant_save_popup_geometry();
+                    }
+                    Key::Character(ch)
+                        if (!has_blocking_modal || palette_open)
+                            && ctrl
+                            && ch.eq_ignore_ascii_case("k") =>
+                    {
+                        state.write().toggle_command_palette();
+                    }
+                    Key::Character(ch)
+                        if !has_blocking_modal
+                            && ctrl
+                            && !shift
+                            && ch.eq_ignore_ascii_case("j") =>
+                    {
+                        if let Some(mut lp) = lower_panel_toggle {
+                            let job_key = active_background_job_key(&state.peek());
+                            lp.toggle_for_job(job_key);
+                        }
+                    }
+                    Key::Character(ch)
+                        if !ctrl
+                            && !alt
+                            && !input_focused
+                            && !has_blocking_modal
+                            && ch.eq_ignore_ascii_case("o") =>
+                    {
+                        let mut app = state.write();
+                        if app.active_profile == WorkspaceProfile::Direct {
+                            app.active_tool = Some(CadIcon::OffsetFace);
+                            app.start_direct_edit();
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    }
+                    Key::Character(ch)
+                        if !ctrl
+                            && !alt
+                            && !input_focused
+                            && !has_blocking_modal
+                            && matches!(
+                                ch.as_bytes(),
+                                [b'e'
+                                    | b'E'
+                                    | b'b'
+                                    | b'B'
+                                    | b'f'
+                                    | b'F'
+                                    | b'c'
+                                    | b'C'
+                                    | b'q'
+                                    | b'Q'
+                                    | b'x'
+                                    | b'X'
+                                    | b'k'
+                                    | b'K']
+                            ) =>
+                    {
+                        let mut app = state.write();
+                        if let Some((label, icon)) =
+                            match_toolbar_shortcut(ch.as_str(), app.active_profile)
+                        {
+                            if let Err(err) = execute_toolbar_action(&mut app, label, icon) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    }
+                    Key::Character(ch)
+                        if !ctrl
+                            && !input_focused
+                            && !has_blocking_modal
+                            && ch.eq_ignore_ascii_case("h") =>
+                    {
+                        let mut app = state.write();
+                        if app.active_profile == WorkspaceProfile::Maker {
+                            if let Err(err) = app.toggle_active_body_hole_role() {
+                                app.toast = Some((true, format!("Role toggle failed: {err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    }
+                    Key::Character(ch)
+                        if !ctrl
+                            && !input_focused
+                            && !has_blocking_modal
+                            && ch.eq_ignore_ascii_case("d") =>
+                    {
+                        let mut app = state.write();
+                        if app.active_profile == WorkspaceProfile::Maker {
+                            if let Err(err) = app.drop_to_workplane() {
+                                app.toast = Some((true, format!("Drop failed: {err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        } else {
+                            app.open_dim_hud();
+                        }
+                    }
+                    Key::Character(ch)
+                        if !ctrl
+                            && !input_focused
+                            && !has_blocking_modal
+                            && ch.eq_ignore_ascii_case("n") =>
+                    {
+                        state.write().open_dim_hud();
+                    }
+                    Key::Character(ch)
+                        if !ctrl
+                            && !input_focused
+                            && !has_blocking_modal
+                            && ch.eq_ignore_ascii_case("z") =>
+                    {
+                        let mut app = state.write();
+                        app.toggle_zen_mode();
+                        sync_bridge(&bridge.read(), &app);
+                        if let Some(ref slice) = viewport_live {
+                            slice.reset_from_state(&app);
+                        }
+                    }
+                    Key::Character(ch)
+                        if !ctrl && !input_focused && !has_blocking_modal && ch.len() == 1 =>
+                    {
+                        if let Some(byte) = ch.bytes().next()
+                            && (b'1'..=b'9').contains(&byte)
+                            && let Some(mode) = WorkspaceMode::from_digit(byte - b'0')
+                        {
+                            let mut app = state.write();
+                            app.set_workspace(mode);
+                            sync_bridge(&bridge.read(), &app);
+                            if let Some(ref slice) = viewport_live {
+                                slice.reset_from_state(&app);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            _ => {}
         }
-        _ => {}
     });
 
     rsx! {}

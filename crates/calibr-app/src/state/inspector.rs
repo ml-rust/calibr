@@ -322,6 +322,8 @@ impl StudioState {
             .first()
             .cloned()
             .map_or((None, String::new()), |(a, l)| (Some(a), l));
+        self.active_gizmo_drag = None;
+        self.dim_hud = None;
         self.inspector_dismissed = false;
         self.inspector = InspectorPanel::FeatureBuilder(Box::new(FeatureBuilderState {
             kind,

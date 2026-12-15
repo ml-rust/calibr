@@ -20,7 +20,7 @@ use crate::engine::{CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
 use crate::schema::{
     feature_extrude_input_schema, feature_fillet_input_schema, feature_hole_input_schema,
-    studio_action_input_schema, validate_params_against_schema,
+    optimize_design_input_schema, studio_action_input_schema, validate_params_against_schema,
 };
 
 /// Canonical list of all capability names exposed by the in-process `"calibr"` provider.
@@ -38,6 +38,7 @@ pub const CALIBR_CAPABILITY_NAMES: &[&str] = &[
     "calibr.feature.hole",
     "calibr.feature.fillet",
     "calibr.sim.fea",
+    "calibr.sim.optimize",
     "calibr.io.export",
     "calibr.doc.reset",
     "calibr.doc.apply_cst",
@@ -1037,6 +1038,33 @@ pub fn build_calibr_provider_with_roots(
         );
     }
 
+    // 11b. calibr.sim.optimize
+    {
+        let eng = engine.clone();
+        register_cap!(
+            builder,
+            "calibr.sim.optimize",
+            "Run closed-loop FP64 CAD-FEA optimization for FOS, displacement, and mass goals as a dry-run review proposal",
+            "calibr.sim.optimize(min_fos?: number, max_disp_mm?: number, max_mass_g?: number, target_param?: string, max_iters?: integer, material?: string, load_newtons?: number, fixed_set?: string, load_set?: string, target_edge_mm?: number): OptimizeOutcome",
+            optimize_design_input_schema(),
+            None,
+            read_only_annotations(),
+            move |params, ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    crate::workflows_optimize::execute_sim_optimize_cap(
+                        &eng,
+                        &params_owned,
+                        ctx.emitter,
+                        ctx.cancel_token,
+                    )
+                    .await
+                })
+            }
+        );
+    }
+
     // 12. calibr.io.export
     {
         let eng = engine.clone();
@@ -1766,7 +1794,7 @@ pub fn build_calibr_provider_with_roots(
     Ok(Arc::new(provider))
 }
 
-fn output_from_live_data(
+pub(crate) fn output_from_live_data(
     fallback: Value,
     res: &crate::controller::StudioActionResult,
 ) -> Result<InProcessOutput, AxpError> {

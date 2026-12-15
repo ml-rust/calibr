@@ -501,6 +501,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::MotionScrub { .. } => "motion_scrub",
             StudioAction::MotionReset => "motion_reset",
             StudioAction::MotionTogglePlay => "motion_toggle_play",
+            StudioAction::AssistantOptimizeDesign { .. } => "assistant_optimize_design",
         }
     }
 
@@ -925,8 +926,15 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         StudioAction::MotionScrub { step: 0 },
         StudioAction::MotionReset,
         StudioAction::MotionTogglePlay,
+        StudioAction::AssistantOptimizeDesign {
+            min_fos: Some(2.5),
+            max_disp_mm: None,
+            max_mass_g: None,
+            target_param: Some("height".to_owned()),
+            max_iters: Some(10),
+        },
     ];
-    assert_eq!(samples.len(), 141);
+    assert_eq!(samples.len(), 142);
 
     let schema = studio_action_input_schema();
     let branches = schema

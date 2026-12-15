@@ -1304,8 +1304,8 @@ async fn a_to_z_autonomous_workflow() -> TestResult {
         .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
         .await?;
 
-    // Check all 27 capabilities are registered (14 original + 11 A-to-Z + calibr.view.camera + calibr.ui.action).
-    assert_eq!(CALIBR_CAPABILITY_NAMES.len(), 27);
+    // Check all 28 capabilities are registered (14 original + 11 A-to-Z + view.camera + ui.action + sim.optimize).
+    assert_eq!(CALIBR_CAPABILITY_NAMES.len(), 28);
 
     // 1. Dry-run full CST creation from blank canvas.
     let dry = host

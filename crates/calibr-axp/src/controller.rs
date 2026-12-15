@@ -952,6 +952,24 @@ pub enum StudioAction {
     MotionReset,
     /// Toggles Motion simulation playback (`playing` state).
     MotionTogglePlay,
+    /// Runs closed-loop FP64 CAD-FEA design optimization and stages a non-destructive ghost-diff review card.
+    AssistantOptimizeDesign {
+        /// Minimum required Factor of Safety (`min_fos >= target`, default `2.5` when no other constraint is set).
+        #[serde(default)]
+        min_fos: Option<f64>,
+        /// Maximum allowable nodal displacement in millimeters (`<= max_disp_mm`).
+        #[serde(default)]
+        max_disp_mm: Option<f64>,
+        /// Maximum allowable solid mass in grams (`<= max_mass_g`).
+        #[serde(default)]
+        max_mass_g: Option<f64>,
+        /// Optional target parameter or feature property name to prioritize.
+        #[serde(default)]
+        target_param: Option<String>,
+        /// Optional maximum evaluation iteration budget (`1..=24`).
+        #[serde(default)]
+        max_iters: Option<usize>,
+    },
 }
 
 impl StudioAction {
@@ -1100,6 +1118,7 @@ impl StudioAction {
             Self::MotionScrub { .. } => "motion_scrub",
             Self::MotionReset => "motion_reset",
             Self::MotionTogglePlay => "motion_toggle_play",
+            Self::AssistantOptimizeDesign { .. } => "assistant_optimize_design",
         }
     }
 }

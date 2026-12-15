@@ -52,7 +52,7 @@ use crate::state_provider::{
     DOC_MUTATION_URIS, build_document_history_from_parts, scan_workspace_cad_files,
 };
 
-fn resolve_solid_material_alias(raw: &str) -> String {
+pub(crate) fn resolve_solid_material_alias(raw: &str) -> String {
     let key = raw.trim().to_ascii_lowercase();
     match key.as_str() {
         "aluminum" | "al6061" | "al_6061" | "6061" => "al_6061_t6".to_owned(),
@@ -223,7 +223,9 @@ fn build_assembly_scene_from_eval(
     Ok((scene, name_to_inst))
 }
 
-fn active_model_bounds_mm(eval: Option<&calibr::features::PartEvaluation>) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn active_model_bounds_mm(
+    eval: Option<&calibr::features::PartEvaluation>,
+) -> ([f64; 3], [f64; 3]) {
     let Some(ev) = eval else {
         return ([0.0, 0.0, 0.0], [100.0, 50.0, 20.0]);
     };

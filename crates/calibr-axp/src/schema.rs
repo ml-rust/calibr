@@ -95,7 +95,7 @@ fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 128-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 142-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -1505,6 +1505,12 @@ pub(crate) fn studio_action_input_schema() -> Value {
             props(&[]),
             &[],
         ),
+        branch(
+            "assistant_optimize_design",
+            "Run closed-loop FP64 CAD-FEA design optimization and stage a non-destructive ghost-diff review card.",
+            props(&optimize_goal_schema_props()),
+            &[],
+        ),
     ];
 
     json!({
@@ -1660,6 +1666,45 @@ pub(crate) fn feature_fillet_input_schema() -> Value {
         ],
         &["name"],
     )
+}
+
+fn optimize_goal_schema_props() -> [(&'static str, Value); 5] {
+    [
+        (
+            "min_fos",
+            json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+        ),
+        (
+            "max_disp_mm",
+            json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+        ),
+        (
+            "max_mass_g",
+            json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+        ),
+        ("target_param", json!({ "type": ["string", "null"] })),
+        (
+            "max_iters",
+            json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 24 }),
+        ),
+    ]
+}
+
+/// Returns the strict JSON Schema for `calibr.sim.optimize`.
+#[must_use]
+pub(crate) fn optimize_design_input_schema() -> Value {
+    let mut fields = Vec::from(optimize_goal_schema_props());
+    fields.extend([
+        ("material", json!({ "type": ["string", "null"] })),
+        ("load_newtons", json!({ "type": ["number", "null"] })),
+        ("fixed_set", json!({ "type": ["string", "null"] })),
+        ("load_set", json!({ "type": ["string", "null"] })),
+        (
+            "target_edge_mm",
+            json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+        ),
+    ]);
+    object_schema(&fields, &[])
 }
 
 /// Validates incoming JSON `params` against a capability's declared JSON Schema `input_schema`.

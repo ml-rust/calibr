@@ -32,6 +32,8 @@ mod tests;
 mod trajectory;
 #[cfg(not(target_arch = "wasm32"))]
 mod workflows;
+#[cfg(not(target_arch = "wasm32"))]
+mod workflows_optimize;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use activity::{

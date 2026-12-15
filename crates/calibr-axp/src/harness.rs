@@ -87,6 +87,7 @@ pub const MODELER_CAPABILITIES: &[&str] = &[
 /// Analyst and manufacturing specialist worker capability scope.
 pub const ANALYST_AND_MFG_CAPABILITIES: &[&str] = &[
     "calibr.sim.fea",
+    "calibr.sim.optimize",
     "calibr.sim.cfd",
     "calibr.sim.mbd",
     "calibr.assembly.mate",
@@ -106,6 +107,7 @@ pub const ANALYST_AND_MFG_CAPABILITIES: &[&str] = &[
 const READ_ONLY_ANALYSIS_CAPABILITIES: &[&str] = &[
     "calibr.doc.history",
     "calibr.sim.fea",
+    "calibr.sim.optimize",
     "calibr.sim.cfd",
     "calibr.sim.mbd",
     "calibr.hygiene.audit",
@@ -291,6 +293,11 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
     let sim_match = has_any(&[
         "fea",
         "stress",
+        "optimize",
+        "optimise",
+        "fos",
+        "safety factor",
+        "reinforce",
         "von mises",
         "load",
         "mesh",
@@ -349,11 +356,11 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
     if sim_match {
         for cap in [
             "calibr.sim.fea",
+            "calibr.sim.optimize",
             "calibr.sim.cfd",
             "calibr.sim.mbd",
             "calibr.material.assign",
             "calibr.doc.history",
-            "calibr.hygiene.audit",
             "calibr.view.camera",
         ] {
             push_unique(cap);
@@ -407,6 +414,7 @@ fn executing_tool_status_label(cap_name: &str) -> &'static str {
         | "calibr.feature.fillet"
         | "calibr.param.set" => "Updating 3D model...",
         "calibr.sim.fea" | "calibr.sim.cfd" | "calibr.sim.mbd" => "Running strength check...",
+        "calibr.sim.optimize" => "Optimizing design...",
         "calibr.io.export" => "Exporting 3D files...",
         "calibr.io.import" => "Importing CAD file...",
         "calibr.material.assign" => "Assigning material...",
@@ -431,6 +439,7 @@ fn streaming_tool_status_label(tool_name: &str) -> &'static str {
         | "calibr_feature_fillet"
         | "calibr_param_set" => "Building 3D geometry...",
         "calibr_sim_fea" | "calibr_sim_cfd" | "calibr_sim_mbd" => "Preparing strength check...",
+        "calibr_sim_optimize" | "calibr.sim.optimize" => "Optimizing design...",
         "calibr_io_export" => "Preparing 3D export...",
         "calibr_material_assign" => "Selecting material...",
         "calibr_hygiene_audit"

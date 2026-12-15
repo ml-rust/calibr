@@ -9,6 +9,8 @@
 </p>
 
 <p>
+  <a href="https://ml-rust.github.io/calibr/"><strong>Try Live in Browser</strong></a>
+  ·
   <a href="#download"><strong>Download</strong></a>
   ·
   <a href="#what-you-can-do"><strong>What You Can Do</strong></a>
@@ -88,6 +90,8 @@ The line for your file must end in `OK`. To confirm a file was built by this rep
 
 ## Showcase
 
+Run the browser WebAssembly sandbox at **[Try Live in Browser](https://ml-rust.github.io/calibr/)**, or inspect the dark/light views below.
+
 | 2D Sketch & Constraints | Direct Face Push/Pull & 3D Gizmo |
 | --- | --- |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sketch-constraints.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/sketch-constraints.png"><img alt="2D parametric sketch workbench with constraints and dimensions" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sketch-constraints.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/direct-edit.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/direct-edit.png"><img alt="Direct face push/pull and 3D gizmo editing" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/direct-edit.png" width="100%"></picture> |
@@ -105,6 +109,33 @@ The line for your file must end in `OK`. To confirm a file was built by this rep
 | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/maker-shapes.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/maker-shapes.png"><img alt="Maker mode for 3D printing with shape library" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/maker-shapes.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/realistic-pbr.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/realistic-pbr.png"><img alt="Realistic PBR studio lighting preview" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/realistic-pbr.png" width="100%"></picture> |
 | **AI Assistant Chat & Patch Preview** | **BYOK Assistant Settings** |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-chat.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/assistant-chat.png"><img alt="Built-in AI Assistant chat with patch preview" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-chat.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-settings.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/assistant-settings.png"><img alt="BYOK AI Assistant provider settings" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-settings.png" width="100%"></picture> |
+| **Start Hub & Interactive Onboarding** | **Parametric 3D CAD Workspace** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/start-hub.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/start-hub.png"><img alt="Start Hub with templates, curated samples, interactive tutorials, and recent files" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/start-hub.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/bracket-hero.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/bracket-hero.png"><img alt="Calibr Studio — Parametric 3D CAD workspace" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/bracket-hero.png" width="100%"></picture> |
+
+### Showcase Demos (`calibr-demo record`) & Web Sandbox
+
+Record deterministic 1440p60 MP4 or MKV walkthroughs, step PNGs, captions, and Markdown guides with `calibr-demo record`:
+
+| Trajectory | Scenario |
+| --- | --- |
+| [`scenarios/tutorials/mounting_bracket_1440p60.trajectory.json`](scenarios/tutorials/mounting_bracket_1440p60.trajectory.json) | 6061-T6 mounting bracket sketch, 3D features, linear static FEA, and four-view HLR drawing |
+| [`scenarios/tutorials/ai_closed_loop_optimize_1440p60.trajectory.json`](scenarios/tutorials/ai_closed_loop_optimize_1440p60.trajectory.json) | Cantilever baseline FEA, Assistant safety-factor optimization, staged patch approval, and drawing inspection |
+| [`scenarios/tutorials/assembly_motion_explode_1440p60.trajectory.json`](scenarios/tutorials/assembly_motion_explode_1440p60.trajectory.json) | Mounting bracket assembly, ISO 4762 M8 fastener mate, interference check, rigid-body dynamics, and exploded view |
+
+```sh
+cargo run --release -p calibr-app --features video-export --bin calibr-demo -- \
+  record scenarios/tutorials/mounting_bracket_1440p60.trajectory.json --out out/demo --video mp4
+```
+
+Open the hosted sandbox at **[Try Live in Browser](https://ml-rust.github.io/calibr/)**, or build `calibr-web` locally with `scripts/ci/build_web_wasm.sh`:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli
+scripts/ci/build_web_wasm.sh dist/calibr-web
+```
+
+The script outputs `index.html` and `pkg/` into `dist/calibr-web` (or the path passed as `$1`).
 
 ## Quick Guides
 

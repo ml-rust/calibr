@@ -1003,12 +1003,14 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                 }
                             }
                         }
+                    }
+                }
 
-                        if let Some(ref review) = review_snapshot {
-                            {
-                                let revision_conflict = review.revision_conflict;
-                                rsx! {
-                                    div { class: "assistant-review-card",
+                if let Some(ref review) = review_snapshot {
+                    {
+                        let revision_conflict = review.revision_conflict;
+                        rsx! {
+                            div { class: "assistant-review-card", style: "margin: 0 10px 8px 10px;",
                                         div { class: "assistant-review-header",
                                             span { class: "assistant-review-header-icon",
                                                 CadIconSvg { icon: CadIcon::Assistant, size: 15 }
@@ -1156,8 +1158,6 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                 }
                             }
                         }
-                    }
-                }
 
                 // Attached sidebar drag/click @mention chips directly above composer
                 if !copilot.attached_mentions.is_empty() {

@@ -5,4 +5,4 @@ mod dispatch;
 mod dispatch_workbenches;
 mod helpers;
 
-pub(super) use helpers::parse_copilot_playbook;
+pub(super) use helpers::{parse_bool_flag, parse_copilot_playbook};

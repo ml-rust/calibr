@@ -336,7 +336,7 @@ pub(super) fn parse_shading_mode(raw: &str) -> Result<ShadingMode, AppError> {
     }
 }
 
-pub(super) fn parse_bool_flag(raw: &str) -> Result<bool, AppError> {
+pub(in crate::state) fn parse_bool_flag(raw: &str) -> Result<bool, AppError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),

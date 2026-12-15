@@ -1920,6 +1920,66 @@ impl StudioState {
             StudioAction::MotionScrub { step } => self.action_motion_scrub(*step)?,
             StudioAction::MotionReset => self.action_motion_reset()?,
             StudioAction::MotionTogglePlay => self.action_motion_toggle_play()?,
+            StudioAction::MotionSetBodyFixed { body_id, fixed } => {
+                let bid = BodyId(*body_id);
+                let exists = self.scene.bodies.contains_key(&bid)
+                    || self
+                        .last_eval
+                        .as_deref()
+                        .is_some_and(|ev| ev.bodies.contains_key(&bid))
+                    || self.assembly_components.contains_key(&bid)
+                    || self.bodies.iter().any(|b| b.id == *body_id);
+                if !exists {
+                    return Err(AppError::Cli(format!(
+                        "motion body {body_id} does not exist in active scene"
+                    )));
+                }
+                if *fixed {
+                    self.motion.fixed_bodies.insert(bid);
+                } else {
+                    self.motion.fixed_bodies.remove(&bid);
+                }
+                let summary = if *fixed {
+                    format!("Pinned body #{body_id} to ground")
+                } else {
+                    format!("Unpinned body #{body_id} from ground")
+                };
+                self.toast = Some((false, summary.clone()));
+                self.bump_sketch_revision();
+                (
+                    summary,
+                    json!({
+                        "body_id": body_id,
+                        "fixed": fixed,
+                        "fixed_count": self.motion.fixed_bodies.len(),
+                    }),
+                )
+            }
+            StudioAction::ToolSetupSetParam { param, value } => {
+                self.set_tool_setup_param(param, value)?;
+                (
+                    format!("Set ToolSetup {param} = {value}"),
+                    json!({
+                        "param": param,
+                        "value": value,
+                    }),
+                )
+            }
+            StudioAction::ToolSetupApply => {
+                let title = match self.inspector {
+                    InspectorPanel::ToolSetup(ref setup) => setup.kind.title(),
+                    _ => return Err(AppError::Cli("no tool setup panel is active".to_owned())),
+                };
+                self.apply_tool_setup()?;
+                (
+                    format!("Applied {title}"),
+                    json!({
+                        "tool": title,
+                        "body_count": self.bodies.len(),
+                        "mate_count": self.assembly_mates.len(),
+                    }),
+                )
+            }
             StudioAction::AssistantOptimizeDesign {
                 min_fos,
                 max_disp_mm,

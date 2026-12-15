@@ -1861,3 +1861,144 @@ fn g3_2_motion_workbench_exact_inertia_joints_scrub_and_baseline_restore() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn motion_set_body_fixed_grounds_base_while_driven_revolute_child_rotates() -> Result<(), AppError>
+{
+    let mut state = StudioState::blank();
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Base Frame\"\n",
+        "body 2 \"Rotor Arm\"\n",
+        "feature 1 box \"Base\" body=1 {\n",
+        "    origin = [0 mm, 0 mm, 0 mm]\n",
+        "    width = 40 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 box \"Arm\" body=2 {\n",
+        "    origin = [40 mm, 0 mm, 0 mm]\n",
+        "    width = 30 mm\n",
+        "    depth = 10 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+    );
+    state.dispatch_action(&StudioAction::DocApplyCst {
+        cst_source: src.to_owned(),
+    })?;
+
+    let base_bid = BodyId(1);
+    let child_bid = BodyId(2);
+    let base_baseline = state
+        .scene
+        .bodies
+        .get(&base_bid)
+        .ok_or_else(|| AppError::Cli("missing base body 1".to_owned()))?
+        .mesh
+        .welded_positions
+        .clone();
+    let child_baseline = state
+        .scene
+        .bodies
+        .get(&child_bid)
+        .ok_or_else(|| AppError::Cli("missing child body 2".to_owned()))?
+        .mesh
+        .welded_positions
+        .clone();
+
+    state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "motion".to_owned(),
+    })?;
+    assert!(
+        state.motion.fixed_bodies.contains(&base_bid),
+        "entering Motion must auto-ground Body 1 when fixed_bodies is empty"
+    );
+
+    // Explicitly unpin then re-pin via MotionSetBodyFixed.
+    state.dispatch_action(&StudioAction::MotionSetBodyFixed {
+        body_id: base_bid.0,
+        fixed: false,
+    })?;
+    assert!(!state.motion.fixed_bodies.contains(&base_bid));
+    state.dispatch_action(&StudioAction::MotionSetBodyFixed {
+        body_id: base_bid.0,
+        fixed: true,
+    })?;
+    assert!(state.motion.fixed_bodies.contains(&base_bid));
+
+    state.dispatch_action(&StudioAction::MotionAddJoint {
+        name: Some("ArmHinge".to_owned()),
+        kind: "revolute".to_owned(),
+        parent_body: Some(base_bid.0),
+        child_body: child_bid.0,
+        axis: Some([0.0, 0.0, 1.0]),
+        torque_nm: Some(4.0),
+        force_n: None,
+        stiffness_n_per_m: None,
+    })?;
+
+    state.dispatch_action(&StudioAction::MotionSimulate {
+        duration_s: Some(0.4),
+        time_step_s: Some(0.02),
+        gravity_m_s2: Some(9.806_65),
+    })?;
+    let res = state
+        .motion
+        .result
+        .as_ref()
+        .ok_or_else(|| AppError::Cli("missing MBD simulation result".to_owned()))?
+        .clone();
+    assert!(res.steps.len() > 10);
+    assert!(
+        res.max_constraint_violation < 1e-4,
+        "expected tight initial/runtime joint alignment, got constraint err {}",
+        res.max_constraint_violation
+    );
+
+    let last_step = res
+        .steps
+        .last()
+        .ok_or_else(|| AppError::Cli("empty MBD step trajectory".to_owned()))?;
+    let base_idx = state
+        .motion
+        .simulated_body_ids
+        .iter()
+        .position(|&b| b == base_bid)
+        .ok_or_else(|| AppError::Cli("base body missing from simulated_body_ids".to_owned()))?;
+    let base_pos_0 = res.steps[0].poses[base_idx].trans;
+    let base_pos_n = last_step.poses[base_idx].trans;
+    let base_disp = ((base_pos_n[0] - base_pos_0[0]).powi(2)
+        + (base_pos_n[1] - base_pos_0[1]).powi(2)
+        + (base_pos_n[2] - base_pos_0[2]).powi(2))
+    .sqrt();
+    assert!(
+        base_disp == 0.0 || base_disp < 1e-12,
+        "grounded base body must stay stationary under gravity, moved {base_disp} m"
+    );
+
+    state.dispatch_action(&StudioAction::MotionScrub {
+        step: res.steps.len() - 1,
+    })?;
+    let base_after = &state
+        .scene
+        .bodies
+        .get(&base_bid)
+        .ok_or_else(|| AppError::Cli("missing base body after scrub".to_owned()))?
+        .mesh
+        .welded_positions;
+    let child_after = &state
+        .scene
+        .bodies
+        .get(&child_bid)
+        .ok_or_else(|| AppError::Cli("missing child body after scrub".to_owned()))?
+        .mesh
+        .welded_positions;
+    assert_eq!(base_after, &base_baseline);
+    assert_ne!(
+        child_after, &child_baseline,
+        "driven revolute child body must rotate away from baseline"
+    );
+    Ok(())
+}

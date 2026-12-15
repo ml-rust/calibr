@@ -203,7 +203,115 @@ pub struct MotionJointCreateSpec {
     pub stiffness_n_per_m: Option<f64>,
 }
 
+struct MotionBodySource {
+    body_id: BodyId,
+    name: String,
+    mass_kg: f64,
+    centroid_mm: [f64; 3],
+    inertia_centroid: [[f64; 3]; 3],
+}
+
 impl StudioState {
+    fn body_local_mass_summary(&self, bid: BodyId) -> Option<(String, [f64; 3])> {
+        if let Some(body) = self.last_eval.as_deref().and_then(|ev| ev.bodies.get(&bid)) {
+            return Some((body.name.clone(), body.mass.centroid));
+        }
+        if let Some(rec) = self.assembly_components.get(&bid) {
+            let density_mm = if rec.density_kg_m3.is_finite() && rec.density_kg_m3 > 0.0 {
+                rec.density_kg_m3 * 1.0e-9
+            } else {
+                7.85e-6
+            };
+            if let Ok(mp) = rec.solid.mass_properties(density_mm) {
+                return Some((rec.name.clone(), mp.centroid));
+            }
+        }
+        None
+    }
+
+    fn collect_motion_body_sources(&self) -> Result<Vec<MotionBodySource>, AppError> {
+        let mut seen = BTreeSet::new();
+        let mut sources = Vec::new();
+        if let Some(eval) = self.last_eval.as_deref() {
+            for (&bid, body) in &eval.bodies {
+                if seen.insert(bid) {
+                    sources.push(MotionBodySource {
+                        body_id: bid,
+                        name: body.name.clone(),
+                        mass_kg: body.mass.mass.max(1.0e-6),
+                        centroid_mm: body.mass.centroid,
+                        inertia_centroid: body.mass.inertia_centroid,
+                    });
+                }
+            }
+        }
+        for (&bid, rec) in &self.assembly_components {
+            if !seen.insert(bid) {
+                continue;
+            }
+            let density_mm = if rec.density_kg_m3.is_finite() && rec.density_kg_m3 > 0.0 {
+                rec.density_kg_m3 * 1.0e-9
+            } else {
+                7.85e-6
+            };
+            let mp = rec.solid.mass_properties(density_mm).map_err(|err| {
+                AppError::Render(format!(
+                    "failed to compute mass properties for assembly body {}: {err}",
+                    bid.0
+                ))
+            })?;
+            sources.push(MotionBodySource {
+                body_id: bid,
+                name: rec.name.clone(),
+                mass_kg: mp.mass.max(1.0e-6),
+                centroid_mm: mp.centroid,
+                inertia_centroid: mp.inertia_centroid,
+            });
+        }
+        Ok(sources)
+    }
+
+    fn auto_ground_base_body_id(&self) -> Option<BodyId> {
+        let driven_children: BTreeSet<BodyId> = self
+            .motion
+            .joints
+            .iter()
+            .filter(|j| j.enabled)
+            .map(|j| j.child_body)
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut candidates = Vec::new();
+        if let Some(eval) = self.last_eval.as_deref() {
+            for &bid in eval.bodies.keys() {
+                if seen.insert(bid) {
+                    candidates.push(bid);
+                }
+            }
+        }
+        for &bid in self.assembly_components.keys() {
+            if seen.insert(bid) {
+                candidates.push(bid);
+            }
+        }
+        for &bid in self.scene.bodies.keys() {
+            if seen.insert(bid) {
+                candidates.push(bid);
+            }
+        }
+        for b in &self.bodies {
+            let bid = BodyId(b.id);
+            if seen.insert(bid) {
+                candidates.push(bid);
+            }
+        }
+        if candidates.contains(&BodyId(1)) && !driven_children.contains(&BodyId(1)) {
+            return Some(BodyId(1));
+        }
+        candidates
+            .into_iter()
+            .find(|bid| !driven_children.contains(bid))
+    }
+
     /// Opens `InspectorPanel::MotionSetup` and populates joints from assembly mates when empty.
     pub fn open_motion_setup(&mut self) {
         if self.exploded_view || self.inspector == InspectorPanel::ExplodedView {
@@ -211,6 +319,11 @@ impl StudioState {
         }
         self.inspector = InspectorPanel::MotionSetup;
         self.sync_motion_from_assembly(false);
+        if self.motion.fixed_bodies.is_empty()
+            && let Some(base_bid) = self.auto_ground_base_body_id()
+        {
+            self.motion.fixed_bodies.insert(base_bid);
+        }
     }
 
     /// Converts existing `assembly_mates` and `assembly_joints` into [`MotionJointEntry`] items
@@ -232,6 +345,10 @@ impl StudioState {
                 }
                 KinematicJointKind::Prismatic { .. } => MotionJointKind::SliderForce,
             };
+            let parent_se3 = parent_body
+                .and_then(|pbid| self.assembly_instance_transforms.get(&pbid))
+                .copied()
+                .unwrap_or_else(Se3::identity);
             entries.push(MotionJointEntry {
                 id: next_id,
                 name: kj.name.clone(),
@@ -241,7 +358,7 @@ impl StudioState {
                 child_body,
                 anchor_parent_mm: kj.origin_local_mm,
                 anchor_child_mm: [0.0, 0.0, 0.0],
-                axis: normalize_axis_or(kj.axis_local, [0.0, 0.0, 1.0]),
+                axis: normalize_axis_or(parent_se3.apply_dir(kj.axis_local), [0.0, 0.0, 1.0]),
                 motor_torque_nm: 0.0,
                 target_omega_rad_s: None,
                 motor_gain: 1.0,
@@ -270,6 +387,11 @@ impl StudioState {
                     MateKind::Distance { distance_mm, .. } => distance_mm.abs(),
                     _ => 0.0,
                 };
+                let parent_se3 = self
+                    .assembly_instance_transforms
+                    .get(&BodyId(mate.instance_a.0))
+                    .copied()
+                    .unwrap_or_else(Se3::identity);
                 entries.push(MotionJointEntry {
                     id: next_id,
                     name: mate.name.clone(),
@@ -279,7 +401,10 @@ impl StudioState {
                     child_body: BodyId(mate.instance_b.0),
                     anchor_parent_mm: mate.frame_a.origin,
                     anchor_child_mm: mate.frame_b.origin,
-                    axis: normalize_axis_or(mate.frame_a.axis, [0.0, 0.0, 1.0]),
+                    axis: normalize_axis_or(
+                        parent_se3.apply_dir(mate.frame_a.axis),
+                        [0.0, 0.0, 1.0],
+                    ),
                     motor_torque_nm: 0.0,
                     target_omega_rad_s: None,
                     motor_gain: 1.0,
@@ -314,6 +439,7 @@ impl StudioState {
                 .last_eval
                 .as_ref()
                 .is_some_and(|ev| ev.bodies.contains_key(&child_body))
+            && !self.assembly_components.contains_key(&child_body)
         {
             return Err(AppError::Cli(format!(
                 "motion joint child_body {} does not exist in active scene",
@@ -328,11 +454,30 @@ impl StudioState {
 
         let id = self.motion.next_joint_id;
         self.motion.next_joint_id = self.motion.next_joint_id.saturating_add(1);
-        let default_anchor = self
-            .last_eval
-            .as_ref()
-            .and_then(|ev| ev.bodies.get(&child_body))
-            .map_or([0.0, 0.0, 0.0], |b| b.mass.centroid);
+        let child_centroid = self
+            .body_local_mass_summary(child_body)
+            .map_or([0.0, 0.0, 0.0], |(_, c)| c);
+        let child_se3 = self
+            .assembly_instance_transforms
+            .get(&child_body)
+            .copied()
+            .unwrap_or_else(Se3::identity);
+        let world_anchor_mm = child_se3.apply_point(child_centroid);
+        let anchor_parent_mm = match parent_body {
+            Some(pbid) => {
+                let parent_se3 = self
+                    .assembly_instance_transforms
+                    .get(&pbid)
+                    .copied()
+                    .unwrap_or_else(Se3::identity);
+                parent_se3.inverse().apply_point(world_anchor_mm)
+            }
+            None => world_anchor_mm,
+        };
+        let anchor_child_mm = child_centroid;
+
+        // Driven child bodies must be unpinned so joint actuators can move them.
+        self.motion.fixed_bodies.remove(&child_body);
 
         let entry = MotionJointEntry {
             id,
@@ -341,8 +486,8 @@ impl StudioState {
             enabled: true,
             parent_body,
             child_body,
-            anchor_parent_mm: default_anchor,
-            anchor_child_mm: default_anchor,
+            anchor_parent_mm,
+            anchor_child_mm,
             axis: normalize_axis_or(axis.unwrap_or([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]),
             motor_torque_nm: motor_torque_nm.unwrap_or(if kind == MotionJointKind::RevoluteMotor {
                 2.0
@@ -398,13 +543,17 @@ impl StudioState {
             return Err(AppError::Cli("gravity_m_s2 must be finite".to_owned()));
         }
 
-        let eval = self.last_eval.as_deref().ok_or_else(|| {
-            AppError::Render("no evaluated 3D bodies available for MBD simulation".to_owned())
-        })?;
-        if eval.bodies.is_empty() {
+        let sources = self.collect_motion_body_sources()?;
+        if sources.is_empty() {
             return Err(AppError::Render(
                 "no evaluated 3D bodies available for MBD simulation".to_owned(),
             ));
+        }
+
+        if self.motion.fixed_bodies.is_empty()
+            && let Some(base_bid) = self.auto_ground_base_body_id()
+        {
+            self.motion.fixed_bodies.insert(base_bid);
         }
 
         // Capture baseline scene meshes & transforms before simulation/playback.
@@ -421,34 +570,35 @@ impl StudioState {
         }
 
         let mut body_index_map: BTreeMap<BodyId, (usize, [f64; 3], Se3)> = BTreeMap::new();
-        let mut simulated_body_ids = Vec::with_capacity(eval.bodies.len());
-        let mut simulated_base_coms_mm = Vec::with_capacity(eval.bodies.len());
-        let mut simulated_base_rots = Vec::with_capacity(eval.bodies.len());
-        let mut mbd_bodies = Vec::with_capacity(eval.bodies.len());
+        let mut simulated_body_ids = Vec::with_capacity(sources.len());
+        let mut simulated_base_coms_mm = Vec::with_capacity(sources.len());
+        let mut simulated_base_rots = Vec::with_capacity(sources.len());
+        let mut mbd_bodies = Vec::with_capacity(sources.len());
 
-        for (idx, (&bid, body)) in eval.bodies.iter().enumerate() {
+        for (idx, src) in sources.into_iter().enumerate() {
+            let bid = src.body_id;
             let base_se3 = self
                 .assembly_instance_transforms
                 .get(&bid)
                 .copied()
                 .unwrap_or_else(Se3::identity);
-            let com_world_mm = base_se3.apply_point(body.mass.centroid);
+            let com_world_mm = base_se3.apply_point(src.centroid_mm);
             let com_world_m = [
                 com_world_mm[0] * 1.0e-3,
                 com_world_mm[1] * 1.0e-3,
                 com_world_mm[2] * 1.0e-3,
             ];
-            let mass_kg = body.mass.mass.max(1.0e-6);
-            let inertia_body_kg_m2 = brep_inertia_kg_m2(body.mass.inertia_centroid);
+            let mass_kg = src.mass_kg;
+            let inertia_body_kg_m2 = brep_inertia_kg_m2(src.inertia_centroid);
             let is_fixed = self.motion.fixed_bodies.contains(&bid);
 
-            body_index_map.insert(bid, (idx, body.mass.centroid, base_se3));
+            body_index_map.insert(bid, (idx, src.centroid_mm, base_se3));
             simulated_body_ids.push(bid);
             simulated_base_coms_mm.push(com_world_mm);
             simulated_base_rots.push(base_se3.rot);
 
             mbd_bodies.push(RigidBodySpec {
-                name: body.name.clone(),
+                name: src.name,
                 mass_kg,
                 inertia_body_kg_m2,
                 initial_pose: Se3 {
@@ -466,13 +616,14 @@ impl StudioState {
             if !entry.enabled {
                 continue;
             }
-            let Some(&(child_idx, child_centroid_mm, _)) = body_index_map.get(&entry.child_body)
+            let Some(&(child_idx, child_centroid_mm, child_se3)) =
+                body_index_map.get(&entry.child_body)
             else {
                 continue;
             };
-            let (parent_idx, anchor_parent_m) = match entry.parent_body {
+            let (parent_idx, parent_se3_opt, anchor_parent_m) = match entry.parent_body {
                 Some(pbid) => {
-                    let Some(&(p_idx, p_centroid_mm, _)) = body_index_map.get(&pbid) else {
+                    let Some(&(p_idx, p_centroid_mm, p_se3)) = body_index_map.get(&pbid) else {
                         continue;
                     };
                     if p_idx == child_idx {
@@ -480,6 +631,7 @@ impl StudioState {
                     }
                     (
                         Some(p_idx),
+                        Some(p_se3),
                         [
                             (entry.anchor_parent_mm[0] - p_centroid_mm[0]) * 1.0e-3,
                             (entry.anchor_parent_mm[1] - p_centroid_mm[1]) * 1.0e-3,
@@ -488,6 +640,7 @@ impl StudioState {
                     )
                 }
                 None => (
+                    None,
                     None,
                     [
                         entry.anchor_parent_mm[0] * 1.0e-3,
@@ -501,15 +654,20 @@ impl StudioState {
                 (entry.anchor_child_mm[1] - child_centroid_mm[1]) * 1.0e-3,
                 (entry.anchor_child_mm[2] - child_centroid_mm[2]) * 1.0e-3,
             ];
-            let axis = normalize_axis_or(entry.axis, [0.0, 0.0, 1.0]);
+            let world_axis = normalize_axis_or(entry.axis, [0.0, 0.0, 1.0]);
+            let axis_parent = parent_se3_opt.map_or(world_axis, |se3| {
+                normalize_axis_or(se3.inverse().apply_dir(world_axis), world_axis)
+            });
+            let axis_child =
+                normalize_axis_or(child_se3.inverse().apply_dir(world_axis), world_axis);
             let kind = match entry.kind {
                 MotionJointKind::RevoluteMotor => JointMotorKind::RevoluteMotor {
                     parent_body: parent_idx,
                     child_body: child_idx,
                     anchor_parent: anchor_parent_m,
                     anchor_child: anchor_child_m,
-                    axis_parent: axis,
-                    axis_child: axis,
+                    axis_parent,
+                    axis_child,
                     motor_torque_nm: entry.motor_torque_nm,
                     target_omega_rad_s: entry.target_omega_rad_s,
                     motor_gain_nm_s_per_rad: entry.motor_gain.max(0.0),
@@ -520,7 +678,7 @@ impl StudioState {
                     child_body: child_idx,
                     anchor_parent: anchor_parent_m,
                     anchor_child: anchor_child_m,
-                    axis_parent: axis,
+                    axis_parent,
                     force_n: entry.force_n,
                     damping_n_s_per_m: entry.damping.max(0.0),
                 },
@@ -540,7 +698,10 @@ impl StudioState {
             });
         }
 
-        if mbd_joints.is_empty() && !self.assembly_mates.is_empty() {
+        if mbd_joints.is_empty()
+            && !self.assembly_mates.is_empty()
+            && let Some(eval) = self.last_eval.as_deref()
+        {
             mbd_joints = calibr_axp::mates_to_mbd_joints(eval, &self.assembly_mates);
         }
 
@@ -693,6 +854,7 @@ impl StudioState {
         self.motion.playing = false;
         self.motion.playback_step = 0;
         self.motion.result = None;
+        self.motion.fixed_bodies.clear();
         self.motion.simulated_body_ids.clear();
         self.motion.simulated_base_coms_mm.clear();
         self.motion.simulated_base_rots.clear();

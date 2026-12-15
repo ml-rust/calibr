@@ -56,6 +56,7 @@ pub fn MotionPanel() -> Element {
 
     rsx! {
         {joints_and_drivers_card(state, &motion, &body_list)}
+        {fixed_bodies_card(state, bridge, &motion, &body_list)}
         {solver_setup_card(state, &motion)}
         {playback_timeline_card(state, bridge, lower_panel, &motion)}
 
@@ -364,6 +365,52 @@ fn joints_and_drivers_card(
                             Err(err) => app.toast = Some((true, format!("{err}"))),
                         }
                     },
+                }
+            }
+        }
+    }
+}
+
+fn fixed_bodies_card(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    motion: &MotionWorkbenchState,
+    body_list: &[(u64, String)],
+) -> Element {
+    rsx! {
+        div { class: "inspector-flat-section",
+            {flat_section_head(&format!("Ground / Fixed Bodies ({})", motion.fixed_bodies.len()))}
+            if body_list.is_empty() {
+                div { class: "field-label", "No rigid bodies available." }
+            } else {
+                div { class: "checkbox-group",
+                    for (bid, name) in body_list {
+                        {
+                            let id = *bid;
+                            let is_fixed = motion.fixed_bodies.contains(&BodyId(id));
+                            let check_id = format!("motion.fixed.{id}");
+                            rsx! {
+                                button {
+                                    key: "motion-fixed-{id}",
+                                    id: "{check_id}",
+                                    class: "checkbox-row",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(&StudioAction::MotionSetBodyFixed {
+                                            body_id: id,
+                                            fixed: !is_fixed,
+                                        });
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    span {
+                                        class: if is_fixed { "checkbox-box checked" } else { "checkbox-box" },
+                                        if is_fixed { "✓" }
+                                    }
+                                    span { class: "checkbox-label", "{name} (#{id})" }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

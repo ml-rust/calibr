@@ -233,6 +233,10 @@ pub(super) fn state_render_digests(
             .map_or(0_u64, |r| r.steps.len() as u64)
             .to_le_bytes(),
     );
+    dom_h.update(&(state.motion.fixed_bodies.len() as u64).to_le_bytes());
+    for bid in &state.motion.fixed_bodies {
+        dom_h.update(&bid.0.to_le_bytes());
+    }
     dom_h.update(&(state.cam.gcode_text.len() as u64).to_le_bytes());
     dom_h.update(&[
         u8::from(state.cam.dexel_grid.is_some()),

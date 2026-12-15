@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use calibr::model::{BodyId, Dimension, Unit};
 use serde::{Deserialize, Serialize};
 
+use super::actions::parse_bool_flag;
 use super::{InspectorPanel, StudioState};
 use crate::error::AppError;
 
@@ -925,6 +926,243 @@ impl StudioState {
         ));
     }
 
+    /// Updates one parameter on the active [`InspectorPanel::ToolSetup`] configuration without
+    /// mutating document geometry until [`StudioState::apply_tool_setup`] executes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no `ToolSetup` inspector is open, `param` is unknown, or `value` is invalid.
+    pub fn set_tool_setup_param(&mut self, param: &str, value: &str) -> Result<(), AppError> {
+        let kind = match self.inspector {
+            InspectorPanel::ToolSetup(ref setup) => setup.kind,
+            _ => return Err(AppError::Cli("no tool setup panel is active".to_owned())),
+        };
+        let key = param.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        let trimmed = value.trim();
+
+        let resolved_body = match (kind, key.as_str()) {
+            (ToolSetupKind::AssemblyMate, "part_a" | "entity_a" | "body_a")
+            | (ToolSetupKind::AssemblyMate, "part_b" | "entity_b" | "body_b")
+            | (_, "source_body" | "target_body" | "body_id") => {
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    Some(None)
+                } else {
+                    Some(Some(self.resolve_tool_body_ref(trimmed)?))
+                }
+            }
+            _ => None,
+        };
+
+        let InspectorPanel::ToolSetup(ref mut setup) = self.inspector else {
+            return Err(AppError::Cli("no tool setup panel is active".to_owned()));
+        };
+
+        match kind {
+            ToolSetupKind::AssemblyInsert => match key.as_str() {
+                "source" | "insert_source" => {
+                    setup.mode = canonical_insert_source(trimmed)?;
+                }
+                "hw_kind" | "hardware_kind" | "catalog" | "assembly_insert_kind" => {
+                    if trimmed.is_empty() {
+                        return Err(AppError::Cli("hw_kind must not be empty".to_owned()));
+                    }
+                    let next_kind = canonical_hardware_kind(trimmed);
+                    let next_asme = next_kind.starts_with("ASME");
+                    let was_asme = setup.assembly_insert_kind.starts_with("ASME");
+                    setup.assembly_insert_kind = next_kind;
+                    if next_asme && !was_asme {
+                        setup.assembly_fastener_size = "1/4-20".to_string();
+                        setup.assembly_fastener_length = "0.75 in".to_string();
+                    } else if !next_asme && was_asme {
+                        setup.assembly_fastener_size = "M8".to_string();
+                        setup.assembly_fastener_length = "20 mm".to_string();
+                    }
+                }
+                "hw_size" | "size" | "fastener_size" | "assembly_fastener_size" => {
+                    if trimmed.is_empty() {
+                        return Err(AppError::Cli("hw_size must not be empty".to_owned()));
+                    }
+                    setup.assembly_fastener_size = trimmed.to_owned();
+                }
+                "fastener_length" | "length" | "hw_len" | "assembly_fastener_length" => {
+                    if trimmed.is_empty() {
+                        return Err(AppError::Cli(
+                            "fastener_length must not be empty".to_owned(),
+                        ));
+                    }
+                    setup.assembly_fastener_length = trimmed.to_owned();
+                }
+                "file_path" | "part_file" | "assembly_file_path" => {
+                    setup.assembly_file_path = trimmed.to_owned();
+                }
+                "mode" => {
+                    setup.mode = canonical_insert_source(trimmed)?;
+                }
+                _ => {
+                    return Err(AppError::Cli(format!(
+                        "unknown AssemblyInsert ToolSetup parameter '{param}'"
+                    )));
+                }
+            },
+            ToolSetupKind::AssemblyMate => match key.as_str() {
+                "mate_kind" | "kind" | "mode" => {
+                    let next_kind = canonical_mate_kind(trimmed)?;
+                    if !setup.mode.eq_ignore_ascii_case(&next_kind) {
+                        match next_kind.to_ascii_lowercase().as_str() {
+                            "angle" => setup.primary_value = "45 deg".to_string(),
+                            "gear" => setup.primary_value = "2.0".to_string(),
+                            "distance" | "slot" | "cam" | "width" | "rackandpinion" | "screw" => {
+                                setup.primary_value = "10 mm".to_string();
+                            }
+                            _ => setup.primary_value = "0 mm".to_string(),
+                        }
+                    }
+                    setup.mode = next_kind;
+                }
+                "part_a" | "entity_a" | "body_a" => {
+                    match resolved_body.unwrap_or(None) {
+                        Some((bid, label)) => {
+                            setup.mate_body_a = Some(bid);
+                            setup.mate_label_a = label;
+                        }
+                        None => {
+                            setup.mate_body_a = None;
+                            setup.mate_label_a.clear();
+                        }
+                    }
+                    setup.mate_anchor_a = None;
+                    setup.mate_frame_a = None;
+                }
+                "part_b" | "entity_b" | "body_b" => {
+                    match resolved_body.unwrap_or(None) {
+                        Some((bid, label)) => {
+                            setup.mate_body_b = Some(bid);
+                            setup.mate_label_b = label;
+                        }
+                        None => {
+                            setup.mate_body_b = None;
+                            setup.mate_label_b.clear();
+                        }
+                    }
+                    setup.mate_anchor_b = None;
+                    setup.mate_frame_b = None;
+                }
+                "flipped" | "flip" | "mate_flipped" => {
+                    setup.mate_flipped = parse_bool_flag(trimmed)?;
+                }
+                "value" | "offset" | "offset_mm" | "primary" | "primary_value" => {
+                    setup.primary_value = trimmed.to_owned();
+                }
+                "secondary" | "secondary_value" => {
+                    setup.mate_secondary_value = trimmed.to_owned();
+                }
+                _ => {
+                    return Err(AppError::Cli(format!(
+                        "unknown AssemblyMate ToolSetup parameter '{param}'"
+                    )));
+                }
+            },
+            _ => match key.as_str() {
+                "primary" | "primary_value" => setup.primary_value = value.to_owned(),
+                "secondary" | "secondary_value" => setup.secondary_value = value.to_owned(),
+                "tertiary" | "tertiary_value" => setup.tertiary_value = value.to_owned(),
+                "mode" => setup.mode = value.to_owned(),
+                "axis" => setup.axis = value.to_owned(),
+                "source_body" | "target_body" | "body_id" => match resolved_body.unwrap_or(None) {
+                    Some((bid, label)) => {
+                        setup.source_body_id = Some(bid);
+                        setup.source_body_label = label;
+                    }
+                    None => {
+                        setup.source_body_id = None;
+                        setup.source_body_label.clear();
+                    }
+                },
+                "dir2_enabled" => setup.dir2_enabled = parse_bool_flag(trimmed)?,
+                "dir2_count" => setup.dir2_count = value.to_owned(),
+                "dir2_spacing" => setup.dir2_spacing = value.to_owned(),
+                "dir2_axis" => setup.dir2_axis = value.to_owned(),
+                "skip_instances" => setup.skip_instances = value.to_owned(),
+                "equal_spacing" => setup.equal_spacing = parse_bool_flag(trimmed)?,
+                "keep_original" => setup.keep_original = parse_bool_flag(trimmed)?,
+                "merge" => setup.merge = parse_bool_flag(trimmed)?,
+                "symmetric" => setup.symmetric = parse_bool_flag(trimmed)?,
+                "hole_standard" => setup.hole_standard = value.to_owned(),
+                "hole_kind" => setup.hole_kind = value.to_owned(),
+                "hole_size" => setup.hole_size = value.to_owned(),
+                "hole_fit" => setup.hole_fit = value.to_owned(),
+                "surface_continuity" => setup.surface_continuity = value.to_owned(),
+                "sheet_allowance_model" => setup.sheet_allowance_model = value.to_owned(),
+                "sheet_k_factor" => setup.sheet_k_factor = value.to_owned(),
+                "sheet_direction" => setup.sheet_direction = value.to_owned(),
+                "sheet_relief" => setup.sheet_relief = value.to_owned(),
+                "sheet_hem_kind" => setup.sheet_hem_kind = value.to_owned(),
+                "sheet_jog_angle" => setup.sheet_jog_angle = value.to_owned(),
+                "sheet_sketch" => setup.sheet_sketch = value.to_owned(),
+                "show_bend_lines" => setup.show_bend_lines = parse_bool_flag(trimmed)?,
+                _ => {
+                    return Err(AppError::Cli(format!(
+                        "unknown ToolSetup parameter '{param}' for {}",
+                        kind.title()
+                    )));
+                }
+            },
+        }
+        setup.error = None;
+        self.bump_sketch_revision();
+        Ok(())
+    }
+
+    fn resolve_tool_body_ref(&self, raw: &str) -> Result<(u64, String), AppError> {
+        let trimmed = raw.trim();
+        let norm = trimmed.to_ascii_lowercase();
+        let stripped_body = norm
+            .strip_prefix("body ")
+            .or_else(|| norm.strip_prefix('#'))
+            .unwrap_or(&norm)
+            .trim();
+        if let Ok(num_id) = stripped_body.parse::<u64>() {
+            let label = self
+                .assembly_components
+                .get(&BodyId(num_id))
+                .map(|c| c.name.clone())
+                .or_else(|| {
+                    self.scene
+                        .bodies
+                        .get(&BodyId(num_id))
+                        .map(|b| b.name.clone())
+                })
+                .or_else(|| {
+                    self.bodies
+                        .iter()
+                        .find(|b| b.id == num_id)
+                        .map(|b| b.label.clone())
+                });
+            if let Some(lbl) = label {
+                return Ok((num_id, lbl));
+            }
+        }
+        for (&bid, rec) in &self.assembly_components {
+            if rec.name.to_ascii_lowercase() == norm || rec.part_number.to_ascii_lowercase() == norm
+            {
+                return Ok((bid.0, rec.name.clone()));
+            }
+        }
+        for row in &self.bodies {
+            if row.label.to_ascii_lowercase() == norm {
+                return Ok((row.id, row.label.clone()));
+            }
+        }
+        for (&bid, sb) in &self.scene.bodies {
+            if sb.name.to_ascii_lowercase() == norm {
+                return Ok((bid.0, sb.name.clone()));
+            }
+        }
+        Err(AppError::Cli(format!(
+            "unknown body/component reference '{raw}'"
+        )))
+    }
+
     /// Executes the active [`InspectorPanel::ToolSetup`] configuration via CST patches or tool ops.
     ///
     /// # Errors
@@ -1499,6 +1737,67 @@ impl StudioState {
         let len = bodies.len();
         (bodies[len - 2], bodies[len - 1])
     }
+}
+
+fn canonical_insert_source(raw: &str) -> Result<String, AppError> {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' ', '/'], "_")
+        .as_str()
+    {
+        "" | "fastener" | "iso_ansi_fastener" | "hardware" | "iso" | "ansi" => {
+            Ok("ISO/ANSI Fastener".to_owned())
+        }
+        "part" | "part_file" | "file" | "step" | "calibr" => Ok("Part File".to_owned()),
+        _ => Err(AppError::Cli(format!(
+            "unknown AssemblyInsert source '{raw}'; expected 'ISO/ANSI Fastener' or 'Part File'"
+        ))),
+    }
+}
+
+fn canonical_hardware_kind(raw: &str) -> String {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "iso_4762_shcs" | "iso_4762" | "iso4762" => "ISO 4762 SHCS".to_owned(),
+        "asme_b18.3_shcs" | "asme_b18.3" | "asme_shcs" => "ASME B18.3 SHCS".to_owned(),
+        "asme_b18.2.1_hex_bolt" | "hex_bolt" => "ASME B18.2.1 Hex Bolt".to_owned(),
+        "asme_b18.2.2_hex_nut" | "hex_nut" => "ASME B18.2.2 Hex Nut".to_owned(),
+        "asme_b18.21.1_washer" | "washer" => "ASME B18.21.1 Washer".to_owned(),
+        "din_7991_countersunk" | "din_7991" | "countersunk" => "DIN 7991 Countersunk".to_owned(),
+        _ => raw.trim().to_owned(),
+    }
+}
+
+fn canonical_mate_kind(raw: &str) -> Result<String, AppError> {
+    let norm = raw.trim().to_ascii_lowercase().replace([' ', '_', '-'], "");
+    let label = match norm.as_str() {
+        "coincident" => "Coincident",
+        "concentric" => "Concentric",
+        "parallel" => "Parallel",
+        "perpendicular" => "Perpendicular",
+        "distance" => "Distance",
+        "angle" => "Angle",
+        "revolute" => "Revolute",
+        "slider" | "prismatic" => "Slider",
+        "cylindrical" => "Cylindrical",
+        "ball" | "spherical" => "Ball",
+        "gear" => "Gear",
+        "rackandpinion" => "RackAndPinion",
+        "slot" => "Slot",
+        "cam" => "Cam",
+        "screw" => "Screw",
+        "width" => "Width",
+        "symmetric" => "Symmetric",
+        _ => {
+            return Err(AppError::Cli(format!("unsupported mate_kind '{raw}'")));
+        }
+    };
+    Ok(label.to_owned())
 }
 
 #[cfg(test)]

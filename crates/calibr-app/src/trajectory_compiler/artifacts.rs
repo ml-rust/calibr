@@ -21,6 +21,8 @@ pub(super) fn evaluate_step_assertion(
     volume_mm3: f64,
     watertight: bool,
     workspace: &str,
+    min_fos: Option<f64>,
+    explode_factor: f64,
     rgba: &[u8],
     width: u32,
     height: u32,
@@ -61,6 +63,35 @@ pub(super) fn evaluate_step_assertion(
         if !ok {
             failure_reasons.push(format!(
                 "expected workspace `{expected_ws}`, got `{workspace}`"
+            ));
+        }
+    }
+    if let Some(bound) = assertion.min_fos_lt {
+        let ok = min_fos.is_some_and(|v| v.is_finite() && v < bound);
+        checks.insert("min_fos_lt".to_owned(), ok);
+        if !ok {
+            failure_reasons.push(format!(
+                "expected min_fos < {bound:.3}, got {}",
+                min_fos.map_or_else(|| "None".to_owned(), |v| format!("{v:.3}"))
+            ));
+        }
+    }
+    if let Some(bound) = assertion.min_fos_ge {
+        let ok = min_fos.is_some_and(|v| v.is_finite() && v >= bound);
+        checks.insert("min_fos_ge".to_owned(), ok);
+        if !ok {
+            failure_reasons.push(format!(
+                "expected min_fos >= {bound:.3}, got {}",
+                min_fos.map_or_else(|| "None".to_owned(), |v| format!("{v:.3}"))
+            ));
+        }
+    }
+    if let Some(expected_factor) = assertion.explode_factor {
+        let ok = (explode_factor - expected_factor).abs() <= 0.05;
+        checks.insert("explode_factor".to_owned(), ok);
+        if !ok {
+            failure_reasons.push(format!(
+                "expected explode_factor={expected_factor:.2} (±0.05), got {explode_factor:.3}"
             ));
         }
     }

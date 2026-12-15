@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use calibr::features::PartEvaluation;
+#[cfg(feature = "video-export")]
+use calibr::view::OrbitCamera;
 use calibr_axp::{StudioAction, Trajectory, TrajectoryCamera};
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +27,7 @@ use super::choreography::{
 };
 use super::schedule::{DEFAULT_HEIGHT, DEFAULT_UI_SCALE, DEFAULT_WIDTH, build_step_schedules};
 #[cfg(feature = "video-export")]
-use super::schedule::{DEFAULT_MOTION_FPS, StepSchedule, split_beat_frame_ticks};
+use super::schedule::{DEFAULT_MOTION_FPS, MIN_TICK_UNIT, StepSchedule, split_beat_frame_ticks};
 use crate::components::CadIcon;
 use crate::render_studio::encode_rgba8_to_png;
 #[cfg(feature = "video-export")]
@@ -477,6 +479,8 @@ pub fn compile_trajectory(
             state.focused_semantic_id = None;
         }
         let pre_camera = state.scene.camera;
+        #[cfg(feature = "video-export")]
+        let pre_explode_factor = state.explode_factor;
         if let Err(err) = state.dispatch_action(&step.action) {
             checks.insert("action".to_owned(), false);
             failure_reasons.push(format!(
@@ -497,32 +501,76 @@ pub fn compile_trajectory(
 
         #[cfg(feature = "video-export")]
         if let Some((ref mut recorder, _)) = video_state {
-            let cam_frames = split_beat_frame_ticks(sched.camera_ticks, sched.frame_ticks);
-            if !cam_frames.is_empty()
-                && state.workspace != WorkspaceMode::Drawing
-                && camera_changed(&pre_camera, &post_camera)
-            {
-                let beat3_ptr = drag_end_pointer
-                    .or(pre_target_pos)
-                    .map(|pos| SyntheticPointer {
-                        x: pos[0],
-                        y: pos[1],
-                        click_progress: None,
-                    });
-                let n = cam_frames.len();
-                for (fi, &fticks) in cam_frames.iter().enumerate() {
-                    let t = (fi + 1) as f64 / n as f64;
-                    let e = ease_in_out_cubic_f64(t);
-                    state.scene.camera = interpolate_camera_spherical(&pre_camera, &post_camera, e);
+            let cam_changed = state.workspace != WorkspaceMode::Drawing
+                && camera_changed(&pre_camera, &post_camera);
+            let target_explode_factor = state.explode_factor;
+            let is_explode_anim = step.motion == Some(true)
+                && matches!(
+                    step.action,
+                    StudioAction::ExplodeAuto | StudioAction::ExplodeSetFactor { .. }
+                )
+                && (target_explode_factor - pre_explode_factor).abs() > 1e-4
+                && !state.explode_steps.is_empty();
+            let beat3_ptr = drag_end_pointer
+                .or(pre_target_pos)
+                .map(|pos| SyntheticPointer {
+                    x: pos[0],
+                    y: pos[1],
+                    click_progress: None,
+                });
+
+            if is_explode_anim {
+                animate_explode_step(
+                    recorder,
+                    &mut renderer,
+                    &mut state,
+                    sched,
+                    &pre_camera,
+                    &post_camera,
+                    pre_explode_factor,
+                    target_explode_factor,
+                    cam_changed,
+                    beat3_ptr,
+                    &mut spent_ticks,
+                )?;
+            } else {
+                let cam_frames = split_beat_frame_ticks(sched.camera_ticks, sched.frame_ticks);
+                if !cam_frames.is_empty() && cam_changed {
+                    let n = cam_frames.len();
+                    for (fi, &fticks) in cam_frames.iter().enumerate() {
+                        let t = (fi + 1) as f64 / n as f64;
+                        let e = ease_in_out_cubic_f64(t);
+                        state.scene.camera =
+                            interpolate_camera_spherical(&pre_camera, &post_camera, e);
+                        state.scene_revision = state.scene_revision.saturating_add(1);
+                        let rgba = renderer.render_frame(&state, true, beat3_ptr)?;
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("camera frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        spent_ticks = spent_ticks.saturating_add(fticks);
+                    }
+                    state.scene.camera = post_camera;
                     state.scene_revision = state.scene_revision.saturating_add(1);
-                    let rgba = renderer.render_frame(&state, true, beat3_ptr)?;
-                    let fticks_i64 = i64::try_from(fticks)
-                        .map_err(|_| format!("camera frame ticks {fticks} overflows i64"))?;
-                    recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
-                    spent_ticks = spent_ticks.saturating_add(fticks);
                 }
-                state.scene.camera = post_camera;
-                state.scene_revision = state.scene_revision.saturating_add(1);
+            }
+
+            if step.motion == Some(true)
+                && matches!(step.action, StudioAction::MotionTogglePlay)
+                && state.motion.playing
+                && state
+                    .motion
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.steps.len() > 1)
+            {
+                animate_motion_playback(
+                    recorder,
+                    &mut renderer,
+                    &mut state,
+                    sched,
+                    beat3_ptr,
+                    &mut spent_ticks,
+                )?;
             }
         }
         #[cfg(not(feature = "video-export"))]
@@ -538,6 +586,8 @@ pub fn compile_trajectory(
             .as_deref()
             .is_some_and(all_bodies_watertight);
         let workspace = state.workspace.label().to_owned();
+        let min_fos = state.sim_setup.min_fos;
+        let explode_factor = state.explode_factor;
 
         // Beat 4: Settled crisp still frame + VFR hold for remaining step ticks.
         // Do NOT fall back to `pre_target_pos` if the target widget closed during Beat 3.
@@ -591,6 +641,8 @@ pub fn compile_trajectory(
                 volume_mm3,
                 watertight,
                 &workspace,
+                min_fos,
+                explode_factor,
                 rgba,
                 phys_w,
                 phys_h,
@@ -752,6 +804,110 @@ fn create_video_recorder(
     cfg.chapters = chapters;
     let recorder = SessionRecorder::new(file, cfg)?;
     Ok(Some((recorder, rel_name)))
+}
+
+#[cfg(feature = "video-export")]
+#[allow(clippy::too_many_arguments)]
+fn animate_explode_step(
+    recorder: &mut crate::session_recorder::SessionRecorder<fs::File>,
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    sched: StepSchedule,
+    pre_camera: &OrbitCamera,
+    post_camera: &OrbitCamera,
+    pre_factor: f64,
+    target_factor: f64,
+    cam_changed: bool,
+    pointer: Option<SyntheticPointer>,
+    spent_ticks: &mut u64,
+) -> Result<(), String> {
+    const EXPLODE_TRANSITION_MS: u64 = 1_200;
+    let reserve_still = sched
+        .frame_ticks
+        .min(sched.total_ticks.saturating_sub(*spent_ticks));
+    let avail = sched
+        .total_ticks
+        .saturating_sub(*spent_ticks)
+        .saturating_sub(reserve_still);
+    let desired = if sched.camera_ticks > 0 {
+        sched.camera_ticks.max(1_000 * MIN_TICK_UNIT)
+    } else {
+        EXPLODE_TRANSITION_MS.saturating_mul(MIN_TICK_UNIT)
+    };
+    let anim_ticks = desired.min(avail);
+    let frames = split_beat_frame_ticks(anim_ticks, sched.frame_ticks);
+    let post_toast = state.toast.clone();
+    let n = frames.len();
+    for (fi, &fticks) in frames.iter().enumerate() {
+        let t = (fi + 1) as f64 / n as f64;
+        let e = ease_in_out_cubic_f64(t);
+        if cam_changed {
+            state.scene.camera = interpolate_camera_spherical(pre_camera, post_camera, e);
+        }
+        state.set_explode_factor(pre_factor + (target_factor - pre_factor) * e);
+        state.scene_revision = state.scene_revision.saturating_add(1);
+        let rgba = renderer.render_frame(state, true, pointer)?;
+        let fticks_i64 = i64::try_from(fticks)
+            .map_err(|_| format!("explode frame ticks {fticks} overflows i64"))?;
+        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+        *spent_ticks = spent_ticks.saturating_add(fticks);
+    }
+    state.scene.camera = *post_camera;
+    state.set_explode_factor(target_factor);
+    state.toast = post_toast;
+    state.scene_revision = state.scene_revision.saturating_add(1);
+    Ok(())
+}
+
+#[cfg(feature = "video-export")]
+fn animate_motion_playback(
+    recorder: &mut crate::session_recorder::SessionRecorder<fs::File>,
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    sched: StepSchedule,
+    pointer: Option<SyntheticPointer>,
+    spent_ticks: &mut u64,
+) -> Result<(), String> {
+    let Some(step_count) = state.motion.result.as_ref().map(|r| r.steps.len()) else {
+        return Ok(());
+    };
+    if step_count <= 1 {
+        return Ok(());
+    }
+    let max_step = step_count - 1;
+    let start_step = if state.motion.playback_step >= max_step {
+        0
+    } else {
+        state.motion.playback_step
+    };
+    if state.motion.playback_step != start_step {
+        let _ = state.scrub_motion_step(start_step);
+    }
+    let reserve_still = sched
+        .frame_ticks
+        .min(sched.total_ticks.saturating_sub(*spent_ticks));
+    let avail = sched
+        .hold_ticks
+        .min(sched.total_ticks.saturating_sub(*spent_ticks))
+        .saturating_sub(reserve_still);
+    let frames = split_beat_frame_ticks(avail, sched.frame_ticks);
+    let n = frames.len();
+    let span = max_step.saturating_sub(start_step);
+    for (fi, &fticks) in frames.iter().enumerate() {
+        let target_step = (start_step + ((fi + 1).saturating_mul(span)) / n).min(max_step);
+        if state.motion.playback_step != target_step {
+            let _ = state.scrub_motion_step(target_step);
+        }
+        let rgba = renderer.render_frame(state, true, pointer)?;
+        let fticks_i64 = i64::try_from(fticks)
+            .map_err(|_| format!("motion frame ticks {fticks} overflows i64"))?;
+        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+        *spent_ticks = spent_ticks.saturating_add(fticks);
+    }
+    if state.motion.playback_step != max_step {
+        let _ = state.scrub_motion_step(max_step);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "video-export")]

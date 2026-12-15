@@ -26,7 +26,9 @@ use crate::components::status_bar::StatusBar;
 use crate::components::tool_strip::{ToolStrip, execute_toolbar_action};
 use crate::components::top_bar::TopBar;
 use crate::components::viewport::{Viewport, dispatch_open_file};
-use crate::components::widgets::{OverlayPortalState, PopoverRegistry, ShellOverlayPortal};
+use crate::components::widgets::{
+    NumericSlider, OverlayPortalState, PopoverRegistry, ShellOverlayPortal,
+};
 use crate::components::workspace_rail::WorkspaceRail;
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
 use crate::scenes::default_launch_state;
@@ -127,8 +129,80 @@ pub struct LiveMountedNodes {
     pub nodes: CopyValue<BTreeMap<String, Rc<MountedData>>>,
 }
 
+/// Tab index constants for the conditional Lower Panel (`#lower_panel.root`).
+pub(crate) const LOWER_PANEL_TAB_JOBS: u8 = 0;
+pub(crate) const LOWER_PANEL_TAB_CONVERGENCE: u8 = 1;
+pub(crate) const LOWER_PANEL_TAB_TIMELINE: u8 = 2;
+
+/// Context handle controlling visibility and active tab of the conditional Lower Panel.
 #[derive(Clone, Copy)]
-struct LowerPanelOpenSignal(Signal<bool>);
+pub(crate) struct LowerPanelOpenSignal {
+    pub(crate) open: Signal<bool>,
+    pub(crate) tab: Signal<u8>,
+    pub(crate) dismissed_job: Signal<Option<u64>>,
+}
+
+impl LowerPanelOpenSignal {
+    /// Returns whether the Lower Panel is currently shown for `active_job_key`.
+    pub(crate) fn is_visible(&self, active_job_key: Option<u64>) -> bool {
+        let job_dismissed =
+            active_job_key.is_some() && *self.dismissed_job.read() == active_job_key;
+        *self.open.read() || (active_job_key.is_some() && !job_dismissed)
+    }
+
+    /// Toggles the Lower Panel visibility cleanly, respecting auto-opened active jobs.
+    pub(crate) fn toggle_for_job(&mut self, active_job_key: Option<u64>) {
+        if self.is_visible(active_job_key) {
+            self.open.set(false);
+            self.dismissed_job.set(active_job_key);
+        } else {
+            self.open.set(true);
+            self.dismissed_job.set(None);
+        }
+    }
+
+    /// Opens the Lower Panel and switches directly to `tab`.
+    pub(crate) fn open_tab(&mut self, tab: u8) {
+        self.tab.set(tab);
+        self.open.set(true);
+        self.dismissed_job.set(None);
+    }
+}
+
+/// Returns the active background job key (`Some`) when FEA solve or file import is running.
+pub(crate) fn active_background_job_key(app: &StudioState) -> Option<u64> {
+    if app.sim_setup.is_solving {
+        Some(app.sim_setup.active_job_id.max(1))
+    } else if app.import_in_progress {
+        Some(u64::MAX)
+    } else {
+        None
+    }
+}
+
+struct LowerPanelSnapshot {
+    fea_solving: bool,
+    fea_study_label: &'static str,
+    fea_order_label: &'static str,
+    fea_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    import_running: bool,
+    active_job_key: Option<u64>,
+    regen_summary: String,
+    has_fea_results: bool,
+    fea_solver_status: String,
+    fea_element_count: Option<usize>,
+    fea_node_count: Option<usize>,
+    fea_force_residual_n: Option<f64>,
+    fea_moment_residual_nm: Option<f64>,
+    fea_peak_vm_mpa: Option<f64>,
+    fea_min_fos: Option<f64>,
+    motion_has_result: bool,
+    motion_playing: bool,
+    motion_step: usize,
+    motion_max_step: usize,
+    motion_cur_time_s: f64,
+    motion_duration_s: f64,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn rect_differs(a: [f32; 4], b: [f32; 4]) -> bool {
@@ -333,8 +407,25 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     });
     let _overlay_portal = use_context_provider(|| Signal::new(OverlayPortalState::default()));
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
-    let mut lower_panel_open = use_context_provider(|| LowerPanelOpenSignal(Signal::new(false))).0;
-    let mut lower_panel_dismissed_job = use_signal(|| None::<u64>);
+    let mut lower_panel = use_context_provider(|| LowerPanelOpenSignal {
+        open: Signal::new(false),
+        tab: Signal::new(LOWER_PANEL_TAB_JOBS),
+        dismissed_job: Signal::new(None::<u64>),
+    });
+    let mut prev_workspace = use_hook(|| CopyValue::new(state.peek().workspace));
+    use_effect(move || {
+        let ws = state.read().workspace;
+        let prev = *prev_workspace.read();
+        if ws != prev {
+            prev_workspace.set(ws);
+            if ws == WorkspaceMode::Motion {
+                let job_key = active_background_job_key(&state.peek());
+                if lower_panel.is_visible(job_key) {
+                    lower_panel.tab.set(LOWER_PANEL_TAB_TIMELINE);
+                }
+            }
+        }
+    });
     let mut body_width = use_signal(|| 0.0_f64);
     let mut drag_window_w = use_signal(|| 0.0_f64);
     type SpotlightCacheKey = (
@@ -543,13 +634,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         active_tutorial,
         ui_zoom_percent,
         spotlight_target,
-        fea_solving,
-        fea_study_label,
-        fea_order_label,
-        fea_cancel,
-        import_running,
-        active_job_key,
-        regen_summary,
+        lp_snap,
     ) = {
         let app = state.read();
         #[cfg(not(target_arch = "wasm32"))]
@@ -560,16 +645,14 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         let body_style = compute_body_dock_style(&app, win_w, left_open, right_open);
         let fea_solving = app.sim_setup.is_solving;
         let fea_study_label = app.sim_setup.study_kind.label();
-        let fea_order_label = format!("{:?}", app.sim_setup.element_order);
+        let fea_order_label = match app.sim_setup.element_order {
+            calibr::sim::ElementOrder::Tet4 => "Tet4",
+            calibr::sim::ElementOrder::Tet10Straight => "Tet10",
+            calibr::sim::ElementOrder::Tet10Curved => "Tet10 (Curved)",
+        };
         let fea_cancel = app.sim_setup.active_cancel.clone();
         let import_running = app.import_in_progress;
-        let active_job_key = if fea_solving {
-            Some(app.sim_setup.active_job_id.max(1))
-        } else if import_running {
-            Some(u64::MAX)
-        } else {
-            None
-        };
+        let active_job_key = active_background_job_key(&app);
         let feature_count = app.features.len();
         let body_count = app.bodies.len();
         let regen_summary = match app.last_regen_ms {
@@ -577,6 +660,86 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 format!("Last rebuild: {ms:.1} ms · {feature_count} features · {body_count} bodies")
             }
             None => format!("{feature_count} features · {body_count} bodies"),
+        };
+        let has_fea_results = app.sim_setup.last_fea_result.is_some()
+            || app.sim_setup.reaction_balance_residual_n.is_some()
+            || app.sim_setup.moment_balance_residual_n_m.is_some()
+            || app.sim_setup.min_fos.is_some()
+            || !app.sim_setup.modal_frequencies_hz.is_empty()
+            || app.sim_setup.thermal_max_temp_c.is_some()
+            || app.sim_setup.simp_final_compliance.is_some();
+        let fea_solver_status = if fea_solving {
+            format!("Solving {fea_study_label} ({fea_order_label})...")
+        } else if let Some(conv) = app.sim_setup.elastoplastic_converged {
+            if conv {
+                "Converged (Elastoplastic NR)".to_owned()
+            } else {
+                "Unconverged (Elastoplastic NR)".to_owned()
+            }
+        } else if let Some(conv) = app.sim_setup.contact_converged {
+            if conv {
+                "Converged (Contact Active-Set)".to_owned()
+            } else {
+                "Unconverged (Contact Active-Set)".to_owned()
+            }
+        } else if has_fea_results {
+            format!("Converged ({fea_study_label})")
+        } else {
+            "Idle".to_owned()
+        };
+        let fea_element_count = app
+            .sim_setup
+            .last_fea_mesh
+            .as_ref()
+            .map(|m| m.elements.len());
+        let fea_node_count = app.sim_setup.last_fea_mesh.as_ref().map(|m| m.nodes.len());
+        let fea_force_residual_n = app.sim_setup.reaction_balance_residual_n.or_else(|| {
+            app.sim_setup
+                .last_fea_result
+                .as_ref()
+                .map(|r| r.reaction_balance_residual_n)
+        });
+        let fea_moment_residual_nm = app.sim_setup.moment_balance_residual_n_m;
+        let fea_peak_vm_mpa = app
+            .sim_setup
+            .last_fea_result
+            .as_ref()
+            .map(|r| r.max_von_mises_mpa);
+        let fea_min_fos = app.sim_setup.min_fos;
+        let (motion_has_result, motion_step, motion_max_step, motion_cur_time_s, motion_duration_s) =
+            if let Some(ref res) = app.motion.result {
+                let max_step = res.steps.len().saturating_sub(1);
+                let cur_step = app.motion.playback_step.min(max_step);
+                let cur_time = res.steps.get(cur_step).map_or(0.0, |f| f.time_s);
+                let total_time = res.steps.last().map_or(app.motion.duration_s, |f| {
+                    f.time_s.max(app.motion.duration_s)
+                });
+                (true, cur_step, max_step, cur_time, total_time)
+            } else {
+                (false, 0, 0, 0.0, app.motion.duration_s)
+            };
+        let lp_snap = LowerPanelSnapshot {
+            fea_solving,
+            fea_study_label,
+            fea_order_label,
+            fea_cancel,
+            import_running,
+            active_job_key,
+            regen_summary,
+            has_fea_results,
+            fea_solver_status,
+            fea_element_count,
+            fea_node_count,
+            fea_force_residual_n,
+            fea_moment_residual_nm,
+            fea_peak_vm_mpa,
+            fea_min_fos,
+            motion_has_result,
+            motion_playing: app.motion.playing,
+            motion_step,
+            motion_max_step,
+            motion_cur_time_s,
+            motion_duration_s,
         };
         let spotlight = app
             .active_tutorial
@@ -635,20 +798,16 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             app.active_tutorial.clone(),
             app.ui_zoom_percent,
             spotlight,
-            fea_solving,
-            fea_study_label,
-            fea_order_label,
-            fea_cancel,
-            import_running,
-            active_job_key,
-            regen_summary,
+            lp_snap,
         )
     };
 
-    let has_active_job = active_job_key.is_some();
-    let job_dismissed = has_active_job && *lower_panel_dismissed_job.read() == active_job_key;
-    let show_lower_panel =
-        !zen_mode && (*lower_panel_open.read() || (has_active_job && !job_dismissed));
+    let has_active_job = lp_snap.active_job_key.is_some();
+    let active_job_key = lp_snap.active_job_key;
+    let show_lower_panel = !zen_mode && lower_panel.is_visible(active_job_key);
+    let active_lower_tab = *lower_panel.tab.read();
+    let timeline_prev_step = lp_snap.motion_step.saturating_sub(1);
+    let timeline_next_step = (lp_snap.motion_step + 1).min(lp_snap.motion_max_step);
 
     let theme_attr = match theme {
         ThemeMode::Dark => "dark",
@@ -885,7 +1044,70 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             class: "lower-panel",
                             div { class: "lower-panel-header",
                                 div { class: "lower-panel-title-group",
-                                    span { class: "lower-panel-title", "Tasks & Diagnostics" }
+                                    div {
+                                        class: "segmented-control",
+                                        style: "display: inline-flex; flex-direction: row; align-items: center; gap: 2px;",
+                                        button {
+                                            id: "lower_panel.tab.jobs",
+                                            class: if active_lower_tab == LOWER_PANEL_TAB_JOBS {
+                                                "seg-btn active"
+                                            } else {
+                                                "seg-btn"
+                                            },
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    "lower_panel.tab.jobs",
+                                                    evt.data(),
+                                                );
+                                            },
+                                            onclick: move |_| {
+                                                lower_panel.tab.set(LOWER_PANEL_TAB_JOBS);
+                                            },
+                                            "Jobs / Output"
+                                        }
+                                        button {
+                                            id: "lower_panel.tab.convergence",
+                                            class: if active_lower_tab == LOWER_PANEL_TAB_CONVERGENCE {
+                                                "seg-btn active"
+                                            } else {
+                                                "seg-btn"
+                                            },
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    "lower_panel.tab.convergence",
+                                                    evt.data(),
+                                                );
+                                            },
+                                            onclick: move |_| {
+                                                lower_panel.tab.set(LOWER_PANEL_TAB_CONVERGENCE);
+                                            },
+                                            "Convergence"
+                                        }
+                                        button {
+                                            id: "lower_panel.tab.timeline",
+                                            class: if active_lower_tab == LOWER_PANEL_TAB_TIMELINE {
+                                                "seg-btn active"
+                                            } else {
+                                                "seg-btn"
+                                            },
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    "lower_panel.tab.timeline",
+                                                    evt.data(),
+                                                );
+                                            },
+                                            onclick: move |_| {
+                                                lower_panel.tab.set(LOWER_PANEL_TAB_TIMELINE);
+                                            },
+                                            "Timeline"
+                                        }
+                                    }
                                     span {
                                         class: if has_active_job {
                                             "lower-panel-badge is-running"
@@ -901,51 +1123,247 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                         class: "icon-btn",
                                         title: "Collapse Lower Panel (Ctrl+J)",
                                         onclick: move |_| {
-                                            lower_panel_open.set(false);
-                                            lower_panel_dismissed_job.set(active_job_key);
+                                            lower_panel.open.set(false);
+                                            lower_panel.dismissed_job.set(active_job_key);
                                         },
                                         "×"
                                     }
                                 }
                             }
                             div { class: "lower-panel-body",
-                                if fea_solving {
-                                    div { class: "lower-panel-row",
-                                        span { class: "lower-panel-row-label", "FEA Solver" }
-                                        span { class: "lower-panel-row-detail mono",
-                                            "{fea_study_label} ({fea_order_label}) — solving in background"
-                                        }
-                                        if let Some(cancel_flag) = fea_cancel.clone() {
-                                            button {
-                                                id: "lower_panel.cancel_fea",
-                                                class: "btn secondary-btn",
-                                                onclick: move |_| {
-                                                    cancel_flag.store(
-                                                        true,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                },
-                                                "Cancel"
+                                match active_lower_tab {
+                                    LOWER_PANEL_TAB_CONVERGENCE => rsx! {
+                                        if lp_snap.has_fea_results || lp_snap.fea_solving {
+                                            div { class: "lower-panel-row",
+                                                span { class: "lower-panel-row-label", "Solver Status" }
+                                                span { class: "lower-panel-row-detail mono",
+                                                    "{lp_snap.fea_solver_status}"
+                                                }
+                                                if let Some(elems) = lp_snap.fea_element_count {
+                                                    span { class: "lower-panel-row-detail mono",
+                                                        style: "flex: 0 0 auto;",
+                                                        if let Some(nodes) = lp_snap.fea_node_count {
+                                                            "{elems} {lp_snap.fea_order_label} · {nodes} nodes"
+                                                        } else {
+                                                            "{elems} {lp_snap.fea_order_label}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            div { class: "lower-panel-row",
+                                                span { class: "lower-panel-row-label", "||ΣF+ΣR||" }
+                                                span { class: "lower-panel-row-detail mono",
+                                                    if let Some(res_n) = lp_snap.fea_force_residual_n {
+                                                        "{res_n:.2e} N"
+                                                    } else {
+                                                        "—"
+                                                    }
+                                                }
+                                                span { class: "lower-panel-row-label", "||ΣM_app+ΣM_react||" }
+                                                span { class: "lower-panel-row-detail mono",
+                                                    if let Some(res_m) = lp_snap.fea_moment_residual_nm {
+                                                        "{res_m:.2e} N·m"
+                                                    } else {
+                                                        "—"
+                                                    }
+                                                }
+                                            }
+                                            div { class: "lower-panel-row",
+                                                span { class: "lower-panel-row-label", "Peak VM" }
+                                                span { class: "lower-panel-row-detail mono",
+                                                    if let Some(vm) = lp_snap.fea_peak_vm_mpa {
+                                                        "{vm:.2} MPa"
+                                                    } else {
+                                                        "—"
+                                                    }
+                                                }
+                                                span { class: "lower-panel-row-label", "Min FOS" }
+                                                span { class: "lower-panel-row-detail mono",
+                                                    if let Some(fos) = lp_snap.fea_min_fos {
+                                                        "{fos:.2}"
+                                                    } else {
+                                                        "—"
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            div { class: "lower-panel-empty",
+                                                "No FEA convergence results yet. Run a Simulation study to inspect equilibrium residuals."
                                             }
                                         }
-                                    }
-                                }
-                                if import_running {
-                                    div { class: "lower-panel-row",
-                                        span { class: "lower-panel-row-label", "File Import" }
-                                        span { class: "lower-panel-row-detail",
-                                            "Parsing and healing CAD geometry in background"
+                                    },
+                                    LOWER_PANEL_TAB_TIMELINE => rsx! {
+                                        if workspace == WorkspaceMode::Motion {
+                                            if lp_snap.motion_has_result {
+                                                div {
+                                                    class: "lower-panel-row",
+                                                    style: "gap: 6px;",
+                                                    button {
+                                                        id: "lower_panel.timeline.play",
+                                                        class: "primary-btn",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            let _ = app.dispatch_human_action(
+                                                                &calibr_axp::StudioAction::MotionTogglePlay,
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        if lp_snap.motion_playing { "Pause" } else { "Play" }
+                                                    }
+                                                    button {
+                                                        id: "lower_panel.timeline.step_back",
+                                                        class: "secondary-btn",
+                                                        disabled: lp_snap.motion_step == 0,
+                                                        title: "Step back one frame",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            app.motion.playing = false;
+                                                            let _ = app.dispatch_human_action(
+                                                                &calibr_axp::StudioAction::MotionScrub {
+                                                                    step: timeline_prev_step,
+                                                                },
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "Prev"
+                                                    }
+                                                    button {
+                                                        id: "lower_panel.timeline.step_forward",
+                                                        class: "secondary-btn",
+                                                        disabled: lp_snap.motion_step >= lp_snap.motion_max_step,
+                                                        title: "Step forward one frame",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            app.motion.playing = false;
+                                                            let _ = app.dispatch_human_action(
+                                                                &calibr_axp::StudioAction::MotionScrub {
+                                                                    step: timeline_next_step,
+                                                                },
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "Next"
+                                                    }
+                                                    button {
+                                                        id: "lower_panel.timeline.reset",
+                                                        class: "secondary-btn",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            let _ = app.dispatch_human_action(
+                                                                &calibr_axp::StudioAction::MotionReset,
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "Reset"
+                                                    }
+                                                    span {
+                                                        class: "lower-panel-row-detail mono",
+                                                        style: "text-align: right;",
+                                                        "{lp_snap.motion_cur_time_s:.3} s / {lp_snap.motion_duration_s:.2} s · Frame {lp_snap.motion_step}/{lp_snap.motion_max_step}"
+                                                    }
+                                                }
+                                                NumericSlider {
+                                                    id: "lower_panel.timeline.slider".to_owned(),
+                                                    label: "Frame".to_owned(),
+                                                    value: lp_snap.motion_step as f64,
+                                                    min: 0.0,
+                                                    max: lp_snap.motion_max_step.max(1) as f64,
+                                                    step: 1.0,
+                                                    unit: "",
+                                                    disabled: lp_snap.motion_max_step == 0,
+                                                    on_preview: move |v: f64| {
+                                                        if v.is_finite() {
+                                                            let mut app = state.write();
+                                                            app.motion.playing = false;
+                                                            let _ = app.scrub_motion_step(
+                                                                v.round().max(0.0) as usize,
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        }
+                                                    },
+                                                    on_commit: move |v: f64| {
+                                                        if v.is_finite() {
+                                                            let mut app = state.write();
+                                                            let _ = app.dispatch_human_action(
+                                                                &calibr_axp::StudioAction::MotionScrub {
+                                                                    step: v.round().max(0.0) as usize,
+                                                                },
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        }
+                                                    },
+                                                }
+                                            } else {
+                                                div { class: "lower-panel-empty",
+                                                    "No recorded Motion trajectory. Run Simulate MBD in the Motion workbench to scrub playback."
+                                                }
+                                            }
+                                        } else {
+                                            div { class: "lower-panel-empty",
+                                                "Switch to the Motion workspace to use the interactive playback timeline."
+                                            }
                                         }
-                                    }
-                                }
-                                if !has_active_job {
-                                    div { class: "lower-panel-row",
-                                        span { class: "lower-panel-row-label", "Model Kernel" }
-                                        span { class: "lower-panel-row-detail mono", "{regen_summary}" }
-                                    }
-                                    div { class: "lower-panel-empty",
-                                        "No active background jobs. Press Ctrl+J to toggle this panel."
-                                    }
+                                    },
+                                    _ => rsx! {
+                                        if lp_snap.fea_solving {
+                                            div { class: "lower-panel-row",
+                                                span { class: "lower-panel-row-label", "FEA Solver" }
+                                                span { class: "lower-panel-row-detail mono",
+                                                    "{lp_snap.fea_study_label} ({lp_snap.fea_order_label}) — solving in background"
+                                                }
+                                                if let Some(cancel_flag) = lp_snap.fea_cancel.clone() {
+                                                    button {
+                                                        id: "lower_panel.cancel_fea",
+                                                        class: "btn secondary-btn",
+                                                        onclick: move |_| {
+                                                            cancel_flag.store(
+                                                                true,
+                                                                std::sync::atomic::Ordering::Relaxed,
+                                                            );
+                                                        },
+                                                        "Cancel"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if lp_snap.import_running {
+                                            div { class: "lower-panel-row",
+                                                span { class: "lower-panel-row-label", "File Import" }
+                                                span { class: "lower-panel-row-detail",
+                                                    "Parsing and healing CAD geometry in background"
+                                                }
+                                            }
+                                        }
+                                        div { class: "lower-panel-row",
+                                            span { class: "lower-panel-row-label", "Model Kernel" }
+                                            span { class: "lower-panel-row-detail mono", "{lp_snap.regen_summary}" }
+                                        }
+                                        if lp_snap.has_fea_results {
+                                            div { class: "lower-panel-row",
+                                                span { class: "lower-panel-row-label", "Last Solve" }
+                                                span { class: "lower-panel-row-detail mono",
+                                                    {
+                                                        let mut parts = vec![lp_snap.fea_solver_status.clone()];
+                                                        if let Some(elems) = lp_snap.fea_element_count {
+                                                            parts.push(format!("{elems} {}", lp_snap.fea_order_label));
+                                                        }
+                                                        if let Some(vm) = lp_snap.fea_peak_vm_mpa {
+                                                            parts.push(format!("Peak VM {vm:.2} MPa"));
+                                                        }
+                                                        if let Some(fos) = lp_snap.fea_min_fos {
+                                                            parts.push(format!("Min FOS {fos:.2}"));
+                                                        }
+                                                        parts.join(" · ")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !has_active_job && !lp_snap.has_fea_results {
+                                            div { class: "lower-panel-empty",
+                                                "No active background jobs. Press Ctrl+J to toggle this panel."
+                                            }
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -1591,8 +2009,8 @@ fn GlobalShortcutsHost() -> Element {
                 }
                 Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("j") => {
                     if let Some(mut lp) = lower_panel_toggle {
-                        let next = !*lp.0.read();
-                        lp.0.set(next);
+                        let job_key = active_background_job_key(&state.peek());
+                        lp.toggle_for_job(job_key);
                     }
                 }
                 Key::Character(ch)

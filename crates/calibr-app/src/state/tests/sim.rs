@@ -1911,3 +1911,314 @@ fn sim_mesh_wireframe_extracts_surface_only_and_renders_via_depth_tested_overlay
     );
     Ok(())
 }
+
+#[test]
+fn collect_coplanar_extremal_faces_finds_oblique_and_interior_stepped_faces() -> Result<(), AppError>
+{
+    use std::collections::BTreeMap;
+
+    use cadr::brep::{FaceId, TessellatedMesh};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let body = state
+        .scene
+        .bodies
+        .get_mut(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing Body 1".to_owned()))?;
+
+    let fids: Vec<FaceId> = body
+        .mesh
+        .triangle_faces
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(
+        fids.len() >= 6,
+        "expected >= 6 distinct B-Rep FaceIds on default box, got {}",
+        fids.len()
+    );
+    let [obl_a, obl_b, obl_offset, step_a, step_b, curved] =
+        [fids[0], fids[1], fids[2], fids[3], fids[4], fids[5]];
+
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let n_obl = [s, 0.0, s];
+    let n_z = [0.0, 0.0, 1.0];
+
+    let positions = vec![
+        // obl_a on x + z = 40
+        [40.0, 0.0, 0.0],
+        [40.0, 20.0, 0.0],
+        [20.0, 0.0, 20.0],
+        // obl_b coplanar on x + z = 40
+        [40.0, 20.0, 0.0],
+        [40.0, 40.0, 0.0],
+        [20.0, 40.0, 20.0],
+        // obl_offset parallel on x + z = 20 (must not merge with obl_a)
+        [20.0, 0.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [0.0, 0.0, 20.0],
+        // step_a on interior stepped plane z = 10
+        [0.0, 0.0, 10.0],
+        [20.0, 0.0, 10.0],
+        [0.0, 20.0, 10.0],
+        // step_b coplanar on interior stepped plane z = 10
+        [20.0, 0.0, 10.0],
+        [30.0, 0.0, 10.0],
+        [20.0, 20.0, 10.0],
+        // curved / non-planar face with two triangles tilted relative to each other
+        [0.0, 0.0, 40.0],
+        [10.0, 0.0, 40.0],
+        [0.0, 10.0, 40.0],
+        [10.0, 0.0, 40.0],
+        [20.0, 0.0, 30.0],
+        [10.0, 10.0, 40.0],
+    ];
+    let triangles = vec![
+        [0, 1, 2],
+        [3, 4, 5],
+        [6, 7, 8],
+        [9, 10, 11],
+        [12, 13, 14],
+        [15, 16, 17],
+        [18, 19, 20],
+    ];
+    let triangle_faces = vec![obl_a, obl_b, obl_offset, step_a, step_b, curved, curved];
+    let face_normals = vec![
+        [n_obl, n_obl, n_obl],
+        [n_obl, n_obl, n_obl],
+        [n_obl, n_obl, n_obl],
+        [n_z, n_z, n_z],
+        [n_z, n_z, n_z],
+        [n_z, n_z, n_z],
+        [n_obl, n_obl, n_obl],
+    ];
+
+    body.mesh = TessellatedMesh {
+        welded_positions: positions,
+        welded_triangles: triangles,
+        face_normals,
+        triangle_faces,
+        edges: Vec::new(),
+        vertices: BTreeMap::new(),
+    };
+
+    let oblique = collect_coplanar_extremal_faces(&state.scene, BodyId(1), obl_a);
+    assert!(oblique.contains(&(BodyId(1), obl_a)));
+    assert!(oblique.contains(&(BodyId(1), obl_b)));
+    assert!(
+        !oblique.contains(&(BodyId(1), obl_offset)),
+        "parallel offset oblique face must not be merged with coplanar oblique face"
+    );
+    assert!(!oblique.contains(&(BodyId(1), step_a)));
+
+    let stepped = collect_coplanar_extremal_faces(&state.scene, BodyId(1), step_a);
+    assert!(stepped.contains(&(BodyId(1), step_a)));
+    assert!(stepped.contains(&(BodyId(1), step_b)));
+    assert!(!stepped.contains(&(BodyId(1), obl_a)));
+
+    let non_planar = collect_coplanar_extremal_faces(&state.scene, BodyId(1), curved);
+    assert!(
+        non_planar.is_empty(),
+        "non-planar/curved face must return an empty coplanar set, got {non_planar:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sim_target_region_multi_face_emits_glyphs_and_tints_on_both_faces() -> Result<(), AppError> {
+    use crate::state::{
+        SimLoadDirection, SimLoadItem, SimLoadKind, SimSupportItem, SimSupportKind, SimTargetRegion,
+    };
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+    let (bmin, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bounding box".to_owned()))?;
+    let body = state
+        .scene
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing Body 1".to_owned()))?;
+
+    let mut x_max_fid = None;
+    let mut z_max_fid = None;
+    let mut x_min_fid = None;
+    let mut y_min_fid = None;
+    for (tri, &fid) in body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+    {
+        let p0 = body.mesh.welded_positions[tri[0]];
+        let p1 = body.mesh.welded_positions[tri[1]];
+        let p2 = body.mesh.welded_positions[tri[2]];
+        let avg = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        if (avg[0] - bmax[0]).abs() < 1e-2 {
+            x_max_fid = Some(fid.index());
+        } else if (avg[2] - bmax[2]).abs() < 1e-2 {
+            z_max_fid = Some(fid.index());
+        } else if (avg[0] - bmin[0]).abs() < 1e-2 {
+            x_min_fid = Some(fid.index());
+        } else if (avg[1] - bmin[1]).abs() < 1e-2 {
+            y_min_fid = Some(fid.index());
+        }
+    }
+    let label_x_max = format!(
+        "Face {} (Body 1)",
+        x_max_fid.ok_or_else(|| AppError::Render("missing X-max face".to_owned()))?
+    );
+    let label_z_max = format!(
+        "Face {} (Body 1)",
+        z_max_fid.ok_or_else(|| AppError::Render("missing Z-max face".to_owned()))?
+    );
+    let label_x_min = format!(
+        "Face {} (Body 1)",
+        x_min_fid.ok_or_else(|| AppError::Render("missing X-min face".to_owned()))?
+    );
+    let label_y_min = format!(
+        "Face {} (Body 1)",
+        y_min_fid.ok_or_else(|| AppError::Render("missing Y-min face".to_owned()))?
+    );
+
+    state.sim_setup.supports = vec![SimSupportItem {
+        id: 1,
+        name: "Multi-Face Fixed".to_owned(),
+        enabled: true,
+        kind: SimSupportKind::Fixed,
+        target: SimTargetRegion::Faces(vec![label_x_min, label_y_min]),
+        ..SimSupportItem::default()
+    }];
+    state.sim_setup.loads = vec![SimLoadItem {
+        id: 1,
+        name: "Multi-Face Load".to_owned(),
+        enabled: true,
+        kind: SimLoadKind::DistributedForce,
+        target: SimTargetRegion::Faces(vec![label_x_max, label_z_max]),
+        direction: SimLoadDirection::GlobalNegZ,
+        force_n: [0.0, 0.0, -1000.0],
+        ..SimLoadItem::default()
+    }];
+    state.rebuild_fea_overlay_glyphs();
+
+    let red_tint_verts: Vec<[f64; 3]> = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .filter(|m| m.color[0] > 0.7 && m.color[1] < 0.35 && m.color[3] > 0.0 && m.color[3] < 0.99)
+        .flat_map(|m| m.positions.iter().copied())
+        .collect();
+    assert!(
+        red_tint_verts
+            .iter()
+            .any(|p| (p[0] - bmax[0]).abs() < 1.0 && p[2] < bmax[2] - 1.0),
+        "expected red face tint on first load face (X-max)"
+    );
+    assert!(
+        red_tint_verts
+            .iter()
+            .any(|p| (p[2] - bmax[2]).abs() < 1.0 && p[0] < bmax[0] - 5.0),
+        "expected red face tint on second load face (Z-max)"
+    );
+
+    let red_arrow_verts: Vec<[f64; 3]> = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .filter(|m| m.color[0] > 0.7 && m.color[1] < 0.35 && m.color[3] >= 0.99)
+        .flat_map(|m| m.positions.iter().copied())
+        .collect();
+    assert!(
+        red_arrow_verts.iter().any(|p| p[0] >= bmax[0] - 0.5),
+        "expected opaque load arrow glyphs on first load face (X-max)"
+    );
+    assert!(
+        red_arrow_verts
+            .iter()
+            .any(|p| p[2] >= bmax[2] - 0.5 && p[0] < bmax[0] - 5.0),
+        "expected opaque load arrow glyphs on second load face (Z-max)"
+    );
+
+    let support_tint_verts: Vec<[f64; 3]> = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .filter(|m| m.color[0] < 0.35 && m.color[3] > 0.0 && m.color[3] < 0.99)
+        .flat_map(|m| m.positions.iter().copied())
+        .collect();
+    assert!(
+        support_tint_verts
+            .iter()
+            .any(|p| (p[0] - bmin[0]).abs() < 1.0 && p[1] > bmin[1] + 1.0),
+        "expected support face tint on first support face (X-min)"
+    );
+    assert!(
+        support_tint_verts
+            .iter()
+            .any(|p| (p[1] - bmin[1]).abs() < 1.0 && p[0] > bmin[0] + 5.0),
+        "expected support face tint on second support face (Y-min)"
+    );
+    Ok(())
+}
+
+#[test]
+fn sample_face_grid_adaptive_rejects_points_inside_hole_cutout() {
+    use crate::state::fea::{fea_orthonormal_tangent_basis, sample_face_grid_adaptive};
+    use crate::state::fea_solve::FaceLoadGeometry;
+
+    // 60 x 20 planar plate [0..60, 0..20, 0] with a central [18..42, 4..16] cutout hole.
+    let quad_tris = |x0: f64, y0: f64, x1: f64, y1: f64| -> [[[f64; 3]; 3]; 2] {
+        [
+            [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0]],
+            [[x0, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]],
+        ]
+    };
+    let mut triangles = Vec::new();
+    triangles.extend_from_slice(&quad_tris(0.0, 0.0, 60.0, 4.0));
+    triangles.extend_from_slice(&quad_tris(0.0, 16.0, 60.0, 20.0));
+    triangles.extend_from_slice(&quad_tris(0.0, 4.0, 18.0, 16.0));
+    triangles.extend_from_slice(&quad_tris(42.0, 4.0, 60.0, 16.0));
+
+    let normal = [0.0, 0.0, 1.0];
+    let geom = FaceLoadGeometry {
+        centroid: [30.0, 10.0, 0.0],
+        normal,
+        area_mm2: 60.0 * 20.0 - 24.0 * 12.0,
+        bounds: ([0.0, 0.0, 0.0], [60.0, 20.0, 0.0]),
+        perimeter_edges: Vec::new(),
+        triangles,
+    };
+
+    let (tu, tv) = fea_orthonormal_tangent_basis(normal);
+    let pts = sample_face_grid_adaptive(&geom, tu, tv, normal, 0.0);
+
+    // 60 x 20 selects a (4, 1) grid: middle two samples (x=23.6, x=36.4, y=10.0) fall inside
+    // the [18..42, 4..16] cutout and must be rejected rather than snapped onto the hole rim.
+    assert_eq!(
+        pts.len(),
+        2,
+        "expected 2 solid points after rejecting 2 interior-hole points, got {pts:?}"
+    );
+    for p in &pts {
+        let in_or_on_hole =
+            p[0] >= 18.0 - 1e-3 && p[0] <= 42.0 + 1e-3 && p[1] >= 4.0 - 1e-3 && p[1] <= 16.0 + 1e-3;
+        assert!(
+            !in_or_on_hole,
+            "sample point {p:?} landed inside or piled onto hole cutout rim [18..42, 4..16]"
+        );
+        assert!(
+            p[0] < 17.5 || p[0] > 42.5,
+            "expected surviving sample {p:?} to lie cleanly in left or right solid strip"
+        );
+    }
+}

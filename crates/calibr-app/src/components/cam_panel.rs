@@ -827,11 +827,20 @@ fn operations_tab(
     }
 }
 
+const CAM_POST_VERIFY_GATE_MSG: &str = "Run Simulate & Verify (0 gouges) before posting G-Code";
+
+fn is_cam_verified_for_post(cam: &CamWorkbenchState) -> bool {
+    cam.dexel_grid.is_some()
+        && cam.gouge_report.as_ref().is_some_and(|g| g.passed)
+        && cam.collision_report.as_ref().is_none_or(|c| c.passed)
+}
+
 fn post_tab(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
     cam: &CamWorkbenchState,
 ) -> Element {
+    let post_verified = is_cam_verified_for_post(cam);
     let dialect_options: Vec<SelectOption> = POST_DIALECTS
         .iter()
         .map(|(slug, d)| SelectOption::new(*slug, post_dialect_label(*d)))
@@ -886,8 +895,18 @@ fn post_tab(
                 }
                 button {
                     class: "primary-btn",
+                    disabled: !post_verified,
+                    title: if post_verified {
+                        "Post-process verified toolpath to G-Code"
+                    } else {
+                        CAM_POST_VERIFY_GATE_MSG
+                    },
                     onclick: move |_| {
                         let mut app = state.write();
+                        if !is_cam_verified_for_post(&app.cam) {
+                            app.toast = Some((true, CAM_POST_VERIFY_GATE_MSG.to_owned()));
+                            return;
+                        }
                         let slug = POST_DIALECTS
                             .iter()
                             .find(|(_, d)| *d == app.cam.dialect)
@@ -900,6 +919,12 @@ fn post_tab(
                         sync_bridge(&bridge.read(), &app);
                     },
                     "Post G-Code"
+                }
+            }
+            if !post_verified {
+                div {
+                    style: "font-size: 11px; color: var(--text-muted); margin-top: 6px;",
+                    "{CAM_POST_VERIFY_GATE_MSG}"
                 }
             }
         }

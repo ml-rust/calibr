@@ -622,12 +622,19 @@ fn path_trace_card(
             }
             if !view.running {
                 div {
-                    style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
+                    style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px;",
+                    span { class: "field-value mono", "{w}×{h} PNG" }
                     button {
                         class: "secondary-btn",
                         onclick: move |_| {
-                            let out_path = default_png_export_path(&state.read());
-                            dispatch_path_trace(state, bridge, Some(out_path));
+                            let chosen = pick_png_export_path(&state.read());
+                            if let Some(out_path) = chosen {
+                                dispatch_path_trace(state, bridge, Some(out_path));
+                            } else {
+                                let mut app = state.write();
+                                app.render_studio.status = Some("Export cancelled".to_owned());
+                                app.toast = Some((false, "Export cancelled".to_owned()));
+                            }
                         },
                         "Export PNG"
                     }
@@ -637,26 +644,43 @@ fn path_trace_card(
     }
 }
 
-fn default_png_export_path(app: &StudioState) -> String {
+fn default_png_export_filename(app: &StudioState) -> String {
     let stem = app
         .doc_title
         .trim_end_matches(".calibr")
         .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
-    let name = if stem.is_empty() {
+    if stem.is_empty() {
         "calibr_render.png".to_string()
     } else {
         format!("{stem}_render.png")
-    };
+    }
+}
+
+fn pick_png_export_path(app: &StudioState) -> Option<String> {
+    let file_name = default_png_export_filename(app);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::env::temp_dir()
-            .join(name)
-            .to_string_lossy()
-            .into_owned()
+        if !crate::document::has_native_file_dialog() {
+            return None;
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export Render PNG")
+            .set_file_name(&file_name)
+            .add_filter("PNG Image", &["png"]);
+        if let Some(dir) = app
+            .history
+            .file_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|d| d.is_dir())
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.save_file().map(|p| p.to_string_lossy().into_owned())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        name
+        Some(file_name)
     }
 }
 

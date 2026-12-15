@@ -10,7 +10,9 @@ use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use super::sim_sections::{
-    commit_sim_item_edit, sim_bolt_section, sim_contact_section, sim_elastoplastic_section,
+    SimLoadDraftBar, SimStudyTypeSelector, SimSupportDraftBar, commit_sim_item_edit,
+    render_bolt_preload_inspector, render_contact_inspector, render_design_studies_inspector,
+    render_thermal_bc_inspector, sim_bolt_section, sim_contact_section, sim_elastoplastic_section,
     sim_simp_section, sim_study_results_cards, sim_thermal_section,
 };
 use crate::components::icons::{CadIcon, CadIconSvg};
@@ -93,6 +95,30 @@ pub(super) fn sim_inspector_header(
             );
             (CadIcon::Load, title)
         }
+        SimBrowserSelection::ThermalBc(idx) => {
+            let title = sim_setup
+                .thermal_bcs
+                .get(idx)
+                .filter(|t| !t.name.trim().is_empty())
+                .map_or_else(|| format!("Thermal BC {}", idx + 1), |t| t.name.clone());
+            (CadIcon::Sim, title)
+        }
+        SimBrowserSelection::Contact(idx) => {
+            let title = sim_setup
+                .contacts
+                .get(idx)
+                .filter(|c| !c.name.trim().is_empty())
+                .map_or_else(|| format!("Contact {}", idx + 1), |c| c.name.clone());
+            (CadIcon::Sim, title)
+        }
+        SimBrowserSelection::BoltPreload(idx) => {
+            let title = sim_setup
+                .bolt_preloads
+                .get(idx)
+                .filter(|b| !b.name.trim().is_empty())
+                .map_or_else(|| format!("Bolt {}", idx + 1), |b| b.name.clone());
+            (CadIcon::Bolt, title)
+        }
         SimBrowserSelection::GlobalMesh => (CadIcon::Sim, "Global Mesh".to_owned()),
         SimBrowserSelection::MeshControl(idx) => {
             let title = sim_setup
@@ -102,6 +128,7 @@ pub(super) fn sim_inspector_header(
                 .map_or_else(|| format!("Mesh Control {}", idx + 1), |m| m.name.clone());
             (CadIcon::Sim, title)
         }
+        SimBrowserSelection::DesignStudies => (CadIcon::Chart, "Design Studies".to_owned()),
         SimBrowserSelection::Results => (CadIcon::Chart, "Results".to_owned()),
     }
 }
@@ -138,6 +165,30 @@ pub(super) fn render_sim_setup_inspector(
             active_sim_collector,
             idx,
         ),
+        SimBrowserSelection::ThermalBc(idx) => render_thermal_bc_inspector(
+            state,
+            bridge,
+            mounted_nodes,
+            &sim_setup,
+            active_sim_collector,
+            idx,
+        ),
+        SimBrowserSelection::Contact(idx) => render_contact_inspector(
+            state,
+            bridge,
+            mounted_nodes,
+            &sim_setup,
+            active_sim_collector,
+            idx,
+        ),
+        SimBrowserSelection::BoltPreload(idx) => render_bolt_preload_inspector(
+            state,
+            bridge,
+            mounted_nodes,
+            &sim_setup,
+            active_sim_collector,
+            idx,
+        ),
         SimBrowserSelection::GlobalMesh => {
             render_global_mesh_inspector(state, bridge, mounted_nodes, &sim_setup)
         }
@@ -153,6 +204,7 @@ pub(super) fn render_sim_setup_inspector(
         SimBrowserSelection::StudySettings => {
             render_study_settings_inspector(state, bridge, &sim_setup, active_sim_collector)
         }
+        SimBrowserSelection::DesignStudies => render_design_studies_inspector(),
         SimBrowserSelection::Results => {
             render_results_inspector(state, bridge, mounted_nodes, &sim_setup)
         }
@@ -1067,6 +1119,10 @@ fn render_load_inspector(
                 }
             }
         }
+        SimLoadDraftBar {
+            load_idx,
+            current: ld_owned.clone(),
+        }
     }
 }
 
@@ -1438,6 +1494,10 @@ fn render_support_inspector(
                     _ => rsx! {},
                 }
             }
+        }
+        SimSupportDraftBar {
+            sup_idx,
+            current: sup_owned.clone(),
         }
     }
 }
@@ -1910,18 +1970,11 @@ fn render_geometry_body_inspector(
 }
 
 fn render_study_settings_inspector(
-    mut state: Signal<StudioState>,
+    state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
     sim_setup: &SimSetupState,
     active_sim_collector: Option<SimCollectorTarget>,
 ) -> Element {
-    let study_options: Vec<SelectOption> = SimStudyKind::ALL
-        .iter()
-        .map(|study| {
-            SelectOption::new(study.label(), study.label())
-                .with_semantic_id(format!("sim.study_kind.{}", study.slug()))
-        })
-        .collect();
     let order_label = match sim_setup.element_order {
         ElementOrder::Tet4 => "Tet4 · Linear",
         ElementOrder::Tet10Straight => "Tet10 · Quadratic",
@@ -1933,25 +1986,7 @@ fn render_study_settings_inspector(
     rsx! {
         div { class: "inspector-flat-section", style: "border-top: none;",
             {flat_section_head("Study")}
-            div { class: "inspector-flat-row field-row",
-                span { class: "field-label", "Study type" }
-                PopoverSelect {
-                    id: "sim.study_kind".to_owned(),
-                    label: String::new(),
-                    options: study_options,
-                    selected: sim_setup.study_kind.label().to_owned(),
-                    compact: true,
-                    preferred_width: Some(220.0),
-                    on_select: move |label: String| {
-                        if let Some(study) = SimStudyKind::ALL.into_iter().find(|k| k.label() == label) {
-                            let mut app = state.write();
-                            app.sim_setup.study_kind = study;
-                            app.update_sim_overlay_arrows();
-                            sync_bridge(&bridge.read(), &app);
-                        }
-                    },
-                }
-            }
+            SimStudyTypeSelector { study_kind: sim_setup.study_kind }
             {flat_readout_row("Element order", order_label.to_owned(), false)}
             {flat_readout_row(
                 "Boundary inputs",

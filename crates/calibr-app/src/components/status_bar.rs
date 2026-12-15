@@ -5,7 +5,9 @@ use calibr::view::{NavPreset, ProjectionMode};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
-use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::root::{
+    LiveMountedNodes, LowerPanelOpenSignal, active_background_job_key, register_mounted_node,
+};
 use crate::components::widgets::{PopoverSelect, SelectOption};
 use crate::settings::{UI_ZOOM_PRESETS, nav_preset_slug, parse_nav_preset};
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
@@ -41,6 +43,7 @@ pub fn StatusBar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
+    let lower_panel = try_consume_context::<LowerPanelOpenSignal>();
 
     let (
         unit_label,
@@ -54,6 +57,9 @@ pub fn StatusBar() -> Element {
         osnap_enabled,
         ortho_enabled,
         ui_zoom_percent,
+        fea_solving,
+        import_running,
+        active_job_key,
     ) = {
         let app = state.read();
         let in_sketch = app.in_sketch_session();
@@ -70,6 +76,7 @@ pub fn StatusBar() -> Element {
             ProjectionMode::Orthographic => "Orthographic",
             ProjectionMode::Perspective => "Perspective",
         };
+        let active_job_key = active_background_job_key(&app);
         (
             app.unit_label.clone(),
             coord_context,
@@ -82,9 +89,31 @@ pub fn StatusBar() -> Element {
             app.osnap_enabled,
             app.ortho_enabled,
             app.ui_zoom_percent,
+            app.sim_setup.is_solving,
+            app.import_in_progress,
+            active_job_key,
         )
     };
     let show_drafting_controls = in_sketch || active_profile == WorkspaceProfile::Drafting2d;
+    let has_active_job = fea_solving || import_running;
+    let lower_panel_visible = lower_panel.is_some_and(|lp| lp.is_visible(active_job_key));
+    let jobs_label = if fea_solving {
+        "Solving..."
+    } else if import_running {
+        "Importing..."
+    } else {
+        "Jobs"
+    };
+    let jobs_cls = if has_active_job || lower_panel_visible {
+        "status-toggle active mono"
+    } else {
+        "status-toggle mono"
+    };
+    let jobs_title = if lower_panel_visible {
+        "Collapse Lower Panel (Ctrl+J)"
+    } else {
+        "Open Jobs & Diagnostics Panel (Ctrl+J)"
+    };
 
     let nav_options: Vec<SelectOption> = NavPreset::all()
         .iter()
@@ -149,6 +178,23 @@ pub fn StatusBar() -> Element {
             div { class: "status-center" }
 
             div { class: "status-right",
+                button {
+                    id: "status.jobs",
+                    class: "{jobs_cls}",
+                    style: "border-radius: var(--radius-pill); padding: 0 8px;",
+                    title: "{jobs_title}",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "status.jobs", evt.data());
+                    },
+                    onclick: move |_| {
+                        if let Some(mut lp) = lower_panel {
+                            let job_key = active_background_job_key(&state.peek());
+                            lp.toggle_for_job(job_key);
+                        }
+                    },
+                    "{jobs_label}"
+                }
+                div { class: "status-sep" }
                 span { class: "status-readout", "{selection_label}" }
                 span { class: "status-readout", "·" }
                 span { class: "status-readout", "{projection_label}" }

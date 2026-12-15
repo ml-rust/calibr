@@ -6,6 +6,7 @@ use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::root::{LOWER_PANEL_TAB_TIMELINE, LowerPanelOpenSignal};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::motion::{MotionJointKind, MotionWorkbenchState};
 use crate::state::{StudioState, WorkspaceMode};
@@ -40,6 +41,7 @@ const AXIS_PRESETS: [(&str, [f64; 3]); 3] = [
 pub fn MotionPanel() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let lower_panel = try_consume_context::<LowerPanelOpenSignal>();
     let playing = use_memo(move || state.read().motion.playing);
 
     use_effect(move || {
@@ -97,7 +99,7 @@ pub fn MotionPanel() -> Element {
     rsx! {
         {joints_and_drivers_card(state, &motion, &body_list)}
         {solver_setup_card(state, &motion)}
-        {playback_timeline_card(state, bridge, &motion)}
+        {playback_timeline_card(state, bridge, lower_panel, &motion)}
 
         if let Some(ref status) = motion.status {
             div { class: "inspector-flat-section",
@@ -475,15 +477,44 @@ fn solver_setup_card(mut state: Signal<StudioState>, motion: &MotionWorkbenchSta
     }
 }
 
+fn playback_timeline_header(lower_panel: Option<LowerPanelOpenSignal>) -> Element {
+    rsx! {
+        div {
+            style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 4px;",
+            div {
+                class: "inspector-flat-section-head",
+                style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary);",
+                span {
+                    style: "display: inline-flex; align-items: center; color: var(--text-muted);",
+                    CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
+                }
+                span { "Playback Timeline" }
+            }
+            button {
+                id: "motion.open_timeline",
+                class: "secondary-btn",
+                title: "Dock playback timeline in Lower Panel",
+                onclick: move |_| {
+                    if let Some(mut lp) = lower_panel {
+                        lp.open_tab(LOWER_PANEL_TAB_TIMELINE);
+                    }
+                },
+                "Open Timeline"
+            }
+        }
+    }
+}
+
 fn playback_timeline_card(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
+    lower_panel: Option<LowerPanelOpenSignal>,
     motion: &MotionWorkbenchState,
 ) -> Element {
     let Some(ref res) = motion.result else {
         return rsx! {
             div { class: "inspector-flat-section",
-                {flat_section_head("Playback Timeline")}
+                {playback_timeline_header(lower_panel)}
                 div { class: "field-label", "Run Simulate MBD to record trajectory." }
             }
         };
@@ -495,7 +526,7 @@ fn playback_timeline_card(
 
     rsx! {
         div { class: "inspector-flat-section",
-            {flat_section_head("Playback Timeline")}
+            {playback_timeline_header(lower_panel)}
             NumericSlider {
                 id: "motion.timeline".to_owned(),
                 label: "Step".to_owned(),

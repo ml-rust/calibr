@@ -1,10 +1,12 @@
 //! Row 1 Top Bar (`48 px`): Brand File menu, conditional lifecycle & config controls,
 //! Multi-Document Tab Strip, Undo/Redo, `Search commands Ctrl K`, Assistant, Zen, and Theme toggle.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use calibr::model::LifecycleState;
-use calibr::view::ThemeMode;
+use calibr::view::{NavPreset, ThemeMode};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
@@ -15,7 +17,10 @@ use crate::components::widgets::{
     OverlayPortalState, PopoverDescriptor, PopoverRegistry, PopoverSelect, SelectOption,
 };
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
-use crate::state::{FilePromptMode, FilePromptState, StudioState, ViewportLiveSlice};
+use crate::settings::{UI_ZOOM_PRESETS, nav_preset_slug, parse_nav_preset};
+use crate::state::{
+    DocumentTabSummary, FilePromptMode, FilePromptState, StudioState, ViewportLiveSlice,
+};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[cfg(target_os = "macos")]
@@ -41,6 +46,49 @@ fn cached_dom_rect(state: &Signal<StudioState>, id: &str) -> Option<[f32; 4]> {
     }
 }
 
+fn disambiguated_tab_labels(
+    app: &StudioState,
+    tabs: &[DocumentTabSummary],
+) -> Vec<(String, String)> {
+    let mut title_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for tab in tabs {
+        *title_counts.entry(tab.title.as_str()).or_insert(0) += 1;
+    }
+
+    tabs.iter()
+        .enumerate()
+        .map(|(idx, tab)| {
+            let file_path = if tab.active || app.open_tabs.is_empty() {
+                app.history.file_path.as_deref()
+            } else {
+                app.open_tabs
+                    .get(idx)
+                    .and_then(|entry| entry.session.as_deref())
+                    .and_then(|snap| snap.history.file_path.as_deref())
+            };
+            let is_duplicate = title_counts.get(tab.title.as_str()).copied().unwrap_or(0) > 1;
+            let display = if is_duplicate {
+                if let Some(parent) = file_path
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(std::ffi::OsStr::to_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("{} — {parent}", tab.title)
+                } else {
+                    tab.title.clone()
+                }
+            } else {
+                tab.title.clone()
+            };
+            let tooltip = file_path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| display.clone());
+            (display, tooltip)
+        })
+        .collect()
+}
+
 /// Top-level studio header bar (`48 px`).
 #[component]
 pub fn TopBar() -> Element {
@@ -53,24 +101,35 @@ pub fn TopBar() -> Element {
     let mut file_menu_mounted = use_signal(|| None::<Rc<MountedData>>);
     let mut hovered_tab = use_signal(|| None::<usize>);
     let mut focused_tab = use_signal(|| None::<usize>);
+    let mut prefs_open = use_signal(|| false);
 
     let (
         doc_tabs,
+        tab_labels,
         lifecycle,
         active_config,
         configs,
         theme,
+        nav_preset,
+        ui_zoom_percent,
+        recent_files,
         zen_mode,
         copilot_open,
         open_popover_id,
     ) = {
         let app = state.read();
+        let summaries = app.doc_tab_summaries();
+        let labels = disambiguated_tab_labels(&app, &summaries);
         (
-            app.doc_tab_summaries(),
+            summaries,
+            labels,
             app.lifecycle,
             app.active_config.clone(),
             app.configs.clone(),
             app.theme,
+            app.nav_preset,
+            app.ui_zoom_percent,
+            app.recent_files.clone(),
             app.zen_mode,
             app.copilot.open,
             app.open_popover_id.clone(),
@@ -84,7 +143,7 @@ pub fn TopBar() -> Element {
         LifecycleState::Obsolete => ("OBSOLETE", "lifecycle-badge lifecycle-obsolete"),
     };
 
-    let file_menu_options = vec![
+    let mut file_menu_options = vec![
         SelectOption::new("home", "Home / Start Hub").with_semantic_id("topbar.home"),
         SelectOption::new("new", "New Document").with_hint("Ctrl+N"),
         SelectOption::new("open", "Open...").with_hint("Ctrl+O"),
@@ -93,7 +152,37 @@ pub fn TopBar() -> Element {
         SelectOption::new("import", "Import...").with_hint("Ctrl+I"),
         SelectOption::new("export", "Export...").with_hint("Ctrl+Shift+E"),
         SelectOption::new("close", "Close").with_hint("Ctrl+W"),
+        SelectOption::new("__recent_header", "Recent").with_disabled(true),
     ];
+    if recent_files.is_empty() {
+        file_menu_options
+            .push(SelectOption::new("__recent_empty", "No recent files").with_disabled(true));
+    } else {
+        for (idx, entry) in recent_files.iter().take(5).enumerate() {
+            let p = Path::new(entry);
+            let label = p
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(entry.as_str());
+            let mut opt = SelectOption::new(format!("recent:{entry}"), label)
+                .with_semantic_id(format!("topbar.recent.{idx}"));
+            if let Some(parent_hint) = p
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+            {
+                opt = opt.with_hint(parent_hint);
+            }
+            file_menu_options.push(opt);
+        }
+    }
+    file_menu_options.push(
+        SelectOption::new("preferences", "Preferences...")
+            .with_semantic_id("topbar.preferences")
+            .with_hint("Ctrl+,"),
+    );
 
     let file_menu_select = {
         let live = viewport_live.clone();
@@ -246,7 +335,37 @@ pub fn TopBar() -> Element {
                     }
                 }
             }
-            _ => {}
+            "preferences" => {
+                let next = !*prefs_open.read();
+                prefs_open.set(next);
+            }
+            _ => {
+                if let Some(entry) = choice.strip_prefix("recent:") {
+                    let entry = entry.to_owned();
+                    let pending_file = {
+                        let mut app = state.write();
+                        let stem = entry.strip_suffix(".calibr").unwrap_or(&entry);
+                        if app.open_sample(stem).is_ok() {
+                            sync_bridge(&bridge.read(), &app);
+                            if let Some(ref slice) = live {
+                                slice.reset_from_state(&app);
+                            }
+                            None
+                        } else {
+                            let p = Path::new(&entry);
+                            if p.is_file() {
+                                Some(PathBuf::from(p))
+                            } else {
+                                app.toast = Some((true, format!("Recent file not found: {entry}")));
+                                None
+                            }
+                        }
+                    };
+                    if let Some(path) = pending_file {
+                        dispatch_open_file(state, bridge, path, false, "");
+                    }
+                }
+            }
         })
     };
 
@@ -383,6 +502,10 @@ pub fn TopBar() -> Element {
                             let tab_id = format!("topbar.doc-tab.{idx}");
                             let tab_id_mount = tab_id.clone();
                             let close_id = format!("topbar.doc-tab-close.{idx}");
+                            let (display_title, tab_tooltip) = tab_labels
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_else(|| (tab.title.clone(), tab.title.clone()));
                             let tab_cls = if tab.active { "doc-tab active" } else { "doc-tab" };
                             let close_visible = !is_single_tab
                                 || *hovered_tab.read() == Some(idx)
@@ -405,7 +528,7 @@ pub fn TopBar() -> Element {
                                     button {
                                         id: "{tab_id}",
                                         class: "doc-tab-select",
-                                        title: "{tab.title}",
+                                        title: "{tab_tooltip}",
                                         onfocus: move |_| focused_tab.set(Some(idx)),
                                         onblur: move |_| {
                                             if *focused_tab.read() == Some(idx) {
@@ -435,7 +558,7 @@ pub fn TopBar() -> Element {
                                                 }
                                             }
                                         },
-                                        span { class: "doc-tab-title", "{tab.title}" }
+                                        span { class: "doc-tab-title", "{display_title}" }
                                         if tab.dirty {
                                             span {
                                                 class: "doc-tab-dirty",
@@ -618,6 +741,96 @@ pub fn TopBar() -> Element {
                         CadIconSvg { icon: CadIcon::Sun, size: 15 }
                     } else {
                         CadIconSvg { icon: CadIcon::Moon, size: 15 }
+                    }
+                }
+            }
+        }
+        if *prefs_open.read() {
+            {
+                let nav_options: Vec<SelectOption> = NavPreset::all()
+                    .iter()
+                    .map(|&preset| SelectOption::new(nav_preset_slug(preset), preset.label()))
+                    .collect();
+                rsx! {
+                    div {
+                        style: "position: fixed; inset: 0; z-index: 879;",
+                        onclick: move |_| prefs_open.set(false),
+                    }
+                    div {
+                        id: "topbar.preferences-panel",
+                        class: "popover-menu",
+                        style: "position: fixed; top: 52px; left: 12px; width: 296px; padding: 10px 12px; z-index: 880; display: flex; flex-direction: column; gap: 10px;",
+                        div {
+                            style: "display: flex; align-items: center; justify-content: space-between;",
+                            span { class: "field-label", style: "font-weight: 600;", "Preferences" }
+                            button {
+                                class: "icon-btn",
+                                title: "Close Preferences",
+                                onclick: move |_| prefs_open.set(false),
+                                "×"
+                            }
+                        }
+                        div { class: "inspector-flat-row field-row",
+                            span { class: "field-label", "Theme" }
+                            div { class: "segmented-control",
+                                button {
+                                    class: if theme == ThemeMode::Dark { "seg-btn active" } else { "seg-btn" },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if app.theme != ThemeMode::Dark {
+                                            let _ = app.dispatch_human_action(&StudioAction::ThemeToggle);
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                    "Dark"
+                                }
+                                button {
+                                    class: if theme == ThemeMode::Light { "seg-btn active" } else { "seg-btn" },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if app.theme != ThemeMode::Light {
+                                            let _ = app.dispatch_human_action(&StudioAction::ThemeToggle);
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                    "Light"
+                                }
+                            }
+                        }
+                        div { class: "inspector-flat-row field-row",
+                            span { class: "field-label", "Navigation" }
+                            PopoverSelect {
+                                id: "prefs.nav-preset".to_owned(),
+                                label: String::new(),
+                                options: nav_options,
+                                selected: nav_preset_slug(nav_preset).to_owned(),
+                                compact: true,
+                                preferred_width: Some(180.0),
+                                on_select: move |slug: String| {
+                                    let preset = parse_nav_preset(&slug);
+                                    let mut app = state.write();
+                                    app.set_nav_preset(preset);
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                            }
+                        }
+                        div { class: "inspector-flat-row field-row",
+                            span { class: "field-label", "UI Zoom" }
+                            div { class: "segmented-control",
+                                for &percent in &UI_ZOOM_PRESETS {
+                                    button {
+                                        key: "prefs-zoom-{percent}",
+                                        class: if ui_zoom_percent == percent { "seg-btn active" } else { "seg-btn" },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(&StudioAction::UiZoomSet { percent });
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "{percent}%"
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

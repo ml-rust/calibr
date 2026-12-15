@@ -1303,10 +1303,18 @@ pub enum SimBrowserSelection {
     Support(usize),
     /// Load item indexed into `SimSetupState::loads`.
     Load(usize),
+    /// Thermal boundary condition item indexed into `SimSetupState::thermal_bcs`.
+    ThermalBc(usize),
+    /// Contact pair item indexed into `SimSetupState::contacts`.
+    Contact(usize),
+    /// Bolt preload item indexed into `SimSetupState::bolt_preloads`.
+    BoltPreload(usize),
     /// Global tetrahedral mesh settings node (`Global Mesh`).
     GlobalMesh,
     /// Local mesh control indexed into `SimSetupState::mesh_controls`.
     MeshControl(usize),
+    /// Parametric design studies and multi-objective optimization node (`Design Studies`).
+    DesignStudies,
     /// Post-processing results node (`Results (N)`).
     Results,
 }

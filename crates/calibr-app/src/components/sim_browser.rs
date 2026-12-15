@@ -20,6 +20,9 @@ use crate::components::widgets::{
 use crate::state::{InspectorPanel, SimBrowserSelection, SimSetupTab, SimStudyKind, StudioState};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
+#[path = "sim_browser_physics.rs"]
+mod physics;
+
 const DEFAULT_ANCHOR_RECT: [f32; 4] = [248.0, 140.0, 28.0, 24.0];
 
 fn cached_dom_rect(state: &Signal<StudioState>, id: &str) -> Option<[f32; 4]> {
@@ -165,6 +168,21 @@ fn select_browser_node(
         app.sim_setup.loads_section_open = true;
         app.sim_setup.expanded_load_id = Some(lid);
         app.sim_setup.expanded_support_id = None;
+    }
+    match selection {
+        SimBrowserSelection::ThermalBc(idx) => {
+            app.sim_setup.active_thermal_bc_idx = idx;
+        }
+        SimBrowserSelection::Contact(idx) => {
+            app.sim_setup.active_contact_idx = idx;
+        }
+        SimBrowserSelection::BoltPreload(idx) => {
+            app.sim_setup.active_bolt_idx = idx;
+        }
+        SimBrowserSelection::DesignStudies => {
+            app.seed_design_study_variables();
+        }
+        _ => {}
     }
     app.sim_setup.active_tab = if matches!(selection, SimBrowserSelection::Results) {
         SimSetupTab::Results
@@ -557,6 +575,9 @@ pub fn SimBrowser() -> Element {
     let mut materials_open = use_signal(|| true);
     let mut supports_open = use_signal(|| true);
     let mut loads_open = use_signal(|| true);
+    let mut thermal_open = use_signal(|| true);
+    let mut contacts_open = use_signal(|| true);
+    let mut bolts_open = use_signal(|| true);
     let mut mesh_open = use_signal(|| true);
 
     let mounted_anchors =
@@ -606,6 +627,12 @@ pub fn SimBrowser() -> Element {
                 "Show Load Glyphs"
             },
         ),
+        SelectOption::new("add_thermal_bc", "Add Thermal BC")
+            .with_semantic_id("sim.browser.more.add_thermal_bc"),
+        SelectOption::new("add_contact", "Add Contact Pair")
+            .with_semantic_id("sim.browser.more.add_contact"),
+        SelectOption::new("add_bolt_preload", "Add Bolt Preload")
+            .with_semantic_id("sim.browser.more.add_bolt_preload"),
         SelectOption::new("generate_mesh", "Generate Mesh"),
         SelectOption::new("clear_mesh", "Clear Mesh"),
     ];
@@ -616,6 +643,9 @@ pub fn SimBrowser() -> Element {
             materials_open.set(true);
             supports_open.set(true);
             loads_open.set(true);
+            thermal_open.set(true);
+            contacts_open.set(true);
+            bolts_open.set(true);
             mesh_open.set(true);
         }
         "collapse_all" => {
@@ -623,6 +653,9 @@ pub fn SimBrowser() -> Element {
             materials_open.set(false);
             supports_open.set(false);
             loads_open.set(false);
+            thermal_open.set(false);
+            contacts_open.set(false);
+            bolts_open.set(false);
             mesh_open.set(false);
         }
         "toggle_glyphs" => {
@@ -630,6 +663,18 @@ pub fn SimBrowser() -> Element {
             app.sim_setup.load_glyphs_visible = !app.sim_setup.load_glyphs_visible;
             app.update_sim_overlay_arrows();
             sync_bridge(&bridge.read(), &app);
+        }
+        "add_thermal_bc" => {
+            thermal_open.set(true);
+            physics::add_thermal_bc(state, bridge);
+        }
+        "add_contact" => {
+            contacts_open.set(true);
+            physics::add_contact_pair(state, bridge);
+        }
+        "add_bolt_preload" => {
+            bolts_open.set(true);
+            physics::add_bolt_preload(state, bridge);
         }
         "generate_mesh" => dispatch_sim_mesh_browser(state, bridge),
         "clear_mesh" => clear_mesh(state, bridge),
@@ -934,6 +979,8 @@ pub fn SimBrowser() -> Element {
         sync_bridge(&bridge.read(), &app);
     });
 
+    let physics_callbacks = physics::PhysicsCallbacks::new(state, bridge);
+
     let filtered_bodies: Vec<(u64, String)> = sim_body_rows
         .iter()
         .filter(|(_, label)| matches_filter(&filter_q, label))
@@ -1042,23 +1089,39 @@ pub fn SimBrowser() -> Element {
         filtered_mesh_controls
     };
 
+    let physics_collections =
+        physics::PhysicsCollections::from_setup(&sim_setup, &filter_q, is_filtering);
+
     let show_study_settings = matches_filter(&filter_q, "study settings");
+    let show_design_studies = matches_filter(&filter_q, "design studies");
     let show_results = matches_filter(&filter_q, "results");
     let root_label_match = matches_filter(&filter_q, &root_label);
     let any_child_visible = show_geometry
         || show_materials
         || show_supports
         || show_loads
+        || physics_collections.any_visible()
         || show_mesh
         || show_study_settings
+        || show_design_studies
         || show_results;
     let show_study_root = !is_filtering || root_label_match || any_child_visible;
+    let is_unconfigured_study = sim_setup.supports.is_empty()
+        && sim_setup.loads.is_empty()
+        && sim_setup.thermal_bcs.is_empty()
+        && sim_setup.contacts.is_empty()
+        && sim_setup.bolt_preloads.is_empty()
+        && sim_setup.body_materials.is_empty()
+        && sim_setup.last_fea_result.is_none();
 
     let study_expanded = *study_open.read() || is_filtering;
     let geometry_expanded = *geometry_open.read() || is_filtering;
     let materials_expanded = *materials_open.read() || is_filtering;
     let supports_expanded = *supports_open.read() || is_filtering;
     let loads_expanded = *loads_open.read() || is_filtering;
+    let thermal_expanded = *thermal_open.read() || is_filtering;
+    let contacts_expanded = *contacts_open.read() || is_filtering;
+    let bolts_expanded = *bolts_open.read() || is_filtering;
     let mesh_expanded = *mesh_open.read() || is_filtering;
 
     for (idx, _, _, enabled) in &display_supports {
@@ -1072,6 +1135,8 @@ pub fn SimBrowser() -> Element {
         let opts = item_more_options("Load", *idx, *enabled);
         register_popover_descriptor(&mut popover_registry, &id, opts, 188.0, load_item_select);
     }
+
+    physics_collections.register_popovers(&mut popover_registry, physics_callbacks);
 
     for (idx, _, enabled) in &display_mesh_controls {
         let id = format!("sim.browser.mesh_control.{idx}.more");
@@ -1114,6 +1179,16 @@ pub fn SimBrowser() -> Element {
     let anchors_load_more_click = mounted_anchors.clone();
     let anchors_mesh_more = mounted_anchors.clone();
     let anchors_mesh_more_click = mounted_anchors.clone();
+
+    let physics_ctx = physics::PhysicsRenderCtx {
+        state,
+        bridge,
+        mounted_nodes,
+        portal,
+        mounted_anchors: mounted_anchors.clone(),
+        open_popover_id: open_popover_id.clone(),
+        selected_node,
+    };
 
     rsx! {
         aside { id: "sim.browser", class: "left-sidebar browser-shell",
@@ -1192,6 +1267,9 @@ pub fn SimBrowser() -> Element {
             }
 
             div { class: "browser-tree",
+                if is_unconfigured_study && !is_filtering {
+                    {physics::render_empty_state(&physics_ctx, study_open)}
+                }
                 if !show_study_root {
                     div { class: "browser-empty", "No matching study items" }
                 } else {
@@ -1960,6 +2038,39 @@ pub fn SimBrowser() -> Element {
                             }
                         }
 
+                        if physics_collections.show_thermal_bcs {
+                            {physics::render_thermal_bcs(
+                                &physics_ctx,
+                                thermal_open,
+                                thermal_expanded,
+                                sim_setup.thermal_bcs.len(),
+                                &physics_collections.display_thermal_bcs,
+                                physics_callbacks.thermal_item_select,
+                            )}
+                        }
+
+                        if physics_collections.show_contacts {
+                            {physics::render_contacts(
+                                &physics_ctx,
+                                contacts_open,
+                                contacts_expanded,
+                                sim_setup.contacts.len(),
+                                &physics_collections.display_contacts,
+                                physics_callbacks.contact_item_select,
+                            )}
+                        }
+
+                        if physics_collections.show_bolts {
+                            {physics::render_bolt_preloads(
+                                &physics_ctx,
+                                bolts_open,
+                                bolts_expanded,
+                                sim_setup.bolt_preloads.len(),
+                                &physics_collections.display_bolts,
+                                physics_callbacks.bolt_item_select,
+                            )}
+                        }
+
                         if show_mesh {
                             div {
                                 id: "sim.browser.mesh",
@@ -2220,6 +2331,10 @@ pub fn SimBrowser() -> Element {
                                 }
                                 span { class: "browser-row-label", "Study Settings" }
                             }
+                        }
+
+                        if show_design_studies {
+                            {physics::render_design_studies(&physics_ctx)}
                         }
 
                         if show_results {

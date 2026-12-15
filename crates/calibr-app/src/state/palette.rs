@@ -4,8 +4,8 @@ use cadr::brep::{Profile2d, ProfileSegment2d};
 use calibr::view::FeaPlotMode;
 
 use super::{
-    CommandPaletteItem, FeatureBuilderKind, InspectorPanel, SimBrowserSelection, SimSetupTab,
-    StudioState, ToolSetupKind, WorkspaceMode, WorkspaceProfile,
+    CommandPaletteItem, FeatureBuilderKind, InspectorPanel, SimBrowserSelection,
+    SimCollectorTarget, SimSetupTab, StudioState, ToolSetupKind, WorkspaceMode, WorkspaceProfile,
 };
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
@@ -178,8 +178,13 @@ impl StudioState {
             }
             "simulation supports" | "supports" | "apply fixture" | "fixture" => {
                 self.set_workspace(WorkspaceMode::Sim);
-                self.sim_assign_fixed_support();
+                self.open_sim_setup_inspector();
+                self.sim_setup.supports_section_open = true;
                 self.sim_setup.selected_node = SimBrowserSelection::Support(0);
+                self.sim_setup.active_support_idx = 0;
+                self.sim_setup.expanded_support_id = self.sim_setup.supports.first().map(|s| s.id);
+                self.sim_setup.expanded_load_id = None;
+                self.active_sim_collector = Some(SimCollectorTarget::Fixed);
                 Ok("Simulation Supports".to_string())
             }
             "apply structural load" | "load" => {
@@ -586,6 +591,12 @@ mod tests {
         assert_eq!(
             exec_state.sim_setup.selected_node,
             SimBrowserSelection::Support(0)
+        );
+        assert!(exec_state.sim_setup.fixed_set.is_empty());
+        assert!(exec_state.sim_setup.supports.is_empty());
+        assert_eq!(
+            exec_state.active_sim_collector,
+            Some(SimCollectorTarget::Fixed)
         );
 
         assert_eq!(

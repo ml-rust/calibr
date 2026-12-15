@@ -707,10 +707,15 @@ pub(super) fn ManufacturingBrowser() -> Element {
     let pre_more_open = ctx.reg_menu(&open_id, "cam.preflight.more", &pre_opts, 196.0, pre_select);
 
     let setup_match = matches_filter(&filter_q, "setup 1");
+    let machine_title = format!("CNC Machine ({dialect_label})");
+    let machine_vis = setup_match
+        || matches_filter(&filter_q, "machine")
+        || matches_filter(&filter_q, dialect_label);
     let wcs_vis = setup_match
         || matches_filter(&filter_q, "work coordinates")
         || matches_filter(&filter_q, &wcs_label);
     let stock_vis = setup_match || matches_filter(&filter_q, "stock");
+    let fixtures_vis = setup_match || matches_filter(&filter_q, "fixtures");
     let tools_heading = format!("Tools ({})", tools.len());
     let tools_vis = setup_match
         || matches_filter(&filter_q, &tools_heading)
@@ -738,8 +743,10 @@ pub(super) fn ManufacturingBrowser() -> Element {
     let bodies_vis = setup_match || bodies.iter().any(|(_, n)| matches_filter(&filter_q, n));
     let setup_vis = setup_match
         || bodies_vis
+        || machine_vis
         || wcs_vis
         || stock_vis
+        || fixtures_vis
         || tools_vis
         || ops_vis
         || verif_vis
@@ -771,6 +778,12 @@ pub(super) fn ManufacturingBrowser() -> Element {
                         }
                     }
                 }
+                if machine_vis {
+                    {render_tree_row(&ctx, RowSpec::leaf(
+                        "cam.node.machine", 1, CadIcon::Settings, "Machine",
+                        ctx.sel_cb(selected_item, Some("machine"), None, |app| { app.open_cam_setup(); app.cam.tab = "Setup".to_owned(); }),
+                    ).title(&machine_title).selected(is_cam && cam_tab == "Setup" && sel_tag == Some("machine")))}
+                }
                 if wcs_vis {
                     {render_tree_row(&ctx, RowSpec::leaf(
                         "cam.node.wcs", 1, CadIcon::Origin, "Work coordinates",
@@ -782,6 +795,12 @@ pub(super) fn ManufacturingBrowser() -> Element {
                         "cam.node.stock", 1, CadIcon::Stock, "Stock",
                         ctx.sel_cb(selected_item, Some("stock"), None, |app| { app.open_cam_setup(); app.cam.tab = "Setup".to_owned(); }),
                     ).title(&stock_title).selected(is_cam && cam_tab == "Setup" && sel_tag == Some("stock")))}
+                }
+                if fixtures_vis {
+                    {render_tree_row(&ctx, RowSpec::leaf(
+                        "cam.node.fixtures", 1, CadIcon::Support, "Fixtures",
+                        ctx.sel_cb(selected_item, Some("fixtures"), None, |app| { app.open_cam_setup(); app.cam.tab = "Setup".to_owned(); }),
+                    ).title("Workholding clamps and fixture clearance").selected(is_cam && cam_tab == "Setup" && sel_tag == Some("fixtures")))}
                 }
                 if tools_vis {
                     {render_tree_row(&ctx, RowSpec::branch(
@@ -1061,7 +1080,8 @@ pub(super) fn DrawingBrowser() -> Element {
         || matches_filter(&filter_q, "Layers")
         || layers.iter().any(|l| matches_filter(&filter_q, l));
 
-    let sheet_rows: Vec<(usize, String, bool, Vec<String>, usize)> = sheets
+    type DrawingSheetRow = (usize, String, bool, Vec<String>, usize, usize, usize);
+    let sheet_rows: Vec<DrawingSheetRow> = sheets
         .iter()
         .enumerate()
         .map(|(idx, sheet)| {
@@ -1071,18 +1091,13 @@ pub(super) fn DrawingBrowser() -> Element {
             } else {
                 None
             });
-            let views = match render_ref {
-                Some(r) if !r.views.is_empty() => r
+            let views: Vec<String> = match render_ref {
+                Some(r) => r
                     .views
                     .iter()
                     .map(|v| normalize_drawing_view_label(&v.label))
                     .collect(),
-                _ => vec![
-                    "Front".to_owned(),
-                    "Top".to_owned(),
-                    "Right".to_owned(),
-                    "Iso".to_owned(),
-                ],
+                None => Vec::new(),
             };
             let render_dims: usize =
                 render_ref.map_or(0, |r| r.views.iter().map(|v| v.dimensions.len()).sum());
@@ -1091,19 +1106,47 @@ pub(super) fn DrawingBrowser() -> Element {
                 .as_ref()
                 .map_or(0, |r| r.dimensions.len());
             let dims = render_dims.max(resolved_dims);
-            (idx, sheet.name.clone(), is_active, views, dims)
+            let annotations = sheet.resolved_sheet.as_ref().map_or(0, |r| {
+                r.gdt_frames.len()
+                    + r.datum_targets.len()
+                    + r.bom_balloons.len()
+                    + r.weld_symbols.len()
+                    + r.surface_finishes.len()
+                    + r.text_notes.len()
+                    + r.multi_leaders.len()
+            });
+            let tables = sheet
+                .resolved_sheet
+                .as_ref()
+                .map_or(0, |r| r.bom_tables.len() + r.hole_tables.len())
+                .max(usize::from(
+                    render_ref.is_some_and(|r| r.bom_table.is_some()),
+                ));
+            (
+                idx,
+                sheet.name.clone(),
+                is_active,
+                views,
+                dims,
+                annotations,
+                tables,
+            )
         })
         .collect();
 
     let sheets_vis = root_match
         || matches_filter(&filter_q, &sheets_heading)
-        || sheet_rows.iter().any(|(_, name, is_active, views, dims)| {
-            matches_filter(&filter_q, name)
-                || (*is_active
-                    && (views.iter().any(|v| matches_filter(&filter_q, v))
-                        || matches_filter(&filter_q, &format!("Dimensions ({dims})"))
-                        || matches_filter(&filter_q, "Title block")))
-        });
+        || sheet_rows
+            .iter()
+            .any(|(_, name, is_active, views, dims, annotations, tables)| {
+                matches_filter(&filter_q, name)
+                    || (*is_active
+                        && (views.iter().any(|v| matches_filter(&filter_q, v))
+                            || matches_filter(&filter_q, &format!("Dimensions ({dims})"))
+                            || matches_filter(&filter_q, &format!("Annotations ({annotations})"))
+                            || matches_filter(&filter_q, &format!("Tables (BOM) ({tables})"))
+                            || matches_filter(&filter_q, "Title block")))
+            });
     let tree_any_vis = root_match || source_vis || sheets_vis || layers_vis;
     let sel_id = selected_item.read().clone();
     let c_sh_r = ctx.clone();
@@ -1142,20 +1185,26 @@ pub(super) fn DrawingBrowser() -> Element {
                     {render_more_btn(&ctx, "drawing.sheets.more", "Sheets menu", sheets_more_open, sheets_opts.clone(), sheets_select)}
                 }))}
                 if sheets_expanded {
-                    for (idx, sheet_name, is_active, view_labels, dim_count) in sheet_rows.iter() {
+                    for (idx, sheet_name, is_active, view_labels, dim_count, ann_count, table_count) in sheet_rows.iter() {
                         {
                             let (s_idx, s_active) = (*idx, *is_active);
                             let dims_label = format!("Dimensions ({dim_count})");
+                            let anns_label = format!("Annotations ({ann_count})");
+                            let tables_label = format!("Tables (BOM) ({table_count})");
                             let s_match = root_match || matches_filter(&filter_q, &sheets_heading) || matches_filter(&filter_q, sheet_name);
                             let child_match = s_active && (
                                 view_labels.iter().any(|v| matches_filter(&filter_q, v))
                                     || matches_filter(&filter_q, &dims_label)
+                                    || matches_filter(&filter_q, &anns_label)
+                                    || matches_filter(&filter_q, &tables_label)
                                     || matches_filter(&filter_q, "Title block")
                             );
                             if s_match || child_match {
-                                let (sheet_id, dims_id, tb_id) = (
+                                let (sheet_id, dims_id, anns_id, tables_id, tb_id) = (
                                     format!("drawing.node.sheet.{s_idx}"),
                                     format!("drawing.node.dims.{s_idx}"),
+                                    format!("drawing.node.annotations.{s_idx}"),
+                                    format!("drawing.node.tables.{s_idx}"),
                                     format!("drawing.node.title_block.{s_idx}"),
                                 );
                                 let mut sheet_row = RowSpec::leaf(
@@ -1189,13 +1238,25 @@ pub(super) fn DrawingBrowser() -> Element {
                                             {render_tree_row(&ctx, RowSpec::leaf(
                                                 &dims_id, 3, CadIcon::Measure, &dims_label,
                                                 ctx.sel_cb(selected_item, Some("dims".to_owned()), None, |app| app.open_drawing_setup("Dimensions")),
-                                            ).icon_size(14).selected((is_drawing && drawing_tab == "Dimensions") || sel_id.as_deref() == Some("dims")))}
+                                            ).icon_size(14).selected((is_drawing && drawing_tab == "Dimensions" && sel_id.as_deref() != Some("annotations")) || sel_id.as_deref() == Some("dims")))}
+                                        }
+                                        if s_match || matches_filter(&filter_q, &anns_label) {
+                                            {render_tree_row(&ctx, RowSpec::leaf(
+                                                &anns_id, 3, CadIcon::Target, &anns_label,
+                                                ctx.sel_cb(selected_item, Some("annotations".to_owned()), None, |app| app.open_drawing_setup("Dimensions")),
+                                            ).icon_size(14).title("GD&T frames, datum targets, notes, balloons, and weld symbols").selected(sel_id.as_deref() == Some("annotations")))}
+                                        }
+                                        if s_match || matches_filter(&filter_q, &tables_label) {
+                                            {render_tree_row(&ctx, RowSpec::leaf(
+                                                &tables_id, 3, CadIcon::Assembly, &tables_label,
+                                                ctx.sel_cb(selected_item, Some("tables".to_owned()), None, |app| app.open_drawing_setup("Title Block")),
+                                            ).icon_size(14).title("Bill of Materials and hole tables").selected(sel_id.as_deref() == Some("tables")))}
                                         }
                                         if s_match || matches_filter(&filter_q, "Title block") {
                                             {render_tree_row(&ctx, RowSpec::leaf(
                                                 &tb_id, 3, CadIcon::Code, "Title block",
                                                 ctx.sel_cb(selected_item, Some("title_block".to_owned()), None, |app| app.open_drawing_setup("Title Block")),
-                                            ).icon_size(14).selected((is_drawing && drawing_tab == "Title Block") || sel_id.as_deref() == Some("title_block")))}
+                                            ).icon_size(14).selected((is_drawing && drawing_tab == "Title Block" && sel_id.as_deref() != Some("tables")) || sel_id.as_deref() == Some("title_block")))}
                                         }
                                     }
                                 }
@@ -1270,6 +1331,7 @@ pub(super) fn InspectBrowser() -> Element {
     let mut measures_open = use_signal(|| true);
     let mut sections_open = use_signal(|| true);
     let mut selected_measure_idx = use_signal(|| None::<usize>);
+    let selected_section_idx = use_signal(|| None::<usize>);
 
     let (measures, planes, is_measure, is_checks, is_mold, is_ergo, open_id) = {
         let app = ctx.state.read();
@@ -1522,17 +1584,78 @@ pub(super) fn InspectBrowser() -> Element {
                             let label = format!("Section {}", idx + 1);
                             if root_match || matches_filter(&filter_q, "Sections") || matches_filter(&filter_q, &label) {
                                 let node_id = format!("inspect.node.section.{idx}");
+                                let vis_id = format!("inspect.node.section.{idx}.visibility");
                                 let n = plane.normal;
+                                let o = plane.origin;
+                                let is_enabled = plane.enabled;
                                 let title = format!("Normal [{:.2}, {:.2}, {:.2}]", n[0], n[1], n[2]);
+                                let is_sec_selected = *selected_section_idx.read() == Some(idx);
+                                let c_vis = ctx.clone();
                                 render_tree_row(&ctx, RowSpec::leaf(
-                                    &node_id, 2, if plane.enabled { CadIcon::Eye } else { CadIcon::EyeOff }, &label,
-                                    ctx.cb(move |app| {
-                                        if let Some(target) = app.scene.section.planes.get_mut(idx) {
-                                            target.enabled = !target.enabled;
-                                            app.bump_scene_revision();
-                                        }
+                                    &node_id, 2, CadIcon::Section, &label,
+                                    ctx.sel_cb(selected_section_idx, Some(idx), None, move |app| {
+                                        let enabled = app
+                                            .scene
+                                            .section
+                                            .planes
+                                            .get(idx)
+                                            .map_or(is_enabled, |p| p.enabled);
+                                        let origin = app
+                                            .scene
+                                            .section
+                                            .planes
+                                            .get(idx)
+                                            .map_or(o, |p| p.origin);
+                                        let normal = app
+                                            .scene
+                                            .section
+                                            .planes
+                                            .get(idx)
+                                            .map_or(n, |p| p.normal);
+                                        app.inspector = InspectorPanel::FeatureEdit {
+                                            title: format!("Section {}", idx + 1),
+                                            fields: vec![
+                                                ("Origin X".to_owned(), format!("{:.2} mm", origin[0])),
+                                                ("Origin Y".to_owned(), format!("{:.2} mm", origin[1])),
+                                                ("Origin Z".to_owned(), format!("{:.2} mm", origin[2])),
+                                                (
+                                                    "Normal".to_owned(),
+                                                    format!(
+                                                        "[{:.2}, {:.2}, {:.2}]",
+                                                        normal[0], normal[1], normal[2]
+                                                    ),
+                                                ),
+                                            ],
+                                            mode_chips: vec![("Active".to_owned(), enabled)],
+                                        };
+                                        app.inspector_dismissed = false;
+                                        app.bump_layout_revision();
                                     }),
-                                ).icon_size(15).title(&title).selected(plane.enabled).dimmed(!plane.enabled))
+                                ).icon_size(15).title(&title).selected(is_sec_selected).dimmed(!is_enabled).actions(false, rsx! {
+                                    button {
+                                        id: "{vis_id}",
+                                        "data-semantic-id": "{vis_id}",
+                                        class: if is_enabled {
+                                            "browser-icon-btn"
+                                        } else {
+                                            "browser-icon-btn dimmed"
+                                        },
+                                        title: if is_enabled { "Hide section plane" } else { "Show section plane" },
+                                        onclick: move |evt| {
+                                            evt.stop_propagation();
+                                            c_vis.write_sync(|app| {
+                                                if let Some(target) = app.scene.section.planes.get_mut(idx) {
+                                                    target.enabled = !target.enabled;
+                                                    app.bump_scene_revision();
+                                                }
+                                            });
+                                        },
+                                        CadIconSvg {
+                                            icon: if is_enabled { CadIcon::Eye } else { CadIcon::EyeOff },
+                                            size: 14,
+                                        }
+                                    }
+                                }))
                             } else {
                                 rsx! {}
                             }

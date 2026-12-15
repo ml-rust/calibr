@@ -1817,6 +1817,7 @@ pub fn SimBrowser() -> Element {
                                     {
                                         let load_idx = *idx;
                                         let load_id = *lid;
+                                        let load_enabled = *enabled;
                                         let is_sel = selected_node == SimBrowserSelection::Load(load_idx);
                                         let row_id = format!("sim.browser.load.{load_idx}");
                                         let row_id_mount = row_id.clone();
@@ -1833,17 +1834,17 @@ pub fn SimBrowser() -> Element {
                                         if is_sel {
                                             row_cls.push_str(" selected");
                                         }
-                                        if !*enabled {
+                                        if !load_enabled {
                                             row_cls.push_str(" dimmed");
                                         }
-                                        let eye_cls = if !load_glyphs_visible {
+                                        let eye_cls = if !load_enabled {
                                             "browser-icon-btn dimmed"
                                         } else if is_sel {
                                             "browser-icon-btn active"
                                         } else {
                                             "browser-icon-btn"
                                         };
-                                        let item_opts = item_more_options("Load", load_idx, *enabled);
+                                        let item_opts = item_more_options("Load", load_idx, load_enabled);
                                         rsx! {
                                             div {
                                                 key: "load-{load_id}",
@@ -1879,10 +1880,10 @@ pub fn SimBrowser() -> Element {
                                                         id: "{eye_id}",
                                                         "data-semantic-id": "{eye_id}",
                                                         class: "{eye_cls}",
-                                                        title: if load_glyphs_visible {
-                                                            "Hide load glyphs"
+                                                        title: if load_enabled {
+                                                            "Hide load"
                                                         } else {
-                                                            "Show load glyphs"
+                                                            "Show load"
                                                         },
                                                         onmounted: move |evt| {
                                                             register_mounted_node(
@@ -1895,13 +1896,16 @@ pub fn SimBrowser() -> Element {
                                                         onclick: move |evt| {
                                                             evt.stop_propagation();
                                                             let mut app = state.write();
-                                                            app.sim_setup.load_glyphs_visible =
-                                                                !app.sim_setup.load_glyphs_visible;
+                                                            if let Some(load) = app.sim_setup.loads.get_mut(load_idx) {
+                                                                load.enabled = !load.enabled;
+                                                            }
+                                                            app.sim_setup.sync_items_to_legacy();
                                                             app.update_sim_overlay_arrows();
+                                                            app.bump_sketch_revision();
                                                             sync_bridge(&bridge.read(), &app);
                                                         },
                                                         CadIconSvg {
-                                                            icon: if load_glyphs_visible {
+                                                            icon: if load_enabled {
                                                                 CadIcon::Eye
                                                             } else {
                                                                 CadIcon::EyeOff

@@ -192,6 +192,38 @@ fn flat_readout_row(label: &'static str, value: String, mono: bool) -> Element {
     }
 }
 
+fn flat_readout_row_with_id(
+    id: &'static str,
+    mounted_nodes: LiveMountedNodes,
+    state: Signal<StudioState>,
+    label: &'static str,
+    value: String,
+    mono: bool,
+) -> Element {
+    let val_cls = if mono {
+        "field-value mono"
+    } else {
+        "field-value"
+    };
+    let val_style = if mono {
+        ""
+    } else {
+        "font-family: var(--font-sans); color: var(--text-primary);"
+    };
+    rsx! {
+        div {
+            id: "{id}",
+            "data-semantic-id": "{id}",
+            class: "inspector-flat-row readout-row",
+            onmounted: move |evt| {
+                register_mounted_node(mounted_nodes, state, id, evt.data());
+            },
+            span { class: "field-label", "{label}" }
+            span { class: "{val_cls}", style: "{val_style}", "{value}" }
+        }
+    }
+}
+
 fn flat_row_class() -> Option<String> {
     Some("inspector-flat-row field-row".to_owned())
 }
@@ -876,18 +908,14 @@ fn render_load_inspector(
                 }
             }
             if ld_kind == SimLoadKind::DistributedForce {
-                div { class: "inspector-flat-row field-row",
-                    span { class: "field-label", "Distribution" }
-                    PopoverSelect {
-                        id: "sim.load_distribution".to_owned(),
-                        label: String::new(),
-                        options: vec![SelectOption::new("Uniform", "Uniform")],
-                        selected: "Uniform".to_owned(),
-                        compact: true,
-                        preferred_width: Some(220.0),
-                        on_select: move |_| {},
-                    }
-                }
+                {flat_readout_row_with_id(
+                    "sim.load_distribution",
+                    mounted_nodes,
+                    state,
+                    "Distribution",
+                    "Uniform".to_owned(),
+                    false,
+                )}
             }
             if is_vector_force {
                 div { class: "inspector-flat-row field-row",
@@ -1275,18 +1303,14 @@ fn render_support_inspector(
     rsx! {
         div { class: "inspector-flat-section", style: "border-top: none;",
             {flat_section_head("Scope")}
-            div { class: "inspector-flat-row field-row",
-                span { class: "field-label", "Entity type" }
-                PopoverSelect {
-                    id: "sim.support.entity_type".to_owned(),
-                    label: String::new(),
-                    options: vec![SelectOption::new("Faces", "Faces")],
-                    selected: entity_type_label(&sup_target).to_owned(),
-                    compact: true,
-                    preferred_width: Some(220.0),
-                    on_select: move |_| {},
-                }
-            }
+            {flat_readout_row_with_id(
+                "sim.support.entity_type",
+                mounted_nodes,
+                state,
+                "Entity type",
+                entity_type_label(&sup_target).to_owned(),
+                false,
+            )}
             {render_selection_collector_row(
                 state,
                 bridge,
@@ -1518,18 +1542,14 @@ fn render_global_mesh_inspector(
 
         div { class: "inspector-flat-section",
             {flat_section_head("Sizing")}
-            div { class: "inspector-flat-row field-row",
-                span { class: "field-label", "Method" }
-                PopoverSelect {
-                    id: "sim.mesh.method".to_owned(),
-                    label: String::new(),
-                    options: vec![SelectOption::new("Automatic", "Automatic")],
-                    selected: "Automatic".to_owned(),
-                    compact: true,
-                    preferred_width: Some(220.0),
-                    on_select: move |_| {},
-                }
-            }
+            {flat_readout_row_with_id(
+                "sim.mesh.method",
+                mounted_nodes,
+                state,
+                "Method",
+                "Automatic".to_owned(),
+                false,
+            )}
             if total_mesh_ctrl_count > 0 {
                 div {
                     id: "sim.mesh_controls.count",

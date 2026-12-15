@@ -804,19 +804,6 @@ fn operations_tab(
                     },
                     "Simulate"
                 }
-                button {
-                    id: "cam.generate",
-                    class: "primary-btn",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        if let Err(err) = app.generate_cam_workbench_program() {
-                            app.cam.error = Some(format!("{err}"));
-                            app.toast = Some((true, format!("{err}")));
-                        }
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    "Generate"
-                }
             }
             if let Some(ref prog) = cam.program {
                 div { class: "inspector-flat-row readout-row",

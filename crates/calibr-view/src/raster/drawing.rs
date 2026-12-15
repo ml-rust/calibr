@@ -144,6 +144,9 @@ pub(super) fn render_drawing_sheet_frame(
 
     let inner_w = (ix1 - ix0).max(1.0);
     let inner_h = (iy1 - iy0).max(1.0);
+    let tb_scale = ui_scale.min(1.45);
+    let reserved_tb_h = (104.0 * tb_scale).min(inner_h * 0.17);
+    let views_h = (inner_h - reserved_tb_h * 0.78).max(1.0);
 
     // Compute unified px_per_mm across all shared-scale orthographic views.
     let mut shared_scale = f64::INFINITY;
@@ -154,7 +157,7 @@ pub(super) fn render_drawing_sheet_frame(
         let bw = (view.bounds_mm.1[0] - view.bounds_mm.0[0]).abs().max(1.0);
         let bh = (view.bounds_mm.1[1] - view.bounds_mm.0[1]).abs().max(1.0);
         let box_w = f64::from((view.rect_norm[2] - view.rect_norm[0]).max(0.05) * inner_w) * 0.62;
-        let box_h = f64::from((view.rect_norm[3] - view.rect_norm[1]).max(0.05) * inner_h) * 0.60;
+        let box_h = f64::from((view.rect_norm[3] - view.rect_norm[1]).max(0.05) * views_h) * 0.60;
         shared_scale = shared_scale.min(box_w / bw).min(box_h / bh);
     }
     if !shared_scale.is_finite() || shared_scale <= 0.0 {
@@ -169,7 +172,7 @@ pub(super) fn render_drawing_sheet_frame(
             ix0,
             iy0,
             inner_w,
-            inner_h,
+            views_h,
             shared_scale,
             ui_scale,
             ink,
@@ -187,7 +190,7 @@ pub(super) fn render_drawing_sheet_frame(
         iy1,
         inner_w,
         inner_h,
-        ui_scale,
+        tb_scale,
         ink,
         subtle_col,
         center_col,

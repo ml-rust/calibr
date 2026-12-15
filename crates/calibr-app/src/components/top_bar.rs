@@ -51,6 +51,8 @@ pub fn TopBar() -> Element {
     let mut portal = use_context::<Signal<OverlayPortalState>>();
     let mut popover_registry = try_consume_context::<PopoverRegistry>();
     let mut file_menu_mounted = use_signal(|| None::<Rc<MountedData>>);
+    let mut hovered_tab = use_signal(|| None::<usize>);
+    let mut focused_tab = use_signal(|| None::<usize>);
 
     let (
         doc_tabs,
@@ -87,7 +89,10 @@ pub fn TopBar() -> Element {
         SelectOption::new("new", "New Document").with_hint("Ctrl+N"),
         SelectOption::new("open", "Open...").with_hint("Ctrl+O"),
         SelectOption::new("save", "Save").with_hint("Ctrl+S"),
+        SelectOption::new("save_as", "Save As...").with_hint("Ctrl+Shift+S"),
+        SelectOption::new("import", "Import...").with_hint("Ctrl+I"),
         SelectOption::new("export", "Export...").with_hint("Ctrl+Shift+E"),
+        SelectOption::new("close", "Close").with_hint("Ctrl+W"),
     ];
 
     let file_menu_select = {
@@ -165,10 +170,81 @@ pub fn TopBar() -> Element {
                 }
                 sync_bridge(&bridge.read(), &app);
             }
+            "save_as" => {
+                let mut app = state.write();
+                let default_dir = app
+                    .history
+                    .file_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf);
+                let default_name = app.doc_title.clone();
+                if has_native_file_dialog() {
+                    if let Some(path) = save_file_dialog(&default_name, default_dir.as_deref())
+                        && let Err(err) = app.save_document(&path)
+                    {
+                        app.toast = Some((true, format!("Save failed: {err}")));
+                    }
+                } else {
+                    let default_path = app
+                        .history
+                        .file_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(default_name);
+                    app.file_prompt = Some(FilePromptState {
+                        mode: FilePromptMode::Save,
+                        path_input: default_path,
+                    });
+                }
+                sync_bridge(&bridge.read(), &app);
+            }
+            "import" => {
+                let default_dir = state
+                    .read()
+                    .history
+                    .file_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf);
+                if has_native_file_dialog() {
+                    if let Some(path) = open_file_dialog(default_dir.as_deref()) {
+                        dispatch_open_file(state, bridge, path, false, "Import failed: ");
+                    }
+                } else {
+                    let mut app = state.write();
+                    let default_path = app.doc_title.clone();
+                    app.file_prompt = Some(FilePromptState {
+                        mode: FilePromptMode::Open,
+                        path_input: default_path,
+                    });
+                }
+            }
             "export" => {
                 let mut app = state.write();
                 app.open_export_modal();
                 sync_bridge(&bridge.read(), &app);
+            }
+            "close" => {
+                let mut app = state.write();
+                if let Some(ref slice) = live {
+                    slice.flush_to_state(&mut app);
+                }
+                let active_idx = app.active_tab_idx;
+                if app.close_document_tab(active_idx) {
+                    sync_bridge(&bridge.read(), &app);
+                    if let Some(ref slice) = live {
+                        slice.reset_from_state(&app);
+                    }
+                } else if app.is_dirty() {
+                    app.dirty_close_prompt = true;
+                } else {
+                    let _ = app.dispatch_human_action(&StudioAction::HubOpen);
+                    sync_bridge(&bridge.read(), &app);
+                    if let Some(ref slice) = live {
+                        slice.reset_from_state(&app);
+                    }
+                }
             }
             _ => {}
         })
@@ -195,7 +271,7 @@ pub fn TopBar() -> Element {
     } else {
         "brand-trigger"
     };
-    let show_close_btns = doc_tabs.len() > 1;
+    let is_single_tab = doc_tabs.len() <= 1;
 
     rsx! {
         header { class: "top-bar",
@@ -308,14 +384,34 @@ pub fn TopBar() -> Element {
                             let tab_id_mount = tab_id.clone();
                             let close_id = format!("topbar.doc-tab-close.{idx}");
                             let tab_cls = if tab.active { "doc-tab active" } else { "doc-tab" };
+                            let close_visible = !is_single_tab
+                                || *hovered_tab.read() == Some(idx)
+                                || *focused_tab.read() == Some(idx);
+                            let close_style = if close_visible {
+                                "opacity: 1;"
+                            } else {
+                                "opacity: 0;"
+                            };
                             rsx! {
                                 div {
                                     key: "doc-tab-{tab.id}",
                                     class: "{tab_cls}",
+                                    onmouseenter: move |_| hovered_tab.set(Some(idx)),
+                                    onmouseleave: move |_| {
+                                        if *hovered_tab.read() == Some(idx) {
+                                            hovered_tab.set(None);
+                                        }
+                                    },
                                     button {
                                         id: "{tab_id}",
                                         class: "doc-tab-select",
                                         title: "{tab.title}",
+                                        onfocus: move |_| focused_tab.set(Some(idx)),
+                                        onblur: move |_| {
+                                            if *focused_tab.read() == Some(idx) {
+                                                focused_tab.set(None);
+                                            }
+                                        },
                                         onmounted: move |evt| {
                                             register_mounted_node(
                                                 mounted_nodes,
@@ -341,31 +437,49 @@ pub fn TopBar() -> Element {
                                         },
                                         span { class: "doc-tab-title", "{tab.title}" }
                                         if tab.dirty {
-                                            span { class: "doc-tab-dirty", "*" }
+                                            span {
+                                                class: "doc-tab-dirty",
+                                                title: "Unsaved changes",
+                                                style: "font-size: 0.72rem; line-height: 1;",
+                                                "●"
+                                            }
                                         }
                                     }
-                                    if show_close_btns {
-                                        button {
-                                            id: "{close_id}",
-                                            class: "doc-tab-close",
-                                            title: "Close Document Tab",
-                                            onclick: {
-                                                let live = viewport_live.clone();
-                                                move |_| {
-                                                    let mut app = state.write();
+                                    button {
+                                        id: "{close_id}",
+                                        class: "doc-tab-close",
+                                        style: "{close_style}",
+                                        title: "Close Document Tab",
+                                        onfocus: move |_| focused_tab.set(Some(idx)),
+                                        onblur: move |_| {
+                                            if *focused_tab.read() == Some(idx) {
+                                                focused_tab.set(None);
+                                            }
+                                        },
+                                        onclick: {
+                                            let live = viewport_live.clone();
+                                            move |_| {
+                                                let mut app = state.write();
+                                                if let Some(ref slice) = live {
+                                                    slice.flush_to_state(&mut app);
+                                                }
+                                                if app.close_document_tab(idx) {
+                                                    sync_bridge(&bridge.read(), &app);
                                                     if let Some(ref slice) = live {
-                                                        slice.flush_to_state(&mut app);
+                                                        slice.reset_from_state(&app);
                                                     }
-                                                    if app.close_document_tab(idx) {
-                                                        sync_bridge(&bridge.read(), &app);
-                                                        if let Some(ref slice) = live {
-                                                            slice.reset_from_state(&app);
-                                                        }
+                                                } else if app.is_dirty() {
+                                                    app.dirty_close_prompt = true;
+                                                } else {
+                                                    let _ = app.dispatch_human_action(&StudioAction::HubOpen);
+                                                    sync_bridge(&bridge.read(), &app);
+                                                    if let Some(ref slice) = live {
+                                                        slice.reset_from_state(&app);
                                                     }
                                                 }
-                                            },
-                                            "×"
-                                        }
+                                            }
+                                        },
+                                        "×"
                                     }
                                 }
                             }

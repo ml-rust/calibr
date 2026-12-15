@@ -1,6 +1,7 @@
 //! Collapsible Left Model & Contextual Sketch Browser (`320 px`) matching v0.2 specs.
 
 mod model_browser;
+mod model_browser_sections;
 mod sketch_browser;
 mod workbench_browsers;
 

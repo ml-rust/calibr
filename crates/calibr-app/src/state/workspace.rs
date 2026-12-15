@@ -40,6 +40,14 @@ pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 384;
 /// Bottom status strip height in logical pixels when visible.
 pub const STATUS_BAR_HEIGHT_PX: u32 = 28;
 
+/// Conditional lower panel height in logical pixels when expanded.
+#[allow(dead_code)]
+pub const LOWER_PANEL_HEIGHT_PX: u32 = 168;
+
+/// Viewport width threshold below which competing side docks collapse to a single active dock.
+#[allow(dead_code)]
+pub const SINGLE_DOCK_BREAKPOINT_PX: u32 = 1024;
+
 /// Minimum user-resized width of the left Browser dock in logical pixels.
 pub const LEFT_DOCK_MIN_PX: u32 = 240;
 
@@ -324,6 +332,14 @@ pub(crate) fn scale_chrome_px(px: u32, ui_zoom_percent: u16) -> u32 {
             .round()
             .max(1.0) as u32
     }
+}
+
+/// Returns `true` when `window_w` is below [`SINGLE_DOCK_BREAKPOINT_PX`] (`< 1024 px`),
+/// matching the `@media (max-width: 1023px)` single-dock collapse rule in `layout.css`.
+#[must_use]
+#[allow(dead_code)]
+pub const fn is_single_dock_viewport(window_w: u32) -> bool {
+    window_w > 0 && window_w < SINGLE_DOCK_BREAKPOINT_PX
 }
 
 /// Returns `(rail_px, browser_px, inspector_px)` matching `layout.css` breakpoints for `window_w`.
@@ -1344,5 +1360,15 @@ mod tests {
             WORKSPACE_RAIL_WIDTH_PX + LEFT_DOCK_WIDTH_PX
         );
         assert_eq!(restored.right_inspector_px, RIGHT_INSPECTOR_WIDTH_PX);
+    }
+
+    #[test]
+    fn single_dock_viewport_matches_1024px_breakpoint() {
+        assert!(!is_single_dock_viewport(0));
+        assert!(is_single_dock_viewport(960));
+        assert!(is_single_dock_viewport(1023));
+        assert!(!is_single_dock_viewport(1024));
+        assert!(!is_single_dock_viewport(1440));
+        assert_eq!(LOWER_PANEL_HEIGHT_PX, 168);
     }
 }

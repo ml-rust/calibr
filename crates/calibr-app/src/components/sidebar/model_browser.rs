@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use calibr::assembly::BomKind;
 use calibr::model::{BodyId, FeatureId, PatchOp};
 use calibr::view::{DiffHighlight, DiffTag};
 use calibr_axp::StudioAction;
@@ -19,18 +20,25 @@ use crate::components::widgets::{
     SelectOption, VirtualDataGrid, VirtualTree, VirtualTreeNode,
 };
 use crate::state::{
-    BodyTreeRow, FeatureTreeRow, MakerShapeKind, ParamRow, SidebarDragItem, StudioState,
-    WorkspaceProfile,
+    BodyTreeRow, FeatureTreeRow, InspectorPanel, MakerShapeKind, ParamRow, SidebarDragItem,
+    StudioState, WorkspaceMode, WorkspaceProfile,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
+use super::model_browser_sections::{
+    AssemblyComponentRow, AssemblyMateRow, ExplodeStepRow, NamedSelRow, RefGeomRow, SheetBendRow,
+    is_curve_feature_kind, is_surface_feature_kind, render_assembly_sections,
+    render_named_selections_section, render_reference_geometry_section,
+    render_sheet_metal_sections, render_surface_sections,
+};
 use super::{
     AnchorMap, close_sidebar_popovers, dispatch_sketch_start, is_popover_open, matches_filter,
     open_sidebar_popover, register_mounted_node_opt, register_sidebar_popover,
     render_active_rollback_bar, render_browser_filter_bar,
 };
 
-struct ModelBrowserSnapshot {
+pub(super) struct ModelBrowserSnapshot {
+    workspace: WorkspaceMode,
     browser_title: &'static str,
     root_doc_label: String,
     features: Vec<FeatureTreeRow>,
@@ -40,7 +48,7 @@ struct ModelBrowserSnapshot {
     hovered_feature_id: Option<u64>,
     cst_features: Vec<(u64, String, Vec<u64>)>,
     bodies: Vec<BodyTreeRow>,
-    selected_bodies: BTreeSet<BodyId>,
+    pub(super) selected_bodies: BTreeSet<BodyId>,
     isolated_body: Option<BodyId>,
     params: Vec<ParamRow>,
     configs: Vec<String>,
@@ -50,6 +58,24 @@ struct ModelBrowserSnapshot {
     open_popover_id: Option<String>,
     feature_diff_badges: BTreeMap<u64, (&'static str, &'static str)>,
     body_diff_badges: BTreeMap<u64, (&'static str, &'static str)>,
+    reference_geometry: Vec<RefGeomRow>,
+    named_selections: Vec<NamedSelRow>,
+    pub(super) assembly_components: Vec<AssemblyComponentRow>,
+    pub(super) assembly_mates: Vec<AssemblyMateRow>,
+    pub(super) explode_steps: Vec<ExplodeStepRow>,
+    pub(super) exploded_view: bool,
+    pub(super) explode_factor: f64,
+    pub(super) bom_line_count: Option<usize>,
+    pub(super) bom_kind_label: &'static str,
+    pub(super) is_bom_open: bool,
+    pub(super) is_explode_open: bool,
+    pub(super) sheet_rule_summary: String,
+    pub(super) sheet_base_feature_id: Option<u64>,
+    pub(super) sheet_bends: Vec<SheetBendRow>,
+    pub(super) flat_pattern_summary: Option<(f64, f64, usize)>,
+    pub(super) surface_curves: Vec<(u64, String)>,
+    pub(super) surface_features: Vec<FeatureTreeRow>,
+    pub(super) surface_bodies: Vec<BodyTreeRow>,
 }
 
 fn is_subtractive_feature_kind(kind: &str) -> bool {
@@ -1901,8 +1927,218 @@ fn read_model_snapshot(app: &StudioState) -> ModelBrowserSnapshot {
     };
 
     let (feature_diff_badges, body_diff_badges) = collect_pending_patch_tree_badges(app);
+    let doc_features = app.history.doc.features();
+
+    let mut reference_geometry = Vec::new();
+    let mut seen_ref_names = BTreeSet::new();
+    if let Some(ref eval) = app.last_eval {
+        for name in eval.datum_planes.keys() {
+            seen_ref_names.insert(name.clone());
+            reference_geometry.push(RefGeomRow {
+                name: name.clone(),
+                kind_label: "Plane",
+                feature_id: None,
+            });
+        }
+        for name in eval.datum_axes.keys() {
+            seen_ref_names.insert(name.clone());
+            reference_geometry.push(RefGeomRow {
+                name: name.clone(),
+                kind_label: "Axis",
+                feature_id: None,
+            });
+        }
+        for name in eval.datum_points.keys() {
+            seen_ref_names.insert(name.clone());
+            reference_geometry.push(RefGeomRow {
+                name: name.clone(),
+                kind_label: "Point",
+                feature_id: None,
+            });
+        }
+    }
+    for feat in &doc_features {
+        let kind_lower = feat.kind.to_ascii_lowercase();
+        let ref_kind = match kind_lower.as_str() {
+            "datum_plane" | "ref_plane" => Some("Plane"),
+            "datum_axis" | "ref_axis" => Some("Axis"),
+            "datum_point" | "ref_point" => Some("Point"),
+            _ => None,
+        };
+        if let Some(kind_label) = ref_kind {
+            if let Some(existing) = reference_geometry.iter_mut().find(|r| r.name == feat.name) {
+                existing.feature_id = Some(feat.id.0);
+            } else if seen_ref_names.insert(feat.name.clone()) {
+                reference_geometry.push(RefGeomRow {
+                    name: feat.name.clone(),
+                    kind_label,
+                    feature_id: Some(feat.id.0),
+                });
+            }
+        }
+    }
+
+    let named_selections: Vec<NamedSelRow> = doc_features
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind.to_ascii_lowercase().as_str(),
+                "named_selection" | "selection_set"
+            )
+        })
+        .map(|f| NamedSelRow {
+            name: f.name.clone(),
+            feature_id: Some(f.id.0),
+        })
+        .collect();
+
+    let assembly_components: Vec<AssemblyComponentRow> = if app.assembly_components.is_empty() {
+        app.bodies
+            .iter()
+            .map(|b| AssemblyComponentRow {
+                body_id: b.id,
+                name: b.label.clone(),
+                part_number: format!("PART-{:03}", b.id),
+                is_fastener: false,
+            })
+            .collect()
+    } else {
+        app.assembly_components
+            .values()
+            .map(|c| AssemblyComponentRow {
+                body_id: c.body_id.0,
+                name: c.name.clone(),
+                part_number: c.part_number.clone(),
+                is_fastener: c.is_fastener,
+            })
+            .collect()
+    };
+
+    let assembly_mates: Vec<AssemblyMateRow> = app
+        .assembly_mates
+        .iter()
+        .map(|m| AssemblyMateRow {
+            id: m.id.0,
+            name: m.name.clone(),
+            kind_label: format!("{:?}", m.kind),
+            enabled: m.enabled,
+        })
+        .collect();
+
+    let explode_steps: Vec<ExplodeStepRow> = app
+        .explode_steps
+        .iter()
+        .map(|s| ExplodeStepRow {
+            id: s.id,
+            label: s.label.clone(),
+            distance_mm: s.distance_mm,
+        })
+        .collect();
+
+    let bom_kind_label = match app.assembly_bom_kind {
+        BomKind::Engineering => "eBOM",
+        BomKind::Manufacturing => "mBOM",
+    };
+
+    let sheet_base_feat = doc_features.iter().find(|f| {
+        f.kind.eq_ignore_ascii_case("sheet_base_flange")
+            || f.kind.eq_ignore_ascii_case("sheet_contour_flange")
+    });
+    let sheet_base_feature_id = sheet_base_feat.map(|f| f.id.0);
+    let sheet_rule_summary = if let Some(base) = sheet_base_feat {
+        let t = base
+            .params
+            .get("thickness")
+            .cloned()
+            .unwrap_or_else(|| "2.0 mm".to_owned());
+        let k = base
+            .params
+            .get("k_factor")
+            .cloned()
+            .unwrap_or_else(|| "0.44".to_owned());
+        format!("{t} · K {k}")
+    } else {
+        "2.0 mm · K 0.44".to_owned()
+    };
+
+    let flat_pattern_summary = app
+        .last_eval
+        .as_ref()
+        .and_then(|e| e.flat_patterns.values().next())
+        .map(|fp| {
+            (
+                fp.bounding_rect_mm[0],
+                fp.bounding_rect_mm[1],
+                fp.bend_lines.len(),
+            )
+        });
+
+    let mut sheet_bends: Vec<SheetBendRow> = doc_features
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind.to_ascii_lowercase().as_str(),
+                "sheet_edge_flange"
+                    | "sheet_hem"
+                    | "sheet_jog"
+                    | "sheet_contour_flange"
+                    | "sheet_bend"
+            )
+        })
+        .map(|f| {
+            let angle = f
+                .params
+                .get("angle")
+                .or_else(|| f.params.get("angle_deg"))
+                .cloned()
+                .unwrap_or_else(|| "90°".to_owned());
+            SheetBendRow {
+                label: f.name.clone(),
+                detail: angle,
+                feature_id: Some(f.id.0),
+            }
+        })
+        .collect();
+    if sheet_bends.is_empty()
+        && let Some(fp) = app
+            .last_eval
+            .as_ref()
+            .and_then(|e| e.flat_patterns.values().next())
+    {
+        for (i, bl) in fp.bend_lines.iter().enumerate() {
+            sheet_bends.push(SheetBendRow {
+                label: format!("Bend {}", i + 1),
+                detail: format!("{:.0}° · R{:.1}", bl.angle_deg, bl.inner_radius_mm),
+                feature_id: None,
+            });
+        }
+    }
+
+    let surface_curves: Vec<(u64, String)> = doc_features
+        .iter()
+        .filter(|f| is_curve_feature_kind(&f.kind))
+        .map(|f| (f.id.0, f.name.clone()))
+        .collect();
+    let surface_feat_ids: BTreeSet<u64> = doc_features
+        .iter()
+        .filter(|f| is_surface_feature_kind(&f.kind))
+        .map(|f| f.id.0)
+        .collect();
+    let surface_features: Vec<FeatureTreeRow> = app
+        .features
+        .iter()
+        .filter(|f| surface_feat_ids.contains(&f.id))
+        .cloned()
+        .collect();
+    let surface_bodies: Vec<BodyTreeRow> = app
+        .bodies
+        .iter()
+        .filter(|b| b.is_open_surface)
+        .cloned()
+        .collect();
 
     ModelBrowserSnapshot {
+        workspace: app.workspace,
         browser_title: app.workspace.rail_label(),
         root_doc_label,
         features: app.features.clone(),
@@ -1910,10 +2146,7 @@ fn read_model_snapshot(app: &StudioState) -> ModelBrowserSnapshot {
         collapsed_features: app.collapsed_features.clone(),
         renaming_feature: app.renaming_feature.clone(),
         hovered_feature_id: app.hovered_feature_id,
-        cst_features: app
-            .history
-            .doc
-            .features()
+        cst_features: doc_features
             .into_iter()
             .map(|d| {
                 (
@@ -1934,6 +2167,24 @@ fn read_model_snapshot(app: &StudioState) -> ModelBrowserSnapshot {
         open_popover_id: app.open_popover_id.clone(),
         feature_diff_badges,
         body_diff_badges,
+        reference_geometry,
+        named_selections,
+        assembly_components,
+        assembly_mates,
+        explode_steps,
+        exploded_view: app.exploded_view,
+        explode_factor: app.explode_factor,
+        bom_line_count: app.assembly_last_bom.as_ref().map(|b| b.lines.len()),
+        bom_kind_label,
+        is_bom_open: matches!(app.inspector, InspectorPanel::AssemblyBom),
+        is_explode_open: matches!(app.inspector, InspectorPanel::ExplodedView),
+        sheet_rule_summary,
+        sheet_base_feature_id,
+        sheet_bends,
+        flat_pattern_summary,
+        surface_curves,
+        surface_features,
+        surface_bodies,
     }
 }
 
@@ -1948,10 +2199,15 @@ pub(super) fn ModelBrowser() -> Element {
     let mut filter_query = use_signal(String::new);
     let mut doc_open = use_signal(|| true);
     let mut origin_open = use_signal(|| false);
+    let mut ref_geom_open = use_signal(|| true);
+    let mut named_sel_open = use_signal(|| true);
     let mut params_open = use_signal(|| true);
     let mut configs_open = use_signal(|| false);
     let mut features_open = use_signal(|| true);
     let mut bodies_open = use_signal(|| true);
+    let mut ws_sec1_open = use_signal(|| true);
+    let mut ws_sec2_open = use_signal(|| true);
+    let mut ws_sec3_open = use_signal(|| true);
     let selected_origin_plane = use_signal(|| None::<&'static str>);
     let selected_param = use_signal(|| None::<String>);
     let mut show_add_param = use_signal(|| false);
@@ -1984,17 +2240,27 @@ pub(super) fn ModelBrowser() -> Element {
         "expand_all" => {
             doc_open.set(true);
             origin_open.set(true);
+            ref_geom_open.set(true);
+            named_sel_open.set(true);
             params_open.set(true);
             configs_open.set(true);
             features_open.set(true);
             bodies_open.set(true);
+            ws_sec1_open.set(true);
+            ws_sec2_open.set(true);
+            ws_sec3_open.set(true);
         }
         "collapse_all" => {
             origin_open.set(false);
+            ref_geom_open.set(false);
+            named_sel_open.set(false);
             params_open.set(false);
             configs_open.set(false);
             features_open.set(false);
             bodies_open.set(false);
+            ws_sec1_open.set(false);
+            ws_sec2_open.set(false);
+            ws_sec3_open.set(false);
         }
         "design_table" => {
             let mut app = state.write();
@@ -2184,6 +2450,24 @@ pub(super) fn ModelBrowser() -> Element {
                         selected_origin_plane,
                         &filter_q,
                     )}
+                    {render_reference_geometry_section(
+                        state,
+                        bridge,
+                        mounted_nodes,
+                        portal,
+                        ref_geom_open,
+                        &snap.reference_geometry,
+                        &filter_q,
+                    )}
+                    {render_named_selections_section(
+                        state,
+                        bridge,
+                        mounted_nodes,
+                        portal,
+                        named_sel_open,
+                        &snap.named_selections,
+                        &filter_q,
+                    )}
                     {render_parameters_section(
                         state,
                         bridge,
@@ -2210,40 +2494,110 @@ pub(super) fn ModelBrowser() -> Element {
                         &snap.active_config,
                         &filter_q,
                     )}
-                    {render_features_section(
-                        state,
-                        bridge,
-                        mounted_nodes,
-                        portal,
-                        popover_registry,
-                        mounted_anchors.clone(),
-                        features_open,
-                        &snap.features,
-                        snap.rollback_index,
-                        &snap.collapsed_features,
-                        &snap.renaming_feature,
-                        snap.hovered_feature_id,
-                        &snap.cst_features,
-                        &snap.feature_diff_badges,
-                        &snap.open_popover_id,
-                        &filter_q,
-                    )}
-                    {render_bodies_section(
-                        state,
-                        bridge,
-                        mounted_nodes,
-                        portal,
-                        popover_registry,
-                        mounted_anchors,
-                        bodies_open,
-                        &snap.bodies,
-                        &snap.selected_bodies,
-                        snap.isolated_body,
-                        &snap.hole_bodies,
-                        &snap.body_diff_badges,
-                        &snap.open_popover_id,
-                        &filter_q,
-                    )}
+                    if snap.workspace == WorkspaceMode::Assembly {
+                        {render_assembly_sections(
+                            state,
+                            bridge,
+                            mounted_nodes,
+                            portal,
+                            ws_sec1_open,
+                            ws_sec2_open,
+                            ws_sec3_open,
+                            &snap,
+                            &filter_q,
+                        )}
+                    } else if snap.workspace == WorkspaceMode::SheetMetal {
+                        {render_sheet_metal_sections(
+                            state,
+                            bridge,
+                            mounted_nodes,
+                            portal,
+                            ws_sec1_open,
+                            &snap,
+                            &filter_q,
+                        )}
+                        {render_features_section(
+                            state,
+                            bridge,
+                            mounted_nodes,
+                            portal,
+                            popover_registry,
+                            mounted_anchors.clone(),
+                            features_open,
+                            &snap.features,
+                            snap.rollback_index,
+                            &snap.collapsed_features,
+                            &snap.renaming_feature,
+                            snap.hovered_feature_id,
+                            &snap.cst_features,
+                            &snap.feature_diff_badges,
+                            &snap.open_popover_id,
+                            &filter_q,
+                        )}
+                        {render_bodies_section(
+                            state,
+                            bridge,
+                            mounted_nodes,
+                            portal,
+                            popover_registry,
+                            mounted_anchors,
+                            bodies_open,
+                            &snap.bodies,
+                            &snap.selected_bodies,
+                            snap.isolated_body,
+                            &snap.hole_bodies,
+                            &snap.body_diff_badges,
+                            &snap.open_popover_id,
+                            &filter_q,
+                        )}
+                    } else if snap.workspace == WorkspaceMode::Surface {
+                        {render_surface_sections(
+                            state,
+                            bridge,
+                            mounted_nodes,
+                            portal,
+                            ws_sec1_open,
+                            ws_sec2_open,
+                            ws_sec3_open,
+                            &snap,
+                            &filter_q,
+                        )}
+                    } else {
+                        {render_features_section(
+                            state,
+                            bridge,
+                            mounted_nodes,
+                            portal,
+                            popover_registry,
+                            mounted_anchors.clone(),
+                            features_open,
+                            &snap.features,
+                            snap.rollback_index,
+                            &snap.collapsed_features,
+                            &snap.renaming_feature,
+                            snap.hovered_feature_id,
+                            &snap.cst_features,
+                            &snap.feature_diff_badges,
+                            &snap.open_popover_id,
+                            &filter_q,
+                        )}
+                        {render_bodies_section(
+                            state,
+                            bridge,
+                            mounted_nodes,
+                            portal,
+                            popover_registry,
+                            mounted_anchors,
+                            bodies_open,
+                            &snap.bodies,
+                            &snap.selected_bodies,
+                            snap.isolated_body,
+                            &snap.hole_bodies,
+                            &snap.body_diff_badges,
+                            &snap.open_popover_id,
+                            &filter_q,
+                        )}
+                    }
                 }
             }
         }

@@ -620,28 +620,9 @@ fn path_trace_card(
                 span { class: "field-label", "Samples" }
                 span { class: "field-value mono", "{spp_done} / {spp_target} spp" }
             }
-            div {
-                style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
-                if view.running {
-                    button {
-                        class: "secondary-btn",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if let Err(err) = app.dispatch_human_action(&StudioAction::RenderStudioCancel) {
-                                app.toast = Some((true, format!("{err}")));
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "Cancel"
-                    }
-                } else {
-                    button {
-                        class: "primary-btn",
-                        onclick: move |_| {
-                            dispatch_path_trace(state, bridge, None);
-                        },
-                        "Render Preview"
-                    }
+            if !view.running {
+                div {
+                    style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
                     button {
                         class: "secondary-btn",
                         onclick: move |_| {

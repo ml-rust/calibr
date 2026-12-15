@@ -96,7 +96,7 @@ pub fn MotionPanel() -> Element {
 
     rsx! {
         {joints_and_drivers_card(state, &motion, &body_list)}
-        {solver_setup_card(state, bridge, &motion)}
+        {solver_setup_card(state, &motion)}
         {playback_timeline_card(state, bridge, &motion)}
 
         if let Some(ref status) = motion.status {
@@ -410,11 +410,7 @@ fn joints_and_drivers_card(
     }
 }
 
-fn solver_setup_card(
-    mut state: Signal<StudioState>,
-    bridge: CopyValue<SharedViewportBridge>,
-    motion: &MotionWorkbenchState,
-) -> Element {
+fn solver_setup_card(mut state: Signal<StudioState>, motion: &MotionWorkbenchState) -> Element {
     let row_cls = flat_row_class();
     rsx! {
         div { class: "inspector-flat-section",
@@ -474,25 +470,6 @@ fn solver_setup_card(
                         Err(err) => app.toast = Some((true, format!("{err}"))),
                     }
                 },
-            }
-            div { style: "display: flex; flex-direction: row; justify-content: flex-end; margin-top: 6px;",
-                button {
-                    id: "motion.simulate",
-                    class: "primary-btn",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        if let Err(err) = app.dispatch_human_action(&StudioAction::MotionSimulate {
-                            duration_s: None,
-                            time_step_s: None,
-                            gravity_m_s2: None,
-                        }) {
-                            app.motion.error = Some(format!("{err}"));
-                            app.toast = Some((true, format!("{err}")));
-                        }
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    "Simulate MBD"
-                }
             }
         }
     }

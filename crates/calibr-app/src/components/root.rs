@@ -127,6 +127,9 @@ pub struct LiveMountedNodes {
     pub nodes: CopyValue<BTreeMap<String, Rc<MountedData>>>,
 }
 
+#[derive(Clone, Copy)]
+struct LowerPanelOpenSignal(Signal<bool>);
+
 #[cfg(not(target_arch = "wasm32"))]
 fn rect_differs(a: [f32; 4], b: [f32; 4]) -> bool {
     (a[0] - b[0]).abs() > 0.5
@@ -330,6 +333,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     });
     let _overlay_portal = use_context_provider(|| Signal::new(OverlayPortalState::default()));
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
+    let mut lower_panel_open = use_context_provider(|| LowerPanelOpenSignal(Signal::new(false))).0;
+    let mut lower_panel_dismissed_job = use_signal(|| None::<u64>);
     let mut body_width = use_signal(|| 0.0_f64);
     let mut drag_window_w = use_signal(|| 0.0_f64);
     type SpotlightCacheKey = (
@@ -538,6 +543,13 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         active_tutorial,
         ui_zoom_percent,
         spotlight_target,
+        fea_solving,
+        fea_study_label,
+        fea_order_label,
+        fea_cancel,
+        import_running,
+        active_job_key,
+        regen_summary,
     ) = {
         let app = state.read();
         #[cfg(not(target_arch = "wasm32"))]
@@ -546,6 +558,26 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         let right_open = !app.zen_mode && app.has_docked_inspector();
         let win_w = resolve_body_window_width(&app, window_ctx.as_ref(), *body_width.read());
         let body_style = compute_body_dock_style(&app, win_w, left_open, right_open);
+        let fea_solving = app.sim_setup.is_solving;
+        let fea_study_label = app.sim_setup.study_kind.label();
+        let fea_order_label = format!("{:?}", app.sim_setup.element_order);
+        let fea_cancel = app.sim_setup.active_cancel.clone();
+        let import_running = app.import_in_progress;
+        let active_job_key = if fea_solving {
+            Some(app.sim_setup.active_job_id.max(1))
+        } else if import_running {
+            Some(u64::MAX)
+        } else {
+            None
+        };
+        let feature_count = app.features.len();
+        let body_count = app.bodies.len();
+        let regen_summary = match app.last_regen_ms {
+            Some(ms) => {
+                format!("Last rebuild: {ms:.1} ms · {feature_count} features · {body_count} bodies")
+            }
+            None => format!("{feature_count} features · {body_count} bodies"),
+        };
         let spotlight = app
             .active_tutorial
             .as_ref()
@@ -603,8 +635,20 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             app.active_tutorial.clone(),
             app.ui_zoom_percent,
             spotlight,
+            fea_solving,
+            fea_study_label,
+            fea_order_label,
+            fea_cancel,
+            import_running,
+            active_job_key,
+            regen_summary,
         )
     };
+
+    let has_active_job = active_job_key.is_some();
+    let job_dismissed = has_active_job && *lower_panel_dismissed_job.read() == active_job_key;
+    let show_lower_panel =
+        !zen_mode && (*lower_panel_open.read() || (has_active_job && !job_dismissed));
 
     let theme_attr = match theme {
         ThemeMode::Dark => "dark",
@@ -835,6 +879,77 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         ToolStrip {}
                     }
                     Viewport {}
+                    if show_lower_panel {
+                        section {
+                            id: "lower_panel.root",
+                            class: "lower-panel",
+                            div { class: "lower-panel-header",
+                                div { class: "lower-panel-title-group",
+                                    span { class: "lower-panel-title", "Tasks & Diagnostics" }
+                                    span {
+                                        class: if has_active_job {
+                                            "lower-panel-badge is-running"
+                                        } else {
+                                            "lower-panel-badge"
+                                        },
+                                        if has_active_job { "Running" } else { "Idle" }
+                                    }
+                                }
+                                div { class: "lower-panel-actions",
+                                    button {
+                                        id: "lower_panel.close",
+                                        class: "icon-btn",
+                                        title: "Collapse Lower Panel (Ctrl+J)",
+                                        onclick: move |_| {
+                                            lower_panel_open.set(false);
+                                            lower_panel_dismissed_job.set(active_job_key);
+                                        },
+                                        "×"
+                                    }
+                                }
+                            }
+                            div { class: "lower-panel-body",
+                                if fea_solving {
+                                    div { class: "lower-panel-row",
+                                        span { class: "lower-panel-row-label", "FEA Solver" }
+                                        span { class: "lower-panel-row-detail mono",
+                                            "{fea_study_label} ({fea_order_label}) — solving in background"
+                                        }
+                                        if let Some(cancel_flag) = fea_cancel.clone() {
+                                            button {
+                                                id: "lower_panel.cancel_fea",
+                                                class: "btn secondary-btn",
+                                                onclick: move |_| {
+                                                    cancel_flag.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                },
+                                                "Cancel"
+                                            }
+                                        }
+                                    }
+                                }
+                                if import_running {
+                                    div { class: "lower-panel-row",
+                                        span { class: "lower-panel-row-label", "File Import" }
+                                        span { class: "lower-panel-row-detail",
+                                            "Parsing and healing CAD geometry in background"
+                                        }
+                                    }
+                                }
+                                if !has_active_job {
+                                    div { class: "lower-panel-row",
+                                        span { class: "lower-panel-row-label", "Model Kernel" }
+                                        span { class: "lower-panel-row-detail mono", "{regen_summary}" }
+                                    }
+                                    div { class: "lower-panel-empty",
+                                        "No active background jobs. Press Ctrl+J to toggle this panel."
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if right_open {
                     div {
@@ -1046,6 +1161,7 @@ fn GlobalShortcutsHost() -> Element {
     let viewport_live = try_consume_context::<ViewportLiveSlice>();
     let mut overlay_portal = use_context::<Signal<OverlayPortalState>>();
     let mut vp_focus = use_context::<Signal<Option<ViewportInputFocus>>>();
+    let lower_panel_toggle = try_consume_context::<LowerPanelOpenSignal>();
     let mut modifiers = use_signal(ModifiersState::empty);
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
     #[cfg(not(target_arch = "wasm32"))]
@@ -1472,6 +1588,12 @@ fn GlobalShortcutsHost() -> Element {
                 }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("k") => {
                     state.write().toggle_command_palette();
+                }
+                Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("j") => {
+                    if let Some(mut lp) = lower_panel_toggle {
+                        let next = !*lp.0.read();
+                        lp.0.set(next);
+                    }
                 }
                 Key::Character(ch)
                     if !ctrl && !alt && !input_focused && ch.eq_ignore_ascii_case("o") =>

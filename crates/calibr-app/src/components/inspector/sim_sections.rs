@@ -784,47 +784,47 @@ pub(super) fn sim_study_results_cards(sim_setup: &crate::state::SimSetupState) -
 
     rsx! {
         if let (Some(tmin), Some(tmax)) = (sim_setup.thermal_min_temp_c, sim_setup.thermal_max_temp_c) {
-            div { class: "inspector-card",
-                div { class: "readout-row",
+            div { class: "inspector-flat-section",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Min Temp" }
                     span { class: "field-value mono", "{tmin:.1} °C" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Max Temp" }
                     span { class: "field-value mono", "{tmax:.1} °C" }
                 }
             }
         }
         if let (Some(c0), Some(c1)) = (sim_setup.simp_initial_compliance, sim_setup.simp_final_compliance) {
-            div { class: "inspector-card",
-                div { class: "readout-row",
+            div { class: "inspector-flat-section",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Initial C" }
                     span { class: "field-value mono", "{c0:.2} N·mm" }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Final C" }
                     span { class: "field-value mono", "{c1:.2} N·mm" }
                 }
                 if let Some(iters) = sim_setup.simp_iterations {
-                    div { class: "readout-row",
+                    div { class: "inspector-flat-row readout-row",
                         span { class: "field-label", "SIMP Iters" }
                         span { class: "field-value mono", "{iters}" }
                     }
                 }
-                div { class: "readout-row",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Retained" }
                     span { class: "field-value mono", "{retained_cnt} / {sim_setup.simp_densities.len()}" }
                 }
             }
         }
         if sim_setup.contact_converged.is_some() || !sim_setup.contact_pair_results.is_empty() {
-            div { class: "inspector-card",
-                div { class: "readout-row",
+            div { class: "inspector-flat-section",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Contact" }
                     span { class: "field-value mono", "{stick_cnt} Stick · {slip_cnt} Slip · {sep_cnt} Sep" }
                 }
                 if let Some(iters) = sim_setup.contact_iterations {
-                    div { class: "readout-row",
+                    div { class: "inspector-flat-row readout-row",
                         span { class: "field-label", "Active-Set" }
                         span { class: "field-value mono", "{iters} iters" }
                     }
@@ -832,21 +832,21 @@ pub(super) fn sim_study_results_cards(sim_setup: &crate::state::SimSetupState) -
             }
         }
         if !sim_setup.bolt_final_axial_force_n.is_empty() {
-            div { class: "inspector-card",
+            div { class: "inspector-flat-section",
                 if let Some(f_bolt) = sim_setup.bolt_final_axial_force_n.first() {
-                    div { class: "readout-row",
+                    div { class: "inspector-flat-row readout-row",
                         span { class: "field-label", "Bolt Force" }
                         span { class: "field-value mono", "{f_bolt:.0} N" }
                     }
                 }
                 if let Some(closure) = sim_setup.bolt_closure_mm.first() {
-                    div { class: "readout-row",
+                    div { class: "inspector-flat-row readout-row",
                         span { class: "field-label", "Closure δ_p" }
                         span { class: "field-value mono", "{closure:.4} mm" }
                     }
                 }
                 if let Some(sep) = sim_setup.flange_separated {
-                    div { class: "readout-row",
+                    div { class: "inspector-flat-row readout-row",
                         span { class: "field-label", "Flange" }
                         span { class: "field-value mono", if sep { "Separated" } else { "Clamped" } }
                     }
@@ -854,13 +854,13 @@ pub(super) fn sim_study_results_cards(sim_setup: &crate::state::SimSetupState) -
             }
         }
         if let Some(max_ep) = sim_setup.max_plastic_strain {
-            div { class: "inspector-card",
-                div { class: "readout-row",
+            div { class: "inspector-flat-section",
+                div { class: "inspector-flat-row readout-row",
                     span { class: "field-label", "Max Plastic εp" }
                     span { class: "field-value mono", "{max_ep:.5}" }
                 }
                 if let Some(conv) = sim_setup.elastoplastic_converged {
-                    div { class: "readout-row",
+                    div { class: "inspector-flat-row readout-row",
                         span { class: "field-label", "NR Status" }
                         span { class: "field-value mono", if conv { "Converged" } else { "Unconverged" } }
                     }

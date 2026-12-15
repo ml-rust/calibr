@@ -6805,3 +6805,101 @@
 .dock-resize-handle.is-dragging::after {
   background-color: var(--accent);
 }
+
+/* Conditional Lower Panel (Background Jobs & Diagnostics) */
+.lower-panel-title-group {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lower-panel-title {
+  font-size: 1.15rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.lower-panel-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 1.8rem;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 1.0rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.lower-panel-badge.is-running {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.lower-panel-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.lower-panel-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  min-width: 0;
+}
+
+.lower-panel-row-label {
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.lower-panel-row-detail {
+  flex: 1;
+  min-width: 0;
+  font-size: 1.15rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lower-panel-empty {
+  font-size: 1.15rem;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+/* Accessibility: Universal Keyboard Focus Rings (WCAG 2.1 AA) */
+.browser-row:focus-visible,
+.inspector-btn:focus-visible,
+.btn:focus-visible,
+.tab-item:focus-visible,
+.icon-btn:focus-visible,
+.popover-option:focus-visible,
+.top-bar button:focus-visible,
+.lower-panel button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}

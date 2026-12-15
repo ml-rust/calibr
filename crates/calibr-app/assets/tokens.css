@@ -18,7 +18,7 @@
 
   --text-primary: #e8edf1;
   --text-secondary: #aab6c0;
-  --text-muted: #7f8d99;
+  --text-muted: #94a3b8;
   --text-inverse: #102b29;
 
   --accent: #51c8bc;
@@ -42,7 +42,7 @@
   --shadow-hud: 0 6px 20px rgba(0, 0, 0, 0.48);
   --shadow-modal: 0 16px 40px rgba(0, 0, 0, 0.62);
 
-  --font-sans: "Orlo Sans";
+  --font-sans: "Geist Sans", "Orlo Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "Orlo Mono";
 
   --radius-xs: 4px;
@@ -69,7 +69,7 @@
 
   --text-primary: #202830;
   --text-secondary: #596773;
-  --text-muted: #6c7a86;
+  --text-muted: #52606d;
   --text-inverse: #ffffff;
 
   --accent: #076d67;

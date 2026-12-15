@@ -50,7 +50,7 @@ pub fn WorkspaceRail() -> Element {
                         let rail_label = mode.rail_label();
                         rsx! {
                             button {
-                                key: "rail-{slug}",
+                                key: "rail-{slug}-{is_active}",
                                 id: "{rail_id}",
                                 class: "{item_cls}",
                                 style: item_style,

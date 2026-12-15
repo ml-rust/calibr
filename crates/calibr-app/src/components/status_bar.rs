@@ -11,6 +11,30 @@ use crate::settings::{UI_ZOOM_PRESETS, nav_preset_slug, parse_nav_preset};
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
+fn active_sketch_plane_label(app: &StudioState) -> String {
+    let Some((ref sketch, _)) = app.active_sketch else {
+        return "Select sketch plane".to_owned();
+    };
+    let n = sketch.plane.normal();
+    let base = if n[2].abs() > 0.999 {
+        "XY plane"
+    } else if n[1].abs() > 0.999 {
+        "XZ plane"
+    } else if n[0].abs() > 0.999 {
+        "YZ plane"
+    } else {
+        "Planar face"
+    };
+    let offset = sketch.plane.origin[0] * n[0]
+        + sketch.plane.origin[1] * n[1]
+        + sketch.plane.origin[2] * n[2];
+    if offset.abs() > 1e-3 {
+        format!("{base} ({offset:+.1} mm)")
+    } else {
+        base.to_owned()
+    }
+}
+
 /// Bottom studio status strip (`28 px`).
 #[component]
 pub fn StatusBar() -> Element {
@@ -34,7 +58,7 @@ pub fn StatusBar() -> Element {
         let app = state.read();
         let in_sketch = app.in_sketch_session();
         let coord_context = if in_sketch {
-            "XY plane".to_owned()
+            active_sketch_plane_label(&app)
         } else if app.workspace == WorkspaceMode::Drawing {
             app.paper_sheets
                 .get(app.active_sheet_index)

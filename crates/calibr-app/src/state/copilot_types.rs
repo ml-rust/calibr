@@ -1,10 +1,12 @@
 //! Assistant (copilot) UI state types and persistent runtime handle.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[cfg(not(target_arch = "wasm32"))]
 use axp_proto::SessionId;
-use calibr::model::CstPatch;
+use calibr::model::{BodyId, CstPatch};
+use calibr::view::SceneBody;
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{AssistantHarness, CalibrAxpHost};
 use serde::{Deserialize, Serialize};
@@ -237,6 +239,8 @@ pub struct CopilotState {
     pub messages: Vec<CopilotMessage>,
     /// Optional staged `dry_run` patch preview awaiting user Approve or Discard.
     pub pending_patch: Option<CopilotPendingPatch>,
+    /// Temporary ghost-diff preview bodies rendered over the scene while a `dry_run` patch is staged.
+    pub preview_ghost_bodies: BTreeMap<BodyId, SceneBody>,
     /// Floating popup position and dimensions (`x, y, width, height, open`).
     pub popup: PopupGeometry,
     /// Whether the Assistant is currently detached into a separate native OS window.
@@ -302,6 +306,7 @@ impl Default for CopilotState {
             prompt_input: String::new(),
             messages: Vec::new(),
             pending_patch: None,
+            preview_ghost_bodies: BTreeMap::new(),
             popup: PopupGeometry::default(),
             detached: false,
             detached_endpoint: None,

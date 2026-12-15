@@ -268,7 +268,7 @@ impl StudioState {
         }
         match self.history.undo()? {
             Some(label) => {
-                crate::document::strip_preview_ghost_bodies(&mut self.scene);
+                self.copilot.preview_ghost_bodies.clear();
                 if let Some(ref mut pending) = self.copilot.pending_patch {
                     pending.revision_conflict = true;
                 }
@@ -331,7 +331,7 @@ impl StudioState {
         }
         match self.history.redo()? {
             Some(label) => {
-                crate::document::strip_preview_ghost_bodies(&mut self.scene);
+                self.copilot.preview_ghost_bodies.clear();
                 if let Some(ref mut pending) = self.copilot.pending_patch {
                     pending.revision_conflict = true;
                 }

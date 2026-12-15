@@ -39,8 +39,8 @@ use calibr::step::{
     StepRgb, export_step, import_step,
 };
 use calibr::view::{
-    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingBalloon, DrawingBomTable,
-    DrawingDim2d, DrawingSectionMarker, DrawingSheetRender, DrawingTitleBlock, DrawingViewRender,
+    CadScene, DisplayMaterial, DrawingBalloon, DrawingBomTable, DrawingDim2d, DrawingSectionMarker,
+    DrawingSheetRender, DrawingTitleBlock, DrawingViewRender,
 };
 
 use crate::error::AppError;
@@ -51,28 +51,6 @@ pub const DEFAULT_UNDO_CAPACITY: usize = 128;
 
 /// Default maximum total byte budget for full-document undo/redo snapshots (`64 MiB`).
 pub const DEFAULT_UNDO_MAX_BYTES: usize = 64 * 1024 * 1024;
-
-/// Prefix applied to temporary B-Rep ghost preview bodies inserted into `CadScene::bodies`
-/// during staged Assistant `dry_run` patch previews.
-pub const PREVIEW_GHOST_BODY_PREFIX: &str = "[Preview] ";
-
-/// Returns `true` when `name` identifies a temporary Assistant `[Preview] ` ghost body.
-#[must_use]
-pub fn is_preview_ghost_body(name: &str) -> bool {
-    name.starts_with(PREVIEW_GHOST_BODY_PREFIX)
-}
-
-/// Removes temporary Assistant `[Preview] ` ghost bodies and resets ghost-diff highlights
-/// across `scene.bodies`.
-pub fn strip_preview_ghost_bodies(scene: &mut CadScene) {
-    scene
-        .bodies
-        .retain(|_, body| !is_preview_ghost_body(&body.name));
-    for body in scene.bodies.values_mut() {
-        body.diff_highlight = DiffHighlight::None;
-        body.diff_tag = DiffTag::Unchanged;
-    }
-}
 
 #[derive(Debug, Clone)]
 struct DocumentSnapshot {
@@ -546,7 +524,7 @@ pub fn compute_scene_mass_props(scene: &CadScene) -> (f64, f64, f64) {
     let mut area_mm2 = 0.0_f64;
 
     for body in scene.bodies.values() {
-        if !body.visible || is_preview_ghost_body(&body.name) {
+        if !body.visible {
             continue;
         }
         let pts = &body.mesh.welded_positions;
@@ -586,7 +564,7 @@ pub fn scene_to_io_meshes(scene: &CadScene) -> Vec<IoMesh> {
     scene
         .bodies
         .values()
-        .filter(|b| b.visible && !is_preview_ghost_body(&b.name))
+        .filter(|b| b.visible)
         .map(|b| {
             let col = IoColorRgba::new(
                 b.material.base_rgb[0],
@@ -772,9 +750,6 @@ fn build_combined_brep_for_export(
 
     if let Some(ev) = eval {
         for (&bid, body_state) in &ev.bodies {
-            if is_preview_ghost_body(&body_state.name) {
-                continue;
-            }
             let color = scene.bodies.get(&bid).map(|sb| {
                 StepRgb::new(
                     f64::from(sb.material.base_rgb[0]),
@@ -850,8 +825,7 @@ fn build_combined_brep_for_export(
     if step_bodies.is_empty() {
         let fit_cfg = FitConfig::default();
         for (&bid, sb) in &scene.bodies {
-            if !sb.visible || is_preview_ghost_body(&sb.name) || sb.mesh.welded_triangles.is_empty()
-            {
+            if !sb.visible || sb.mesh.welded_triangles.is_empty() {
                 continue;
             }
             let he_mesh = tessellated_to_half_edge(&sb.mesh)?;
@@ -1097,7 +1071,7 @@ fn scene_bounding_profiles(scene: &CadScene) -> Result<Vec<Profile2d>, AppError>
     let mut bmin = [f64::INFINITY; 3];
     let mut bmax = [f64::NEG_INFINITY; 3];
     for body in scene.bodies.values() {
-        if !body.visible || is_preview_ghost_body(&body.name) {
+        if !body.visible {
             continue;
         }
         for p in &body.mesh.welded_positions {
@@ -1515,7 +1489,7 @@ pub fn count_scene_faces(scene: &CadScene) -> usize {
     scene
         .bodies
         .values()
-        .filter(|b| b.visible && !is_preview_ghost_body(&b.name))
+        .filter(|b| b.visible)
         .map(|b| {
             b.mesh
                 .triangle_faces
@@ -1911,9 +1885,6 @@ fn collect_combined_drawing_model(
 
     if let Some(ev) = eval {
         for (&bid, body_state) in &ev.bodies {
-            if is_preview_ghost_body(&body_state.name) {
-                continue;
-            }
             seen_bids.insert(bid);
             let pn = format!("PN-{:03}", bid.0);
             add_solid_entry(

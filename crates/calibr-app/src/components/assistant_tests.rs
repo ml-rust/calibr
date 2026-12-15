@@ -10,7 +10,9 @@ use super::{
     build_affected_outputs_summary, build_inline_review_snapshot, format_value_delta,
     friendly_tool_label, mask_api_key_write_only,
 };
-use crate::document::upsert_param_patch;
+use crate::document::{
+    compute_scene_mass_props, count_scene_faces, scene_to_io_meshes, upsert_param_patch,
+};
 use crate::error::AppError;
 use crate::state::{CopilotPendingPatch, StudioState};
 
@@ -254,13 +256,15 @@ fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(
     state.copilot_discard_pending_patch();
 
     // 2. Changing active_config_id after staging triggers a conflict until re-previewed.
+    let baseline_scene_bodies = state.scene.bodies.clone();
     let patch = upsert_param_patch("height", "22 mm");
     state.copilot_stage_dry_run_patch("Raise height", "16 → 22 mm", patch, "OK", "SF +10%")?;
-    // Growing height tags the modified body with Modified + Added ghost highlight.
+    // Growing height tags the modified body in preview_ghost_bodies without mutating scene.bodies.
+    assert_eq!(state.scene.bodies, baseline_scene_bodies);
     assert!(
         state
-            .scene
-            .bodies
+            .copilot
+            .preview_ghost_bodies
             .values()
             .any(|b| b.diff_tag == DiffTag::Modified && b.diff_highlight == DiffHighlight::Added)
     );
@@ -294,6 +298,14 @@ fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(
 
     // Re-previewing refreshes hash + active_config_id and permits approval.
     state.copilot_repreview_pending_patch()?;
+    assert_eq!(state.scene.bodies, baseline_scene_bodies);
+    assert!(
+        state
+            .copilot
+            .preview_ghost_bodies
+            .values()
+            .any(|b| b.diff_tag == DiffTag::Modified && b.diff_highlight == DiffHighlight::Added)
+    );
     assert!(
         state
             .copilot
@@ -303,6 +315,7 @@ fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(
     );
     assert!(state.copilot_approve_pending_patch()?);
     assert!(state.copilot.pending_patch.is_none());
+    assert!(state.copilot.preview_ghost_bodies.is_empty());
     assert!(
         state
             .scene
@@ -313,14 +326,7 @@ fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(
     Ok(())
 }
 
-#[test]
-fn staging_added_body_patch_creates_ghost_preview_and_discard_cleans_up() -> Result<(), AppError> {
-    let mut state = StudioState::default();
-    let _ = state.evaluate_and_sync_scene()?;
-    let baseline_count = state.scene.bodies.len();
-    assert!(baseline_count >= 1);
-
-    let ghost_bid = BodyId(99);
+fn added_boss_body_patch(state: &mut StudioState, ghost_bid: BodyId) -> CstPatch {
     let fid = state.next_feature_id();
     let mut params = BTreeMap::new();
     params.insert("plane".to_owned(), "xy".to_owned());
@@ -332,7 +338,7 @@ fn staging_added_body_patch_creates_ghost_preview_and_discard_cleans_up() -> Res
     let mut decl = FeatureDecl::new(fid, "extrude", "Boss Extrude").with_params(params);
     decl.body = Some(ghost_bid);
 
-    let patch = CstPatch {
+    CstPatch {
         ops: vec![
             PatchOp::UpsertBody {
                 id: ghost_bid,
@@ -343,7 +349,19 @@ fn staging_added_body_patch_creates_ghost_preview_and_discard_cleans_up() -> Res
                 feature: Box::new(decl),
             },
         ],
-    };
+    }
+}
+
+#[test]
+fn staging_added_body_patch_creates_ghost_preview_and_discard_cleans_up() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let baseline_scene_bodies = state.scene.bodies.clone();
+    let baseline_count = state.scene.bodies.len();
+    assert!(baseline_count >= 1);
+
+    let ghost_bid = BodyId(99);
+    let patch = added_boss_body_patch(&mut state, ghost_bid);
 
     state.copilot_stage_dry_run_patch(
         "Add boss body",
@@ -353,17 +371,27 @@ fn staging_added_body_patch_creates_ghost_preview_and_discard_cleans_up() -> Res
         "SF +5%",
     )?;
 
-    let ghost = state.scene.bodies.get(&ghost_bid).ok_or_else(|| {
-        AppError::Render("expected temporary ghost preview body in scene".to_owned())
-    })?;
+    let ghost = state
+        .copilot
+        .preview_ghost_bodies
+        .get(&ghost_bid)
+        .ok_or_else(|| {
+            AppError::Render(
+                "expected temporary ghost preview body in preview_ghost_bodies".to_owned(),
+            )
+        })?;
     assert_eq!(ghost.diff_tag, DiffTag::Added);
     assert_eq!(ghost.diff_highlight, DiffHighlight::Added);
     assert!(ghost.local_aabb.is_some());
-    assert_eq!(state.scene.bodies.len(), baseline_count + 1);
+    assert_eq!(state.scene.bodies, baseline_scene_bodies);
+    assert!(!state.scene.bodies.contains_key(&ghost_bid));
+    assert_eq!(state.scene.bodies.len(), baseline_count);
 
     state.copilot_discard_pending_patch();
 
     assert!(state.copilot.pending_patch.is_none());
+    assert!(state.copilot.preview_ghost_bodies.is_empty());
+    assert_eq!(state.scene.bodies, baseline_scene_bodies);
     assert!(!state.scene.bodies.contains_key(&ghost_bid));
     assert_eq!(state.scene.bodies.len(), baseline_count);
     assert!(
@@ -373,5 +401,33 @@ fn staging_added_body_patch_creates_ghost_preview_and_discard_cleans_up() -> Res
             .values()
             .all(|b| b.diff_highlight == DiffHighlight::None && b.diff_tag == DiffTag::Unchanged)
     );
+    Ok(())
+}
+
+#[test]
+fn staged_ghost_body_leaves_mass_props_io_meshes_and_face_count_unchanged() -> Result<(), AppError>
+{
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    let mass_before = compute_scene_mass_props(&state.scene);
+    let meshes_before = scene_to_io_meshes(&state.scene);
+    let faces_before = count_scene_faces(&state.scene);
+
+    let ghost_bid = BodyId(99);
+    let patch = added_boss_body_patch(&mut state, ghost_bid);
+
+    state.copilot_stage_dry_run_patch(
+        "Add boss body",
+        "Create 20x20x12 mm boss body",
+        patch,
+        "DFM PASS",
+        "SF +5%",
+    )?;
+    assert!(state.copilot.preview_ghost_bodies.contains_key(&ghost_bid));
+
+    assert_eq!(compute_scene_mass_props(&state.scene), mass_before);
+    assert_eq!(scene_to_io_meshes(&state.scene), meshes_before);
+    assert_eq!(count_scene_faces(&state.scene), faces_before);
     Ok(())
 }

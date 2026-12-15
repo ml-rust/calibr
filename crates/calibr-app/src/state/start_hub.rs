@@ -571,7 +571,6 @@ impl StudioState {
     /// Creates a clean blank document configured for `mode` and dismisses the Start Hub.
     pub fn create_new_document_for_mode(&mut self, mode: WorkspaceMode) {
         self.copilot_discard_pending_patch();
-        crate::document::strip_preview_ghost_bodies(&mut self.scene);
         self.close_explode_panel();
         self.explode_steps.clear();
         self.assembly_joints.clear();
@@ -658,7 +657,6 @@ impl StudioState {
     /// Returns [`AppError`] if `sample_id` is unknown or CST parsing/evaluation fails.
     pub fn open_sample(&mut self, sample_id: &str) -> Result<(), AppError> {
         self.copilot_discard_pending_patch();
-        crate::document::strip_preview_ghost_bodies(&mut self.scene);
         self.close_explode_panel();
         self.explode_steps.clear();
         self.assembly_joints.clear();

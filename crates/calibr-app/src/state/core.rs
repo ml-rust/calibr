@@ -1067,6 +1067,7 @@ impl StudioState {
 
     /// Opens a fresh blank Part document tab and switches focus to it.
     pub fn new_document_tab(&mut self) -> usize {
+        self.copilot_discard_pending_patch();
         self.ensure_open_tabs_initialized();
         self.suspend_active_tab();
 
@@ -1178,6 +1179,7 @@ impl StudioState {
         if idx >= self.open_tabs.len() || idx == self.active_tab_idx {
             return false;
         }
+        self.copilot_discard_pending_patch();
         self.suspend_active_tab();
         let next_session = self
             .open_tabs

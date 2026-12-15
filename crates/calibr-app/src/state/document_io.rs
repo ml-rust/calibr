@@ -10,8 +10,7 @@ use super::palette::profile_outer_points_cst;
 use super::{BodyTreeRow, InspectorPanel, StudioState, shared_axp_tokio_rt};
 use crate::document::{
     CommandHistory, ImportedFileResult, count_scene_faces, default_material_for_index,
-    export_scene_with_eval_and_meshes, import_file_from_disk, is_preview_ghost_body,
-    strip_preview_ghost_bodies, tessellated_to_half_edge,
+    export_scene_with_eval_and_meshes, import_file_from_disk, tessellated_to_half_edge,
 };
 use crate::error::AppError;
 
@@ -22,7 +21,7 @@ impl StudioState {
             .scene
             .bodies
             .values()
-            .filter(|b| b.visible && !is_preview_ghost_body(&b.name))
+            .filter(|b| b.visible)
             .map(|b| b.mesh.welded_triangles.len())
             .sum();
         let face_count = count_scene_faces(&self.scene);
@@ -172,7 +171,6 @@ impl StudioState {
         res: ImportedFileResult,
     ) -> Result<(), AppError> {
         self.copilot_discard_pending_patch();
-        strip_preview_ghost_bodies(&mut self.scene);
         self.close_explode_panel();
         self.explode_steps.clear();
         self.kinematic_base_meshes.clear();
@@ -342,7 +340,6 @@ impl StudioState {
     ///
     /// Returns [`AppError::StdIo`] if writing to disk fails.
     pub fn save_document(&mut self, path: &Path) -> Result<usize, AppError> {
-        strip_preview_ghost_bodies(&mut self.scene);
         self.ensure_history_seeded();
         let src = self.history.doc.to_text();
         #[cfg(not(target_arch = "wasm32"))]
@@ -396,7 +393,6 @@ impl StudioState {
     /// Replaces the active `CstDocument` in `self.history` and evaluates it live when features exist.
     pub fn set_cst_document(&mut self, doc: CstDocument) {
         self.copilot_discard_pending_patch();
-        strip_preview_ghost_bodies(&mut self.scene);
         self.close_explode_panel();
         self.explode_steps.clear();
         self.baseline_doc = doc.clone();

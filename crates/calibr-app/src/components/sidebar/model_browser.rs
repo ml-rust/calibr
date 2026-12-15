@@ -190,7 +190,7 @@ fn collect_pending_patch_tree_badges(app: &StudioState) -> (DiffBadgeMap, DiffBa
         }
     }
 
-    for (bid, sbody) in &app.scene.bodies {
+    for (bid, sbody) in &app.copilot.preview_ghost_bodies {
         let badge = match (sbody.diff_highlight, sbody.diff_tag) {
             (DiffHighlight::Added, _) | (_, DiffTag::Added) => Some(("+", "ok")),
             (DiffHighlight::Removed, _) | (_, DiffTag::Removed) => Some(("−", "err")),

@@ -13,7 +13,7 @@ use calibr::ai::{
 use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::model::{BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::sketch::{Sketch2d, analyze_sketch};
-use calibr::view::{DiffHighlight, DiffTag};
+use calibr::view::{CadScene, DiffHighlight, DiffTag};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
     STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY, STATE_URI_SKETCH_DIAGNOSTICS,
@@ -25,9 +25,19 @@ use super::{CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, StudioStat
 use crate::document::{default_material_for_index, upsert_param_patch};
 use crate::error::AppError;
 
-/// Prefix applied to temporary B-Rep ghost preview bodies inserted into `CadScene::bodies`
-/// during staged `dry_run` patch previews so `clear_scene_diff_highlights` removes them cleanly.
-const GHOST_PREVIEW_BODY_NAME_PREFIX: &str = "[Preview] ";
+const DIFF_GEOM_EPS: f64 = 1e-4;
+
+fn modified_diff_highlight(vol_delta: f64, op_status: Option<DiffStatus>) -> DiffHighlight {
+    if vol_delta > DIFF_GEOM_EPS {
+        DiffHighlight::Added
+    } else if vol_delta < -DIFF_GEOM_EPS || op_status == Some(DiffStatus::Removed) {
+        DiffHighlight::Removed
+    } else if op_status == Some(DiffStatus::Added) {
+        DiffHighlight::Added
+    } else {
+        DiffHighlight::None
+    }
+}
 
 impl StudioState {
     /// Starts an in-process `calibr-axp` loopback server on `127.0.0.1:0` with a random per-session
@@ -134,16 +144,9 @@ impl StudioState {
         false
     }
 
-    /// Clears all translucent ghost-diff highlights, diff tags, and temporary B-Rep ghost preview
-    /// bodies across `self.scene.bodies`.
+    /// Clears all staged ghost-diff preview bodies without mutating `self.scene.bodies`.
     fn clear_scene_diff_highlights(&mut self) {
-        self.scene
-            .bodies
-            .retain(|_, body| !body.name.starts_with(GHOST_PREVIEW_BODY_NAME_PREFIX));
-        for body in self.scene.bodies.values_mut() {
-            body.diff_highlight = DiffHighlight::None;
-            body.diff_tag = DiffTag::Unchanged;
-        }
+        self.copilot.preview_ghost_bodies.clear();
     }
 
     /// Evaluates a cloned copy of `self.history.doc` with `patch` applied non-destructively,
@@ -158,14 +161,16 @@ impl StudioState {
                 && let Some(json) = unquote_cst_string(raw)
                 && let Ok(sk) = serde_json::from_str::<Sketch2d>(&json)
             {
-                sketches
-                    .entry(feat.name.clone())
-                    .or_insert_with(|| sk.clone());
                 if let Some(alias) = feat.params.get("name")
                     && let Some(clean_alias) = unquote_cst_string(alias)
                     && !clean_alias.is_empty()
                 {
+                    sketches
+                        .entry(feat.name.clone())
+                        .or_insert_with(|| sk.clone());
                     sketches.entry(clean_alias).or_insert(sk);
+                } else {
+                    sketches.entry(feat.name.clone()).or_insert(sk);
                 }
             }
         }
@@ -204,10 +209,11 @@ impl StudioState {
             for bid in &baseline_ids {
                 let Some(post_body) = post_eval.bodies.get(bid) else {
                     if !self.assembly_components.contains_key(bid)
-                        && let Some(body) = self.scene.bodies.get_mut(bid)
+                        && let Some(mut body) = self.scene.bodies.get(bid).cloned()
                     {
                         body.diff_tag = DiffTag::Removed;
                         body.diff_highlight = DiffHighlight::Removed;
+                        self.copilot.preview_ghost_bodies.insert(*bid, body);
                     }
                     continue;
                 };
@@ -221,49 +227,43 @@ impl StudioState {
                     .map(|b| b.mass.volume);
                 let vol_delta = diff_entry
                     .map(|bd| bd.volume_delta_mm3)
-                    .filter(|v| v.abs() > 1e-4)
+                    .filter(|v| v.abs() > DIFF_GEOM_EPS)
                     .or_else(|| baseline_vol.map(|v0| post_body.mass.volume - v0))
                     .unwrap_or_else(|| diff_entry.map_or(0.0, |bd| bd.volume_delta_mm3));
 
-                let geom_changed = vol_delta.abs() > 1e-4
+                let geom_changed = vol_delta.abs() > DIFF_GEOM_EPS
                     || diff_entry.is_some_and(|bd| {
                         bd.status != DiffStatus::Unchanged
-                            || bd.surface_area_delta_mm2.abs() > 1e-4
-                            || bd.centroid_shift_mm.iter().any(|c| c.abs() > 1e-4)
+                            || bd.surface_area_delta_mm2.abs() > DIFF_GEOM_EPS
+                            || bd.centroid_shift_mm.iter().any(|c| c.abs() > DIFF_GEOM_EPS)
                     });
                 let op_modified = op_status.is_some_and(|s| s != DiffStatus::Unchanged);
 
                 if (geom_changed || op_modified)
-                    && let Some(body) = self.scene.bodies.get_mut(bid)
+                    && let Some(mut body) = self.scene.bodies.get(bid).cloned()
                 {
                     body.diff_tag = DiffTag::Modified;
-                    body.diff_highlight = if vol_delta > 1e-4 {
-                        DiffHighlight::Added
-                    } else if vol_delta < -1e-4 || op_status == Some(DiffStatus::Removed) {
-                        DiffHighlight::Removed
-                    } else if op_status == Some(DiffStatus::Added) {
-                        DiffHighlight::Added
-                    } else {
-                        DiffHighlight::None
-                    };
+                    body.diff_highlight = modified_diff_highlight(vol_delta, op_status);
+                    self.copilot.preview_ghost_bodies.insert(*bid, body);
                 }
             }
 
-            // 2. Insert newly created post-patch bodies as temporary translucent teal ghost meshes.
+            // 2. Tessellate newly created post-patch bodies on a scratch scene as translucent ghost meshes.
             let mut ghost_idx = self.scene.bodies.len();
+            let mut scratch_scene = CadScene::new();
             for (&bid, body_state) in &post_eval.bodies {
                 if self.scene.bodies.contains_key(&bid) {
                     continue;
                 }
                 let mat = default_material_for_index(ghost_idx);
                 ghost_idx += 1;
-                let ghost_name = format!("{GHOST_PREVIEW_BODY_NAME_PREFIX}{}", body_state.name);
+                let ghost_name = body_state.name.clone();
                 let is_open_surface = body_state.open_shell.is_some();
                 let add_res = if is_open_surface
                     && let Some(solid_rec) =
                         body_state.solid.model.solids.get(body_state.solid.solid)
                 {
-                    self.scene.add_shell(
+                    scratch_scene.add_shell(
                         bid,
                         ghost_name,
                         &body_state.solid.model,
@@ -272,7 +272,7 @@ impl StudioState {
                         mat,
                     )
                 } else {
-                    self.scene.add_solid(
+                    scratch_scene.add_solid(
                         bid,
                         ghost_name,
                         &body_state.solid.model,
@@ -282,11 +282,12 @@ impl StudioState {
                     )
                 };
                 if add_res.is_ok()
-                    && let Some(sb) = self.scene.bodies.get_mut(&bid)
+                    && let Some(mut sb) = scratch_scene.bodies.remove(&bid)
                 {
                     sb.visible = true;
                     sb.diff_tag = DiffTag::Added;
                     sb.diff_highlight = DiffHighlight::Added;
+                    self.copilot.preview_ghost_bodies.insert(bid, sb);
                 }
             }
             return;
@@ -294,7 +295,10 @@ impl StudioState {
 
         // Fallback to op-based classification when dry-run evaluation cannot produce a B-Rep.
         for (bid, status) in body_statuses {
-            if let Some(body) = self.scene.bodies.get_mut(&bid) {
+            if status == DiffStatus::Unchanged {
+                continue;
+            }
+            if let Some(mut body) = self.scene.bodies.get(&bid).cloned() {
                 let vol_delta = diff_by_body.get(&bid).map_or(0.0, |bd| bd.volume_delta_mm3);
                 match status {
                     DiffStatus::Added => {
@@ -307,19 +311,11 @@ impl StudioState {
                     }
                     DiffStatus::Modified => {
                         body.diff_tag = DiffTag::Modified;
-                        body.diff_highlight = if vol_delta > 1e-4 {
-                            DiffHighlight::Added
-                        } else if vol_delta < -1e-4 {
-                            DiffHighlight::Removed
-                        } else {
-                            DiffHighlight::None
-                        };
+                        body.diff_highlight = modified_diff_highlight(vol_delta, None);
                     }
-                    DiffStatus::Unchanged => {
-                        body.diff_tag = DiffTag::Unchanged;
-                        body.diff_highlight = DiffHighlight::None;
-                    }
+                    DiffStatus::Unchanged => continue,
                 }
+                self.copilot.preview_ghost_bodies.insert(bid, body);
             }
         }
     }
@@ -441,6 +437,9 @@ impl StudioState {
                 traces_expanded: false,
                 turn_elapsed_ms: None,
             });
+            self.bump_scene_revision();
+        } else if !self.copilot.preview_ghost_bodies.is_empty() {
+            self.clear_scene_diff_highlights();
             self.bump_scene_revision();
         }
     }

@@ -88,6 +88,8 @@ fn install_shared_numr_wgpu_client(handle: &DeviceHandle) {
 pub struct ViewportSnapshot {
     /// Reference-counted 3D CAD scene graph, camera, shading mode, section planes, and highlights.
     pub scene: Arc<CadScene>,
+    /// Temporary ghost-diff preview bodies overlaid on top of `scene.bodies` during staged AI patch previews.
+    pub preview_bodies: BTreeMap<BodyId, SceneBody>,
     /// Pre-populated custom 2D viewport overlay primitives.
     pub overlay: OverlayScene,
     /// Active UI and viewport color theme.
@@ -255,6 +257,11 @@ impl ViewportSnapshot {
         };
         Self {
             scene: Arc::new(scene),
+            preview_bodies: if in_drawing_workspace {
+                BTreeMap::new()
+            } else {
+                state.copilot.preview_ghost_bodies.clone()
+            },
             overlay: if in_drawing_workspace {
                 OverlayScene::new()
             } else {
@@ -1601,9 +1608,23 @@ fn render_snapshot_rgba8_with_overlay_scaled_and_overrides(
         supersample: supersample.clamp(1, 2),
         dpi_scale: sanitize_scale(f64::from(dpi_scale)) as f32,
     };
-    let overridden_scene = live_overrides
-        .filter(|ov| ov.has_scene_overrides())
-        .map(|ov| ov.apply_to_scene(snap.scene.as_ref()));
+    let active_live_overrides = live_overrides.filter(|ov| ov.has_scene_overrides());
+    let apply_snap_previews = !snap.preview_bodies.is_empty()
+        && !live_overrides.is_some_and(|ov| ov.preview_bodies.is_some());
+    let overridden_scene = if active_live_overrides.is_some() || apply_snap_previews {
+        let mut scene = match active_live_overrides {
+            Some(ov) => ov.apply_to_scene(snap.scene.as_ref()),
+            None => (*snap.scene).clone(),
+        };
+        if apply_snap_previews {
+            for (bid, body) in &snap.preview_bodies {
+                scene.bodies.insert(*bid, body.clone());
+            }
+        }
+        Some(scene)
+    } else {
+        None
+    };
     let scene_ref = overridden_scene.as_ref().unwrap_or(snap.scene.as_ref());
     let frame = render_scene(scene_ref, Some(overlay), &config).ok()?;
     Some(frame.rgba)
@@ -1879,7 +1900,10 @@ impl CalibrViewportWidget {
         let mut measured_ms = None;
         if let Some((overlay, overlay_3d)) = gpu_overlay {
             let t0 = Instant::now();
-            let overrides = live_overrides.as_frame_overrides();
+            let mut overrides = live_overrides.as_frame_overrides();
+            if overrides.preview_bodies.is_none() && !snap.preview_bodies.is_empty() {
+                overrides.preview_bodies = Some(&snap.preview_bodies);
+            }
             target
                 .pipeline
                 .render_to_texture_view_with_overrides(

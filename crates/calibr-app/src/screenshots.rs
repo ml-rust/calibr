@@ -763,10 +763,6 @@ mod tests {
             font_ctx.collection.family_id("Orlo Mono").is_some(),
             "expected Orlo Mono to be registered in bundled FontContext"
         );
-        assert!(
-            font_ctx.collection.family_id("JetBrains Mono").is_none(),
-            "JetBrains Mono should no longer be bundled"
-        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

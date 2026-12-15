@@ -392,7 +392,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                 div {
                     class: "assistant-title-actions",
                     onmousedown: move |evt| evt.stop_propagation(),
-                    if !props.detached && has_docked_inspector {
+                    if !props.detached && has_docked_inspector && popup.docked_right && popup.width >= 480.0 {
                         button {
                             id: "assistant.back_to_properties",
                             class: "assistant-hdr-btn",

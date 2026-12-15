@@ -908,15 +908,10 @@ impl StudioState {
             setup.secondary_value = format!("{spacing:.1} mm");
         }
         if kind == ToolSetupKind::AssemblyMate {
-            setup.mate_dof_summary = if self.assembly_mates.is_empty() {
-                format!(
-                    "{} bodies · {} mates active",
-                    active_body_count,
-                    self.assembly_mates.len()
-                )
-            } else {
-                self.sketch_dof_label.clone()
-            };
+            setup.mate_dof_summary = format!(
+                "{active_body_count} bodies · {} mates",
+                self.assembly_mates.len()
+            );
         }
         self.active_part_collector = None;
         self.inspector = InspectorPanel::ToolSetup(Box::new(setup));

@@ -321,6 +321,7 @@ pub fn Viewport() -> Element {
         viewport_bounds,
         sim_support_callouts,
         is_dark_theme,
+        copilot_open,
     ) = {
         let app = state.read();
         let live_dims = match (
@@ -396,6 +397,7 @@ pub fn Viewport() -> Element {
             app.viewport_size,
             sup_callouts,
             app.theme == ThemeMode::Dark,
+            app.copilot.open,
         )
     };
 
@@ -2491,8 +2493,8 @@ pub fn Viewport() -> Element {
             // Floating draggable, resizable, detachable Assistant popup overlay
             CopilotDrawer {}
 
-            // Toast notification pill
-            if let Some((is_err, msg)) = toast {
+            // Toast notification pill (hidden while the Assistant drawer is open to avoid overlap)
+            if !copilot_open && let Some((is_err, msg)) = toast {
                 div {
                     class: match (is_err, toast_raised) {
                         (true, true) => "toast-pill is-error toast-raised",

@@ -606,7 +606,7 @@ pub(super) fn render_assembly_interference(
         GridColumnSpec {
             key: "kind".to_owned(),
             title: "Type".to_owned(),
-            width_px: 64.0,
+            width_px: 88.0,
             editable: false,
             numeric: false,
         },
@@ -620,7 +620,7 @@ pub(super) fn render_assembly_interference(
         GridColumnSpec {
             key: "metric".to_owned(),
             title: "Metric".to_owned(),
-            width_px: 68.0,
+            width_px: 76.0,
             editable: false,
             numeric: true,
         },

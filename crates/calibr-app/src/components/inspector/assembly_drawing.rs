@@ -262,6 +262,7 @@ pub(super) fn render_exploded_view(
             {flat_section_head("Exploded View")}
             div { class: "explode-actions",
                 button {
+                    id: "explode.auto",
                     class: "primary-btn explode-action-btn",
                     onclick: move |_| {
                         let mut app = state.write();
@@ -273,6 +274,7 @@ pub(super) fn render_exploded_view(
                     "Auto Explode"
                 }
                 button {
+                    id: "explode.collapse",
                     class: "secondary-btn explode-action-btn",
                     onclick: move |_| {
                         let mut app = state.write();

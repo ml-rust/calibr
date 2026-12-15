@@ -758,6 +758,112 @@ pub fn compute_ui_tree(
         });
     }
 
+    // 4d-bis. ExplodedView right-inspector controls (`explode.*`)
+    if in_workspace && !state.zen_mode && state.inspector == InspectorPanel::ExplodedView {
+        let insp_w = right_w;
+        let insp_x = (win_w - insp_w).max(0.0);
+        let insp_top = row1_h;
+        let half_w = ((insp_w - 29.0) * 0.5).max(48.0);
+        let full_w = (insp_w - 24.0).max(60.0);
+        elements.push(UiElementRect {
+            id: "explode.auto".to_owned(),
+            role: "button".to_owned(),
+            enabled: !state.scene.bodies.is_empty(),
+            visible: true,
+            rect_physical: resolve_rect(
+                "explode.auto",
+                insp_x + 12.0,
+                insp_top + 66.0,
+                half_w,
+                26.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "explode.collapse".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "explode.collapse",
+                insp_x + 17.0 + half_w,
+                insp_top + 66.0,
+                half_w,
+                26.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "explode.factor".to_owned(),
+            role: "slider".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "explode.factor",
+                insp_x + 12.0,
+                insp_top + 98.0,
+                full_w,
+                42.0,
+            ),
+        });
+    }
+
+    // 4d-ter. MotionSetup right-inspector playback controls (`motion.*`)
+    if in_workspace && !state.zen_mode && state.inspector == InspectorPanel::MotionSetup {
+        let insp_w = right_w;
+        let insp_x = (win_w - insp_w).max(0.0);
+        let insp_top = row1_h;
+        let full_w = (insp_w - 24.0).max(60.0);
+        let has_result = state.motion.result.is_some();
+        let has_steps = state
+            .motion
+            .result
+            .as_ref()
+            .is_some_and(|r| r.steps.len() > 1);
+        let card_y = if state.motion.joints.is_empty() {
+            insp_top + 280.0
+        } else {
+            insp_top + 480.0
+        };
+        elements.push(UiElementRect {
+            id: "motion.timeline".to_owned(),
+            role: "slider".to_owned(),
+            enabled: has_result && has_steps,
+            visible: has_result,
+            rect_physical: resolve_rect(
+                "motion.timeline",
+                insp_x + 12.0,
+                card_y + 24.0,
+                full_w,
+                42.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "motion.reset".to_owned(),
+            role: "button".to_owned(),
+            enabled: has_result,
+            visible: has_result,
+            rect_physical: resolve_rect(
+                "motion.reset",
+                insp_x + 12.0 + full_w - 134.0,
+                card_y + 72.0,
+                64.0,
+                26.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "motion.play".to_owned(),
+            role: "button".to_owned(),
+            enabled: has_result,
+            visible: has_result,
+            rect_physical: resolve_rect(
+                "motion.play",
+                insp_x + 12.0 + full_w - 64.0,
+                card_y + 72.0,
+                64.0,
+                26.0,
+            ),
+        });
+    }
+
     // 4e. Centered 2-Pane Material Library Modal (`sim.material.*`, `sim.mat.*`)
     if in_workspace && state.material_library_modal.open {
         let modal_w = 680.0_f32.min((win_w * 0.92).max(320.0));
@@ -1237,6 +1343,40 @@ mod tests {
                     .iter()
                     .any(|e| e.id == id && e.visible && e.enabled),
                 "expected Material Library modal element '{id}' in compute_ui_tree"
+            );
+        }
+
+        state.material_library_modal.open = false;
+        assert!(
+            state.open_sample("mounting-bracket").is_ok(),
+            "mounting-bracket sample must load in compute_ui_tree test"
+        );
+        state.set_workspace(WorkspaceMode::Assembly);
+        state.open_explode_panel();
+        let explode_tree = compute_ui_tree(&state, (0, 0), (1280, 720), 2.0);
+        for id in ["explode.auto", "explode.collapse", "explode.factor"] {
+            assert!(
+                explode_tree
+                    .elements
+                    .iter()
+                    .any(|e| e.id == id && e.visible && e.enabled),
+                "expected ExplodedView element '{id}' in compute_ui_tree"
+            );
+        }
+
+        state.set_workspace(WorkspaceMode::Motion);
+        assert!(
+            state.run_motion_simulation().is_ok(),
+            "motion simulation must succeed in compute_ui_tree test"
+        );
+        let motion_tree = compute_ui_tree(&state, (0, 0), (1280, 720), 2.0);
+        for id in ["motion.timeline", "motion.reset", "motion.play"] {
+            assert!(
+                motion_tree
+                    .elements
+                    .iter()
+                    .any(|e| e.id == id && e.visible && e.enabled),
+                "expected MotionSetup element '{id}' in compute_ui_tree"
             );
         }
     }

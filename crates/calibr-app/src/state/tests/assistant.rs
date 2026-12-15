@@ -459,9 +459,16 @@ fn assistant_optimize_cantilever_benchmark_discard_approve_and_undo() -> Result<
         max_mass_g: None,
         target_param: Some("height".to_owned()),
         max_iters: Some(10),
+        material: None,
+        load_newtons: None,
+        fixed_set: None,
+        load_set: None,
+        target_edge_mm: None,
     })?;
     assert!(opt_res.ok);
     assert_eq!(opt_res.data["converged"].as_bool(), Some(true));
+    assert_eq!(opt_res.data["status"].as_str(), Some("converged"));
+    assert_eq!(opt_res.data["dry_run"].as_bool(), Some(true));
     let before_fos = opt_res.data["before"]["min_fos"]
         .as_f64()
         .ok_or_else(|| AppError::Render("missing before.min_fos".to_owned()))?;
@@ -520,6 +527,11 @@ fn assistant_optimize_cantilever_benchmark_discard_approve_and_undo() -> Result<
         max_mass_g: None,
         target_param: Some("height".to_owned()),
         max_iters: Some(10),
+        material: None,
+        load_newtons: None,
+        fixed_set: None,
+        load_set: None,
+        target_edge_mm: None,
     })?;
     assert_eq!(opt_res2.data["converged"].as_bool(), Some(true));
     assert!(state.copilot.pending_patch.is_some());

@@ -12,7 +12,9 @@ use calibr::view::FeaPlotMode;
 use calibr_axp::ActorKind;
 use serde_json::{Value, json};
 
-use super::super::{InspectorPanel, SimBodyMaterial, SimStudyKind, StudioState, WorkspaceMode};
+use super::super::{
+    InspectorPanel, OptimizeSimOverrides, SimBodyMaterial, SimStudyKind, StudioState, WorkspaceMode,
+};
 use super::helpers::{parse_ergo_posture, parse_render_quality_preset};
 use crate::document::build_hlr_drawing_sheet_from_eval;
 use crate::error::AppError;
@@ -1486,6 +1488,7 @@ impl StudioState {
         max_mass_g: Option<f64>,
         target_param: Option<&str>,
         max_iters: Option<usize>,
+        overrides: OptimizeSimOverrides,
     ) -> Result<(String, Value), AppError> {
         let resolved_min_fos = if min_fos.is_none() && max_disp_mm.is_none() && max_mass_g.is_none()
         {
@@ -1509,11 +1512,19 @@ impl StudioState {
                 .clamp(MIN_OPTIMIZE_ITERATIONS, MAX_OPTIMIZE_ITERATIONS),
         };
         let run = self
-            .copilot_run_design_optimize(goal)
+            .copilot_run_design_optimize_with_overrides(goal, &overrides)
             .map_err(AppError::Render)?;
+        let status = if run.outcome.already_satisfied {
+            "already_satisfied"
+        } else if run.outcome.converged {
+            "converged"
+        } else {
+            "max_iterations_reached"
+        };
         Ok((
             run.message.clone(),
             json!({
+                "status": status,
                 "converged": run.outcome.converged,
                 "already_satisfied": run.outcome.already_satisfied,
                 "iterations": run.outcome.iterations,
@@ -1523,9 +1534,12 @@ impl StudioState {
                 "param_unit": run.outcome.param_unit,
                 "before": run.outcome.before,
                 "after": run.outcome.after,
+                "patch": run.outcome.patch,
+                "history": run.outcome.history,
                 "patch_staged": run.patch_staged,
                 "has_pending_patch": self.copilot.pending_patch.is_some(),
                 "goal_summary": run.goal_summary,
+                "dry_run": true,
             }),
         ))
     }

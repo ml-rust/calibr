@@ -26,6 +26,21 @@ pub struct OptimizeRunSummary {
     pub patch_staged: bool,
 }
 
+/// Optional temporary simulation overrides passed into closed-loop design optimization.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OptimizeSimOverrides {
+    /// Optional material preset slug or alias overriding the study material during optimization.
+    pub material: Option<String>,
+    /// Optional scalar load force magnitude in Newtons (negative acts along `-Z`).
+    pub load_newtons: Option<f64>,
+    /// Optional fixed support face set label (for example `"X-min"` or `"x_min"`).
+    pub fixed_set: Option<String>,
+    /// Optional loaded face set label (for example `"X-max"` or `"x_max"`).
+    pub load_set: Option<String>,
+    /// Optional target tetrahedral element edge length in millimeters (`> 0`).
+    pub target_edge_mm: Option<f64>,
+}
+
 fn format_optimize_message(outcome: &OptimizeOutcome, goal_summary: &str) -> String {
     let mut msg = String::new();
     if outcome.already_satisfied {
@@ -99,6 +114,21 @@ impl StudioState {
         &mut self,
         goal: OptimizeGoal,
     ) -> Result<OptimizeRunSummary, String> {
+        self.copilot_run_design_optimize_with_overrides(goal, &OptimizeSimOverrides::default())
+    }
+
+    /// Runs closed-loop CAD + FP64 FEA optimization with temporary material, BC, load,
+    /// and mesh size overrides without mutating [`Self::sim_setup`] or `history.doc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when `goal` or overrides are invalid, no solid geometry/design
+    /// variable can be resolved, or CAD/FEA evaluation fails.
+    pub fn copilot_run_design_optimize_with_overrides(
+        &mut self,
+        goal: OptimizeGoal,
+        overrides: &OptimizeSimOverrides,
+    ) -> Result<OptimizeRunSummary, String> {
         goal.validate()?;
         self.ensure_history_seeded();
         if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
@@ -126,11 +156,52 @@ impl StudioState {
         let dy = (bmax[1] - bmin[1]).abs().max(1.0);
         let dz = (bmax[2] - bmin[2]).abs().max(1.0);
         let max_ext = dx.max(dy).max(dz);
-        let target_edge_mm = if max_ext.is_finite() {
-            (max_ext / 4.0).clamp(4.0, 20.0)
-        } else {
-            10.0
+        let target_edge_mm = match overrides.target_edge_mm {
+            Some(v) => {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!(
+                        "target_edge_mm must be finite and positive, got {v}"
+                    ));
+                }
+                v
+            }
+            None => {
+                if max_ext.is_finite() {
+                    (max_ext / 4.0).clamp(4.0, 20.0)
+                } else {
+                    10.0
+                }
+            }
         };
+
+        let mut legacy_overridden = false;
+        if let Some(ref fs) = overrides.fixed_set {
+            let trimmed = fs.trim();
+            if !trimmed.is_empty() {
+                setup.fixed_set = trimmed.to_owned();
+                legacy_overridden = true;
+            }
+        }
+        if let Some(ref ls) = overrides.load_set {
+            let trimmed = ls.trim();
+            if !trimmed.is_empty() {
+                setup.load_set = trimmed.to_owned();
+                legacy_overridden = true;
+            }
+        }
+        if let Some(f) = overrides.load_newtons {
+            if !f.is_finite() {
+                return Err(format!("load_newtons must be finite, got {f}"));
+            }
+            let fz = if f < 0.0 { f } else { -f };
+            setup.load_kind = SimLoadKind::DistributedForce;
+            setup.load_force_n = [0.0, 0.0, fz];
+            setup.load_direction = SimLoadDirection::GlobalNegZ;
+            legacy_overridden = true;
+        }
+        if legacy_overridden {
+            setup.sync_legacy_to_items();
+        }
 
         let (default_fixed, default_load) = if dx >= dy && dx >= dz {
             ("X-min", "X-max")
@@ -154,6 +225,22 @@ impl StudioState {
         }
 
         let target_bid = self.active_body_id();
+        if let Some(ref raw_mat) = overrides.material {
+            let trimmed = raw_mat.trim();
+            if !trimmed.is_empty() {
+                let canonical = calibr_axp::resolve_solid_material_alias(trimmed);
+                let applied =
+                    setup.apply_matlr_preset_for_body(Some(target_bid), Some(target_bid), trimmed)
+                        || setup.apply_matlr_preset_for_body(
+                            Some(target_bid),
+                            Some(target_bid),
+                            &canonical,
+                        );
+                if !applied {
+                    return Err(format!("unknown material preset `{trimmed}`"));
+                }
+            }
+        }
         let body_mat = setup.effective_material_for_body(target_bid);
         let material = body_mat.to_isotropic_material();
         let yield_strength_mpa = body_mat.yield_strength_mpa.max(1.0);
@@ -206,6 +293,7 @@ impl StudioState {
                 eval_config,
                 config_id,
                 fea_config: fea_cfg,
+                cancel: None,
             },
         )?;
 

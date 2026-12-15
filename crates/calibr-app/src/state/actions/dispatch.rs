@@ -1926,12 +1926,24 @@ impl StudioState {
                 max_mass_g,
                 target_param,
                 max_iters,
+                material,
+                load_newtons,
+                fixed_set,
+                load_set,
+                target_edge_mm,
             } => self.action_assistant_optimize_design(
                 *min_fos,
                 *max_disp_mm,
                 *max_mass_g,
                 target_param.as_deref(),
                 *max_iters,
+                super::super::OptimizeSimOverrides {
+                    material: material.clone(),
+                    load_newtons: *load_newtons,
+                    fixed_set: fixed_set.clone(),
+                    load_set: load_set.clone(),
+                    target_edge_mm: *target_edge_mm,
+                },
             )?,
         };
 

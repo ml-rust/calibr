@@ -2729,26 +2729,26 @@ fn build_inline_review_snapshot(
             is_delta: false,
         });
     }
-    let dfm = pending.dfm_delta.trim();
+    let dfm = pending.dfm_delta.trim().replace("->", "\u{2192}");
     if !dfm.is_empty() {
         acc.rows.push(ReviewDiffRow {
             label: "DFM".to_owned(),
-            value: dfm.to_owned(),
+            value: dfm,
             is_delta: false,
         });
     }
-    let sf = pending.sf_delta.trim();
-    if !sf.is_empty() {
+    let sf = pending.sf_delta.trim().replace("->", "\u{2192}");
+    if !sf.is_empty() && pending.fea_comparison.is_none() {
         acc.rows.push(ReviewDiffRow {
             label: "Safety SF".to_owned(),
-            value: sf.to_owned(),
-            is_delta: sf.contains('→') || sf.contains("->"),
+            value: sf.clone(),
+            is_delta: sf.contains('\u{2192}'),
         });
     }
 
-    let title_trimmed = pending.title.trim();
+    let title_trimmed = pending.title.trim().replace("->", "\u{2192}");
     let target_label = if acc.target_labels.is_empty() {
-        title_trimmed.to_owned()
+        title_trimmed
     } else {
         let joined = acc.target_labels.join(", ");
         if title_trimmed.is_empty() || title_trimmed.eq_ignore_ascii_case("Review proposed change")
@@ -2759,17 +2759,17 @@ fn build_inline_review_snapshot(
             .iter()
             .any(|label| title_trimmed.contains(label.as_str()))
         {
-            title_trimmed.to_owned()
+            title_trimmed
         } else {
             format!("{joined} · {title_trimmed}")
         }
     };
 
-    let summary_trimmed = pending.summary.trim();
+    let summary_trimmed = pending.summary.trim().replace("->", "\u{2192}");
     let summary = if summary_trimmed.is_empty() || summary_trimmed == target_label {
         String::new()
     } else {
-        summary_trimmed.to_owned()
+        summary_trimmed
     };
 
     let geometry_legend = if acc.touches_material {

@@ -448,7 +448,7 @@ fn inline_review_snapshot_includes_before_after_fea_comparison() -> Result<(), A
     let mut state = StudioState::default();
     let _ = state.evaluate_and_sync_scene()?;
     let pending = CopilotPendingPatch {
-        title: "Optimize height".to_owned(),
+        title: "Optimize height: 10.00 -> 24.00 mm".to_owned(),
         summary: "Min FOS >= 2.50 met in 4 FEA eval(s)".to_owned(),
         patch: upsert_param_patch("height", "24 mm"),
         volume_delta_mm3: 1000.0,
@@ -480,6 +480,12 @@ fn inline_review_snapshot_includes_before_after_fea_comparison() -> Result<(), A
     };
 
     let snap = build_inline_review_snapshot(&state, &pending);
+    assert!(!snap.target_label.contains("->"));
+    assert!(snap.target_label.contains('\u{2192}'));
+    assert!(
+        !snap.rows.iter().any(|r| r.label == "Safety SF"),
+        "Safety SF row must be omitted when Before / After FEA table is present"
+    );
     let fea_cmp = snap
         .fea_comparison
         .ok_or_else(|| AppError::Render("expected inline fea_comparison".to_owned()))?;

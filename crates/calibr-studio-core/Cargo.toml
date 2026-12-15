@@ -11,12 +11,15 @@ publish = false
 [dependencies]
 cadr = { workspace = true, default-features = false }
 calibr-ai = { workspace = true }
+calibr-draw = { workspace = true }
 calibr-features = { workspace = true, default-features = false }
 calibr-io = { workspace = true }
 calibr-model = { workspace = true }
+calibr-sim = { workspace = true, default-features = false }
 calibr-sketch = { workspace = true, default-features = false }
 calibr-step = { workspace = true }
 calibr-view = { workspace = true }
+numr = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

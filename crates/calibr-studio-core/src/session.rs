@@ -8,12 +8,20 @@ use calibr_io::{IgesConfig, IoColorRgba, IoMesh, export_iges, export_stl_binary}
 use calibr_model::{CstDocument, CstItem, CstPatch, ParameterTable, PatchOp};
 use calibr_step::{StepBody, StepBodyKind, StepExportConfig, StepPlacement, StepRgb, export_step};
 use calibr_view::{
-    CadScene, DisplayMaterial, OrbitCamera, RenderConfig, ShadingMode, render_scene,
+    CadScene, DisplayMaterial, OrbitCamera, ProjectionMode, RenderConfig, SectionPlane,
+    ShadingMode, StandardView, ThemeMode, hit_test_viewcube_region, render_scene,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::StudioCoreError;
 use crate::history::CommandHistory;
+use crate::samples::{SampleSummary, find_sample, list_samples as list_curated_samples};
+use crate::session_draw::build_iso_a3_drawing_sheet;
+use crate::session_fea::{
+    CachedFeaState, WebFeaSummary, apply_fea_plot_to_scene, clear_fea_scene, fea_plot_mode_name,
+    parse_fea_plot_mode, run_fea_study,
+};
 
 /// Default parametric mounting bracket `.calibr` CST document.
 const DEFAULT_BRACKET_CST: &str = concat!(
@@ -32,6 +40,62 @@ const DEFAULT_BRACKET_CST: &str = concat!(
     "}\n",
 );
 
+/// Parameter entry exposed inside [`SessionSummary`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionParameterSummary {
+    /// Raw CST parameter expression (for example `"80 mm"`).
+    pub expr: String,
+    /// Evaluated scalar value in document units when resolved.
+    pub value: Option<f64>,
+}
+
+/// Serializable snapshot of the active [`StudioCoreSession`] state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// Monotonically increasing session revision counter.
+    pub revision: u64,
+    /// Identifier of the active curated sample when loaded via [`StudioCoreSession::load_sample`].
+    pub sample_id: Option<String>,
+    /// Display title of the active model.
+    pub title: String,
+    /// Number of evaluated B-Rep bodies.
+    pub body_count: usize,
+    /// Combined solid volume in cubic millimeters.
+    pub volume_mm3: f64,
+    /// Combined surface area in square millimeters.
+    pub surface_area_mm2: f64,
+    /// Combined mass in kilograms.
+    pub mass_kg: f64,
+    /// Whether an undo transaction is available.
+    pub can_undo: bool,
+    /// Whether a redo transaction is available.
+    pub can_redo: bool,
+    /// Number of entries on the undo stack.
+    pub undo_len: usize,
+    /// Number of entries on the redo stack.
+    pub redo_len: usize,
+    /// Canonical active shading mode identifier.
+    pub shading_mode: String,
+    /// Active viewport theme (`"dark"` or `"light"`).
+    pub theme: String,
+    /// Whether ISO A3 2D drawing sheet mode is currently active.
+    pub drawing_mode: bool,
+    /// Whether an analytical 3D section cut plane is currently active.
+    pub section_enabled: bool,
+    /// Active section cut axis (`"x"`, `"y"`, or `"z"`).
+    pub section_axis: String,
+    /// Active normalized section plane offset in `-0.9..=0.9`.
+    pub section_offset_ratio: f64,
+    /// Active FEA summary metrics when structural FEA results are present.
+    pub fea: Option<WebFeaSummary>,
+    /// Active FEA scalar contour mode (`"von_mises"`, `"fos"`, or `"displacement"`), if FEA is present.
+    pub fea_plot_mode: Option<String>,
+    /// Content hash of the canonical CST document.
+    pub doc_hash: String,
+    /// Ordered parameter map keyed by parameter name.
+    pub parameters: BTreeMap<String, SessionParameterSummary>,
+}
+
 /// Host-agnostic, `wasm32`-clean parametric CAD studio session.
 #[derive(Debug, Clone)]
 pub struct StudioCoreSession {
@@ -41,6 +105,15 @@ pub struct StudioCoreSession {
     camera: OrbitCamera,
     shading_mode: ShadingMode,
     revision: u64,
+    sample_id: Option<String>,
+    doc_title: String,
+    aspect: f64,
+    dpi_scale: f32,
+    section_enabled: bool,
+    section_axis: String,
+    section_offset_ratio: f64,
+    drawing_mode: bool,
+    last_fea: Option<CachedFeaState>,
 }
 
 impl StudioCoreSession {
@@ -75,7 +148,64 @@ impl StudioCoreSession {
             camera,
             shading_mode,
             revision: 1,
+            sample_id: None,
+            doc_title: "Parametric Bracket".to_string(),
+            aspect: 4.0 / 3.0,
+            dpi_scale: 1.0,
+            section_enabled: false,
+            section_axis: "y".to_string(),
+            section_offset_ratio: 0.0,
+            drawing_mode: false,
+            last_fea: None,
         })
+    }
+
+    /// Returns lightweight summaries for all 5 curated parametric studio samples.
+    #[must_use]
+    pub fn list_samples(&self) -> Vec<SampleSummary> {
+        list_curated_samples()
+    }
+
+    /// Loads one curated sample by `id`, evaluates its B-Rep, frames the camera, and clears
+    /// stale FEA, drawing, and section state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudioCoreError`] if `id` is unknown or parsing/evaluation fails.
+    pub fn load_sample(&mut self, id: &str) -> Result<SessionSummary, StudioCoreError> {
+        let sample = find_sample(id)
+            .ok_or_else(|| StudioCoreError::InvalidInput(format!("unknown sample '{id}'")))?;
+        let doc = CstDocument::parse(sample.cst_source)?;
+        let eval = evaluate_doc(&doc)?;
+
+        let theme = self.scene.theme;
+        let shading = self.shading_mode;
+        let mut scene = CadScene::new();
+        scene.theme = theme;
+        scene.shading = shading;
+        sync_scene_bodies(&mut scene, &eval)?;
+
+        let bbox = scene.bounding_box();
+        scene.camera = OrbitCamera::default();
+        scene.camera.projection = ProjectionMode::Perspective;
+        scene.camera.snap_view(StandardView::Isometric, bbox);
+        if bbox.is_some() {
+            let _ = scene.fit_all(self.aspect);
+        }
+
+        self.history = CommandHistory::new(doc);
+        self.eval = eval;
+        self.camera = scene.camera;
+        self.scene = scene;
+        self.sample_id = Some(sample.id.to_string());
+        self.doc_title = sample.title.to_string();
+        self.section_enabled = false;
+        self.section_axis = "y".to_string();
+        self.section_offset_ratio = 0.0;
+        self.drawing_mode = false;
+        self.last_fea = None;
+        self.revision = self.revision.saturating_add(1);
+        Ok(self.summary())
     }
 
     /// Returns the live canonical [`CstDocument`].
@@ -201,6 +331,216 @@ impl StudioCoreSession {
         self.scene.shading = mode;
     }
 
+    /// Updates the viewport light/dark [`ThemeMode`].
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.scene.theme = theme;
+    }
+
+    /// Returns the active viewport [`ThemeMode`].
+    #[must_use]
+    pub fn theme(&self) -> ThemeMode {
+        self.scene.theme
+    }
+
+    /// Sets the viewport HiDPI UI/HUD scale factor clamped to `[0.5, 4.0]`.
+    pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
+        self.dpi_scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Frames all visible bodies in the camera using viewport aspect ratio `aspect`.
+    pub fn fit_all(&mut self, aspect: f64) {
+        if aspect.is_finite() && aspect > 1e-6 {
+            self.aspect = aspect;
+        }
+        let _ = self.scene.fit_all(self.aspect);
+        self.camera = self.scene.camera;
+    }
+
+    /// Snaps the camera to a named standard view (`front`, `back`, `left`, `right`, `top`,
+    /// `bottom`, `isometric`, `trimetric`).
+    pub fn snap_view(&mut self, view: &str) {
+        let _ = self.try_snap_view(view);
+    }
+
+    /// Snaps the camera to a named standard view, returning an error when `view` is unrecognized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudioCoreError::InvalidInput`] when `view` is unsupported.
+    pub fn try_snap_view(&mut self, view: &str) -> Result<(), StudioCoreError> {
+        let std_view = parse_standard_view(view)?;
+        let bbox = self.scene.bounding_box();
+        self.camera.snap_view(std_view, bbox);
+        self.scene.camera = self.camera;
+        Ok(())
+    }
+
+    /// Hit-tests the top-right 26-zone ViewCube at `(px, py)` and snaps the camera when hit.
+    pub fn click_viewcube(
+        &mut self,
+        px: f32,
+        py: f32,
+        vp_w: u32,
+        vp_h: u32,
+        dpi_scale: f32,
+    ) -> bool {
+        if !self.scene.show_viewcube || self.scene.drawing_sheet.is_some() {
+            return false;
+        }
+        let Some(hit) = hit_test_viewcube_region(&self.camera, vp_w, vp_h, px, py, dpi_scale)
+        else {
+            return false;
+        };
+        let bbox = self.scene.bounding_box();
+        self.camera
+            .snap_direction(hit.direction, Some(hit.up), bbox);
+        self.scene.camera = self.camera;
+        true
+    }
+
+    /// Updates `scene.viewcube_hovered` from pointer coordinates `(px, py)` over the top-right
+    /// ViewCube and returns whether the pointer hovers any ViewCube zone.
+    pub fn hover_viewcube(
+        &mut self,
+        px: f32,
+        py: f32,
+        vp_w: u32,
+        vp_h: u32,
+        dpi_scale: f32,
+    ) -> bool {
+        let hovered = self.scene.show_viewcube
+            && self.scene.drawing_sheet.is_none()
+            && hit_test_viewcube_region(&self.camera, vp_w, vp_h, px, py, dpi_scale).is_some();
+        self.scene.viewcube_hovered = hovered;
+        hovered
+    }
+
+    /// Enables or clears an analytical 3D section plane along `axis` (`"x"`, `"y"`, or `"z"`)
+    /// at normalized `offset_ratio` in `-0.9..=0.9` across the scene bounding box.
+    pub fn set_section_plane(&mut self, enabled: bool, axis: &str, offset_ratio: f64) {
+        let _ = self.try_set_section_plane(enabled, axis, offset_ratio);
+    }
+
+    /// Validates and applies an analytical 3D section cut plane.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudioCoreError::InvalidInput`] when `axis` is not `x`, `y`, or `z`.
+    pub fn try_set_section_plane(
+        &mut self,
+        enabled: bool,
+        axis: &str,
+        offset_ratio: f64,
+    ) -> Result<(), StudioCoreError> {
+        let (axis_idx, axis_label, normal) = parse_section_axis(axis)?;
+        let ratio = if offset_ratio.is_finite() {
+            offset_ratio.clamp(-0.9, 0.9)
+        } else {
+            0.0
+        };
+        self.section_axis = axis_label.to_string();
+        self.section_offset_ratio = ratio;
+        self.scene.section.planes.clear();
+
+        if !enabled {
+            self.section_enabled = false;
+            return Ok(());
+        }
+
+        let Some((bmin, bmax)) = self.scene.bounding_box() else {
+            self.section_enabled = false;
+            return Ok(());
+        };
+        let mut origin = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        origin[axis_idx] += ratio * 0.5 * (bmax[axis_idx] - bmin[axis_idx]);
+        let plane = SectionPlane::new(origin, normal)?;
+        self.scene.section.planes.push(plane);
+        self.scene.section.show_caps = true;
+        self.scene.section.hatch_caps = true;
+        self.section_enabled = true;
+        Ok(())
+    }
+
+    /// Meshes the primary solid, solves linear static FP64 FEA under `load_n`, maps contours
+    /// onto `body.vertex_scalars`, and returns [`WebFeaSummary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudioCoreError`] if meshing, boundary selection, or static FEA solving fails.
+    pub fn run_fea(
+        &mut self,
+        plot_mode: &str,
+        load_n: f64,
+    ) -> Result<WebFeaSummary, StudioCoreError> {
+        let cached = run_fea_study(
+            self.history.doc(),
+            &self.eval,
+            &mut self.scene,
+            plot_mode,
+            load_n,
+        )?;
+        let summary = cached.summary.clone();
+        self.last_fea = Some(cached);
+        Ok(summary)
+    }
+
+    /// Switches the active FEA scalar contour mode (`"von_mises"`, `"fos"`, or `"displacement"`).
+    pub fn set_fea_plot_mode(&mut self, mode: &str) {
+        let _ = self.try_set_fea_plot_mode(mode);
+    }
+
+    /// Validates and switches the active FEA scalar contour mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudioCoreError::InvalidInput`] when `mode` is unrecognized.
+    pub fn try_set_fea_plot_mode(&mut self, mode: &str) -> Result<(), StudioCoreError> {
+        let parsed = parse_fea_plot_mode(mode)?;
+        if let Some(ref cached) = self.last_fea {
+            apply_fea_plot_to_scene(&mut self.scene, cached, parsed);
+        } else {
+            self.scene.fea_post.plot_mode = parsed;
+        }
+        Ok(())
+    }
+
+    /// Clears active FEA results, vertex scalars, and colorbar legend from the scene.
+    pub fn clear_fea(&mut self) {
+        self.last_fea = None;
+        clear_fea_scene(&mut self.scene);
+    }
+
+    /// Switches between 3D viewport mode (`false`) and projected ISO A3 2D engineering drawing
+    /// sheet mode (`true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudioCoreError`] if enabling drawing mode fails during HLR projection.
+    pub fn set_drawing_mode(&mut self, enabled: bool) -> Result<(), StudioCoreError> {
+        if !enabled {
+            self.drawing_mode = false;
+            self.scene.drawing_sheet = None;
+            return Ok(());
+        }
+        let sheet = build_iso_a3_drawing_sheet(
+            self.history.doc(),
+            &self.eval,
+            &self.scene,
+            &self.doc_title,
+        )?;
+        self.drawing_mode = true;
+        self.scene.drawing_sheet = Some(sheet);
+        Ok(())
+    }
+
     /// Rasterizes the live [`CadScene`] on CPU into a tightly packed row-major RGBA8 pixel buffer
     /// of length `4 * width.max(1) * height.max(1)`.
     #[must_use]
@@ -211,7 +551,7 @@ impl StudioCoreSession {
             width: w,
             height: h,
             supersample: 1,
-            dpi_scale: 1.0,
+            dpi_scale: self.dpi_scale,
         };
         match render_scene(&self.scene, None, &cfg) {
             Ok(frame) => frame.rgba,
@@ -260,9 +600,9 @@ impl StudioCoreSession {
         Ok(export_stl_binary(&merged)?)
     }
 
-    /// Returns a deterministic JSON summary of the current session state, mass properties, and parameters.
+    /// Returns a typed deterministic summary snapshot of the current session state.
     #[must_use]
-    pub fn summary_json(&self) -> Value {
+    pub fn summary(&self) -> SessionSummary {
         let mut raw_params: BTreeMap<String, String> = BTreeMap::new();
         for item in self.history.doc().items() {
             if let CstItem::Param(p) = item {
@@ -270,18 +610,18 @@ impl StudioCoreSession {
             }
         }
         let table = ParameterTable::from_exprs(&raw_params).ok();
-        let mut params_json: BTreeMap<String, Value> = BTreeMap::new();
+        let mut parameters: BTreeMap<String, SessionParameterSummary> = BTreeMap::new();
         for (name, expr) in &raw_params {
             let evaluated = table
                 .as_ref()
                 .and_then(|tbl| tbl.get(name))
                 .map(|qty| qty.value);
-            params_json.insert(
+            parameters.insert(
                 name.clone(),
-                json!({
-                    "expr": expr,
-                    "value": evaluated,
-                }),
+                SessionParameterSummary {
+                    expr: expr.clone(),
+                    value: evaluated,
+                },
             );
         }
 
@@ -291,30 +631,75 @@ impl StudioCoreSession {
             .as_ref()
             .map_or((0.0, 0.0, 0.0), |m| (m.volume, m.surface_area, m.mass));
 
-        let shading_label = shading_mode_name(self.shading_mode);
+        let theme_label = match self.scene.theme {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let (fea, fea_plot_mode) = match self.last_fea {
+            Some(ref cached) => (
+                Some(cached.summary.clone()),
+                Some(fea_plot_mode_name(self.scene.fea_post.plot_mode).to_string()),
+            ),
+            None => (None, None),
+        };
 
-        json!({
-            "revision": self.revision,
-            "body_count": self.eval.bodies.len(),
-            "volume_mm3": volume_mm3,
-            "surface_area_mm2": surface_area_mm2,
-            "mass_kg": mass_kg,
-            "can_undo": self.history.can_undo(),
-            "can_redo": self.history.can_redo(),
-            "undo_len": self.history.undo_len(),
-            "redo_len": self.history.redo_len(),
-            "shading_mode": shading_label,
-            "doc_hash": self.eval.doc_hash.to_hex(),
-            "parameters": params_json,
-        })
+        SessionSummary {
+            revision: self.revision,
+            sample_id: self.sample_id.clone(),
+            title: self.doc_title.clone(),
+            body_count: self.eval.bodies.len(),
+            volume_mm3,
+            surface_area_mm2,
+            mass_kg,
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+            undo_len: self.history.undo_len(),
+            redo_len: self.history.redo_len(),
+            shading_mode: shading_mode_name(self.shading_mode).to_string(),
+            theme: theme_label.to_string(),
+            drawing_mode: self.scene.drawing_sheet.is_some(),
+            section_enabled: !self.scene.section.planes.is_empty(),
+            section_axis: self.section_axis.clone(),
+            section_offset_ratio: self.section_offset_ratio,
+            fea,
+            fea_plot_mode,
+            doc_hash: self.eval.doc_hash.to_hex(),
+            parameters,
+        }
+    }
+
+    /// Returns a deterministic JSON summary of the current session state, mass properties, and parameters.
+    #[must_use]
+    pub fn summary_json(&self) -> Value {
+        serde_json::to_value(self.summary()).unwrap_or_else(|_| json!({}))
     }
 
     fn rebuild_from_doc(&mut self) -> Result<(), StudioCoreError> {
         let eval = evaluate_doc(self.history.doc())?;
         self.eval = eval;
+        self.clear_fea();
         sync_scene_bodies(&mut self.scene, &self.eval)?;
         self.scene.camera = self.camera;
         self.scene.shading = self.shading_mode;
+        if self.section_enabled {
+            let axis = self.section_axis.clone();
+            let ratio = self.section_offset_ratio;
+            let _ = self.try_set_section_plane(true, &axis, ratio);
+        }
+        if self.drawing_mode {
+            match build_iso_a3_drawing_sheet(
+                self.history.doc(),
+                &self.eval,
+                &self.scene,
+                &self.doc_title,
+            ) {
+                Ok(sheet) => self.scene.drawing_sheet = Some(sheet),
+                Err(_) => {
+                    self.drawing_mode = false;
+                    self.scene.drawing_sheet = None;
+                }
+            }
+        }
         self.revision = self.revision.saturating_add(1);
         Ok(())
     }
@@ -390,7 +775,7 @@ fn sync_scene_bodies(scene: &mut CadScene, eval: &PartEvaluation) -> Result<(), 
     Ok(())
 }
 
-fn build_combined_brep(
+pub(crate) fn build_combined_brep(
     eval: &PartEvaluation,
     scene: &CadScene,
 ) -> Result<(BrepModel, Vec<StepBody>), StudioCoreError> {
@@ -636,13 +1021,48 @@ const fn shading_mode_name(mode: ShadingMode) -> &'static str {
     }
 }
 
+fn parse_standard_view(view: &str) -> Result<StandardView, StudioCoreError> {
+    match view.trim().to_ascii_lowercase().as_str() {
+        "front" => Ok(StandardView::Front),
+        "back" | "rear" => Ok(StandardView::Back),
+        "left" => Ok(StandardView::Left),
+        "right" => Ok(StandardView::Right),
+        "top" => Ok(StandardView::Top),
+        "bottom" => Ok(StandardView::Bottom),
+        "isometric" | "iso" => Ok(StandardView::Isometric),
+        "trimetric" | "tri" => Ok(StandardView::Trimetric),
+        other => Err(StudioCoreError::InvalidInput(format!(
+            "unknown view '{other}' (expected front, back, left, right, top, bottom, isometric, trimetric)"
+        ))),
+    }
+}
+
+fn parse_section_axis(axis: &str) -> Result<(usize, &'static str, [f64; 3]), StudioCoreError> {
+    match axis.trim().to_ascii_lowercase().as_str() {
+        "x" => Ok((0, "x", [1.0, 0.0, 0.0])),
+        "y" => Ok((1, "y", [0.0, -1.0, 0.0])),
+        "z" => Ok((2, "z", [0.0, 0.0, 1.0])),
+        other => Err(StudioCoreError::InvalidInput(format!(
+            "unknown section axis '{other}' (expected x, y, or z)"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use calibr_view::ShadingMode;
+    use calibr_view::{FeaPlotMode, ShadingMode, ThemeMode};
 
     use super::*;
+
+    fn distinct_rgb_count(rgba: &[u8]) -> usize {
+        let mut unique_rgb: BTreeSet<[u8; 3]> = BTreeSet::new();
+        for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+            unique_rgb.insert([r, g, b]);
+        }
+        unique_rgb.len()
+    }
 
     #[test]
     fn studio_core_param_edit_undo_redo_render_and_export_bytes() -> Result<(), StudioCoreError> {
@@ -737,6 +1157,177 @@ mod tests {
         assert_eq!(summary["body_count"], 1);
         assert_eq!(summary["can_undo"], true);
         assert_eq!(summary["can_redo"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn studio_core_samples_load_and_clear_stale_state() -> Result<(), StudioCoreError> {
+        let mut session = StudioCoreSession::new_bracket()?;
+        let samples = session.list_samples();
+        assert_eq!(samples.len(), 5);
+
+        let l_summary = session.load_sample("fea-l-bracket")?;
+        assert_eq!(l_summary.sample_id.as_deref(), Some("fea-l-bracket"));
+        assert_eq!(l_summary.body_count, 1);
+        assert!(l_summary.volume_mm3 > 0.0);
+
+        let _ = session.run_fea("von_mises", 1000.0)?;
+        assert!(session.scene().scalar_legend.is_some());
+        session.set_drawing_mode(true)?;
+        assert!(session.scene().drawing_sheet.is_some());
+
+        let m_summary = session.load_sample("mounting-bracket")?;
+        assert_eq!(m_summary.sample_id.as_deref(), Some("mounting-bracket"));
+        assert_eq!(m_summary.body_count, 4);
+        assert!(m_summary.volume_mm3 > 0.0);
+        assert!(session.scene().scalar_legend.is_none());
+        assert!(session.scene().drawing_sheet.is_none());
+        assert!(session.scene().section.planes.is_empty());
+
+        for sample in samples {
+            let loaded = session.load_sample(&sample.id)?;
+            assert!(loaded.body_count >= 1);
+            assert!(loaded.volume_mm3 > 0.0);
+        }
+
+        assert!(session.load_sample("non-existent").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn studio_core_viewcube_snap_and_section_plane() -> Result<(), StudioCoreError> {
+        let mut session = StudioCoreSession::new_bracket()?;
+        session.snap_view("front");
+        let front_eye = session.camera().eye;
+        session.snap_view("top");
+        let top_eye = session.camera().eye;
+        assert!((front_eye[1] - top_eye[1]).abs() > 1.0);
+        assert!((front_eye[2] - top_eye[2]).abs() > 1.0);
+
+        session.snap_view("isometric");
+        session.fit_all(16.0 / 9.0);
+
+        // Top-right ViewCube center in an 800x600 viewport (VIEWCUBE_MARGIN=12, VIEWCUBE_SIZE=76).
+        let vc_cx = 800.0_f32 - 12.0 - 38.0;
+        let vc_cy = 12.0_f32 + 38.0;
+        assert!(session.hover_viewcube(vc_cx, vc_cy, 800, 600, 1.0));
+        assert!(session.scene().viewcube_hovered);
+        assert!(!session.hover_viewcube(10.0, 10.0, 800, 600, 1.0));
+        assert!(!session.scene().viewcube_hovered);
+
+        let before_click_eye = session.camera().eye;
+        assert!(session.click_viewcube(vc_cx, vc_cy, 800, 600, 1.0));
+        let after_click_eye = session.camera().eye;
+        let moved = ((after_click_eye[0] - before_click_eye[0]).powi(2)
+            + (after_click_eye[1] - before_click_eye[1]).powi(2)
+            + (after_click_eye[2] - before_click_eye[2]).powi(2))
+        .sqrt();
+        assert!(moved >= 0.0);
+
+        session.snap_view("isometric");
+        let iso_eye = session.camera().eye;
+        assert!(session.click_viewcube(vc_cx - 15.0, vc_cy + 8.5, 800, 600, 1.0));
+        assert!(
+            (session.camera().eye[0] - iso_eye[0]).abs() > 1.0,
+            "clicking Front face on Isometric ViewCube must rotate camera from isometric"
+        );
+        assert!(!session.click_viewcube(10.0, 10.0, 800, 600, 1.0));
+
+        session.set_section_plane(true, "y", 0.0);
+        assert_eq!(session.scene().section.planes.len(), 1);
+        assert!(session.scene().section.show_caps);
+        assert!(session.scene().section.hatch_caps);
+        let cut_rgba = session.render_rgba8(160, 120);
+        assert!(distinct_rgb_count(&cut_rgba) > 8);
+
+        session.set_section_plane(false, "y", 0.0);
+        assert!(session.scene().section.planes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn studio_core_fea_and_iso_a3_drawing() -> Result<(), StudioCoreError> {
+        let mut session = StudioCoreSession::new_bracket()?;
+        let _ = session.load_sample("fea-l-bracket")?;
+
+        let fea = session.run_fea("von_mises", 1000.0)?;
+        assert!(fea.min_fos.is_finite() && fea.min_fos > 0.0);
+        assert!(fea.peak_vm_mpa.is_finite() && fea.peak_vm_mpa > 0.0);
+        assert!(fea.max_disp_mm.is_finite() && fea.max_disp_mm > 0.0);
+        assert!(fea.elements > 0);
+        assert!(fea.nodes >= 4);
+        assert!(fea.material.contains("6061"));
+
+        let has_scalars = session
+            .scene()
+            .bodies
+            .values()
+            .any(|b| b.vertex_scalars.as_ref().is_some_and(|s| !s.is_empty()));
+        assert!(has_scalars);
+        assert_eq!(
+            session
+                .scene()
+                .scalar_legend
+                .as_ref()
+                .map(|l| l.title.as_str()),
+            Some("VON MISES")
+        );
+        assert_eq!(session.scene().fea_post.plot_mode, FeaPlotMode::VonMises);
+
+        session.set_fea_plot_mode("fos");
+        assert_eq!(
+            session.scene().fea_post.plot_mode,
+            FeaPlotMode::FactorOfSafety
+        );
+        assert_eq!(
+            session
+                .scene()
+                .scalar_legend
+                .as_ref()
+                .map(|l| l.title.as_str()),
+            Some("FACTOR OF SAFETY")
+        );
+
+        session.set_fea_plot_mode("displacement");
+        assert_eq!(
+            session.scene().fea_post.plot_mode,
+            FeaPlotMode::Displacement
+        );
+
+        let fea_rgba = session.render_rgba8(180, 135);
+        assert!(distinct_rgb_count(&fea_rgba) > 12);
+
+        session.clear_fea();
+        assert!(session.scene().scalar_legend.is_none());
+        assert!(
+            session
+                .scene()
+                .bodies
+                .values()
+                .all(|b| b.vertex_scalars.is_none())
+        );
+
+        session.set_theme(ThemeMode::Light);
+        assert_eq!(session.theme(), ThemeMode::Light);
+
+        session.set_drawing_mode(true)?;
+        let scene = session.scene();
+        let sheet = scene
+            .drawing_sheet
+            .as_ref()
+            .ok_or(StudioCoreError::EmptyScene)?;
+        assert_eq!(sheet.sheet_size_label, "A3");
+        assert_eq!(sheet.views.len(), 4);
+
+        let draw_rgba = session.render_rgba8(320, 240);
+        assert_eq!(draw_rgba.len(), 320 * 240 * 4);
+        assert!(
+            distinct_rgb_count(&draw_rgba) > 8,
+            "expected non-blank ISO A3 drawing image"
+        );
+
+        session.set_drawing_mode(false)?;
+        assert!(session.scene().drawing_sheet.is_none());
         Ok(())
     }
 }

@@ -1,0 +1,379 @@
+{
+  "schema_version": 1,
+  "id": "assembly_motion_explode_1440p60",
+  "title": "Multi-Body Assembly, Rigid-Body Motion & Exploded View 1440p60",
+  "description": "Open the mounting bracket assembly, insert an ISO 4762 SHCS fastener, solve a coincident mate and interference check, simulate rigid-body dynamics, and animate an exploded view.",
+  "resolution": [
+    2560,
+    1440
+  ],
+  "ui_scale": 2.0,
+  "motion_fps": 60,
+  "pace_wpm": 130,
+  "theme": "light",
+  "steps": [
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Open Mounting Bracket Sample",
+      "narration": "Load the four-body mounting bracket assembly sample.",
+      "action": {
+        "action": "doc_open_sample",
+        "sample_id": "mounting-bracket"
+      },
+      "target_semantic_id": "topbar.file-menu",
+      "duration_ms": 6000,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "body_count": 4,
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Switch to Assembly Workbench",
+      "narration": "Switch to the Assembly workbench for fasteners and mate constraints.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "assembly"
+      },
+      "target_semantic_id": "rail.assembly",
+      "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 4
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Insert ISO 4762 M8 Fastener",
+      "narration": "Insert an ISO 4762 M8 socket head cap screw into the assembly.",
+      "action": {
+        "action": "assembly_insert"
+      },
+      "target_semantic_id": "tool.insert-part",
+      "camera": {
+        "eye": [
+          135.0,
+          -95.0,
+          85.0
+        ],
+        "target": [
+          42.0,
+          0.0,
+          22.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fov_y": 40.0
+      },
+      "duration_ms": 7000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 700
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Solve Coincident Assembly Mate",
+      "narration": "Solve a coincident planar mate between the bracket and the inserted fastener.",
+      "action": {
+        "action": "assembly_add_mate",
+        "part_a": "1",
+        "part_b": "5",
+        "mate_kind": "coincident"
+      },
+      "target_semantic_id": "tool.mate",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Check Assembly Interference",
+      "narration": "Run exact B-Rep interference and clearance diagnostics across all components.",
+      "action": {
+        "action": "assembly_check_interference"
+      },
+      "target_semantic_id": "tool.interference",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Switch to Motion Workbench",
+      "narration": "Switch to the Motion workbench for rigid-body dynamics.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "motion"
+      },
+      "target_semantic_id": "rail.motion",
+      "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Add Revolute Motor Joint",
+      "narration": "Add a Z-axis revolute motor joint driving the mounting bracket.",
+      "action": {
+        "action": "motion_add_joint",
+        "name": "Pivot Motor",
+        "kind": "revolute",
+        "parent_body": null,
+        "child_body": 1,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "torque_nm": 0.002
+      },
+      "target_semantic_id": "tool.add-joint",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Simulate Rigid-Body Dynamics",
+      "narration": "Simulate 0.6 seconds of rigid-body motion under gravity.",
+      "action": {
+        "action": "motion_simulate",
+        "duration_s": 0.6,
+        "time_step_s": 0.02,
+        "gravity_m_s2": 9.80665
+      },
+      "target_semantic_id": "motion.run",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Play Motion Trajectory",
+      "narration": "Play back the solved rigid-body trajectory at 60 frames per second.",
+      "action": {
+        "action": "motion_toggle_play"
+      },
+      "target_semantic_id": "motion.play",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Reset Motion Timeline",
+      "narration": "Reset the motion timeline back to baseline assembled positions.",
+      "action": {
+        "action": "motion_reset"
+      },
+      "target_semantic_id": "motion.reset",
+      "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "03 Exploded View",
+      "title": "Return to Assembly Workbench",
+      "narration": "Return to the Assembly workbench for exploded presentation.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "assembly"
+      },
+      "target_semantic_id": "rail.assembly",
+      "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "03 Exploded View",
+      "title": "Open Exploded View Panel",
+      "narration": "Open the Exploded View inspector panel at zero percent separation.",
+      "action": {
+        "action": "tool_invoke",
+        "label": "Explode"
+      },
+      "target_semantic_id": "tool.explode",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5,
+        "explode_factor": 0.0
+      }
+    },
+    {
+      "chapter": "03 Exploded View",
+      "title": "Auto-Explode Multi-Body Assembly",
+      "narration": "Auto-explode every component and fastener along clear separation trails.",
+      "action": {
+        "action": "explode_auto"
+      },
+      "target_semantic_id": "explode.auto",
+      "camera": {
+        "eye": [
+          185.0,
+          -135.0,
+          120.0
+        ],
+        "target": [
+          42.0,
+          0.0,
+          26.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fov_y": 40.0
+      },
+      "duration_ms": 7000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 900
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5,
+        "explode_factor": 1.0
+      }
+    },
+    {
+      "chapter": "03 Exploded View",
+      "title": "Set Explode Factor to 50%",
+      "narration": "Slide the explode factor smoothly down to fifty percent.",
+      "action": {
+        "action": "explode_set_factor",
+        "factor": 0.5
+      },
+      "target_semantic_id": "explode.factor",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5,
+        "explode_factor": 0.5
+      }
+    },
+    {
+      "chapter": "03 Exploded View",
+      "title": "Restore Explode Factor to 100%",
+      "narration": "Slide back to one hundred percent for full exploded assembly presentation.",
+      "action": {
+        "action": "explode_set_factor",
+        "factor": 1.0
+      },
+      "target_semantic_id": "explode.factor",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5,
+        "explode_factor": 1.0
+      }
+    }
+  ]
+}

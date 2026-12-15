@@ -1438,3 +1438,405 @@ fn sim_face_pick_projects_onto_visible_face_in_mounting_bracket_tutorial()
     );
     Ok(())
 }
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn evaluate_step_assertion_checks_min_fos_bounds_and_explode_factor() {
+    use std::collections::BTreeMap;
+
+    use calibr_axp::StepAssertion;
+
+    use super::artifacts::evaluate_step_assertion;
+
+    let mut checks = BTreeMap::new();
+    let mut failures = Vec::new();
+    let pass_spec = StepAssertion {
+        min_fos_lt: Some(2.0),
+        min_fos_ge: Some(1.2),
+        explode_factor: Some(0.5),
+        ..StepAssertion::default()
+    };
+    let _ = evaluate_step_assertion(
+        &pass_spec,
+        0,
+        1,
+        10_000.0,
+        true,
+        "sim",
+        Some(1.45),
+        0.52,
+        &[255, 255, 255, 255],
+        1,
+        1,
+        None,
+        &mut checks,
+        &mut failures,
+    );
+    assert_eq!(checks.get("min_fos_lt"), Some(&true));
+    assert_eq!(checks.get("min_fos_ge"), Some(&true));
+    assert_eq!(checks.get("explode_factor"), Some(&true));
+    assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+
+    let mut fail_checks = BTreeMap::new();
+    let mut fail_reasons = Vec::new();
+    let fail_spec = StepAssertion {
+        min_fos_lt: Some(2.0),
+        min_fos_ge: Some(2.5),
+        explode_factor: Some(1.0),
+        ..StepAssertion::default()
+    };
+    let _ = evaluate_step_assertion(
+        &fail_spec,
+        0,
+        1,
+        10_000.0,
+        true,
+        "sim",
+        None,
+        0.5,
+        &[255, 255, 255, 255],
+        1,
+        1,
+        None,
+        &mut fail_checks,
+        &mut fail_reasons,
+    );
+    assert_eq!(fail_checks.get("min_fos_lt"), Some(&false));
+    assert_eq!(fail_checks.get("min_fos_ge"), Some(&false));
+    assert_eq!(fail_checks.get("explode_factor"), Some(&false));
+    assert_eq!(fail_reasons.len(), 3);
+}
+
+#[test]
+fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let traj_path =
+        repo_root().join("scenarios/tutorials/ai_closed_loop_optimize_1440p60.trajectory.json");
+    let raw = fs::read_to_string(&traj_path)?;
+    let traj = Trajectory::from_json_str(&raw)?;
+    assert_eq!(traj.resolution, Some([2560, 1440]));
+    assert_eq!(traj.ui_scale, Some(2.0));
+    assert_eq!(traj.motion_fps, Some(60));
+    assert_eq!(traj.pace_wpm, Some(130));
+    assert_eq!(traj.theme.as_deref(), Some("light"));
+
+    let mut chapters: Vec<&str> = Vec::new();
+    for step in &traj.steps {
+        if chapters.last().copied() != Some(step.chapter.as_str()) {
+            chapters.push(step.chapter.as_str());
+        }
+        let target_id = step
+            .target_semantic_id
+            .as_deref()
+            .ok_or_else(|| format!("step `{}` missing target_semantic_id", step.title))?;
+        assert!(
+            !target_id.trim().is_empty(),
+            "step `{}` has blank target_semantic_id",
+            step.title
+        );
+    }
+    assert_eq!(chapters.len(), 4, "expected 4 chapters, got {chapters:?}");
+
+    let schedules = build_step_schedules(&traj);
+    for sched in &schedules {
+        assert_eq!(
+            sched.glide_ticks + sched.click_ticks + sched.camera_ticks + sched.hold_ticks,
+            sched.total_ticks
+        );
+        assert!(sched.hold_ticks >= sched.frame_ticks.min(sched.total_ticks));
+    }
+
+    let base_fea_idx = traj
+        .steps
+        .iter()
+        .position(|s| {
+            matches!(s.action, StudioAction::SimRunFea)
+                && s.assert.as_ref().and_then(|a| a.min_fos_lt).is_some()
+        })
+        .ok_or("missing baseline SimRunFea step with assert.min_fos_lt")?;
+    let post_fea_idx = traj
+        .steps
+        .iter()
+        .position(|s| {
+            matches!(s.action, StudioAction::SimRunFea)
+                && s.assert.as_ref().and_then(|a| a.min_fos_ge).is_some()
+        })
+        .ok_or("missing post-optimize SimRunFea step with assert.min_fos_ge")?;
+    let drawing_idx = traj
+        .steps
+        .iter()
+        .position(|s| {
+            matches!(
+                &s.action,
+                StudioAction::WorkspaceSet { workspace } if workspace.eq_ignore_ascii_case("drawing")
+            )
+        })
+        .ok_or("missing Drawing workspace entry step")?;
+    let fixed_idx = traj
+        .steps
+        .iter()
+        .position(|s| matches!(s.action, StudioAction::SimSetFixedSupport { .. }))
+        .ok_or("missing SimSetFixedSupport step")?;
+
+    // Check X-min (before fixed-support orbit) and X-max (after fixed-support orbit) hit visible faces.
+    let mut pick_state = StudioState::blank();
+    let logical_w = 1280u32;
+    let logical_h = 720u32;
+    let scale = 2.0f32;
+    for step in &traj.steps[..6] {
+        pick_state
+            .dispatch_action(&step.action)
+            .map_err(|e| format!("pick pre-step `{}` failed: {e}", step.title))?;
+        if let Some(cam) = &step.camera {
+            apply_trajectory_camera(&mut pick_state, cam)?;
+        }
+    }
+    let metrics = compute_layout(&pick_state, logical_w, logical_h);
+    pick_state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let pick_renderer = PersistentStudioRenderer::new(&pick_state, logical_w, logical_h, scale)?;
+    let dom_vp = pick_renderer
+        .element_rect_physical("viewport.surface")
+        .ok_or("missing viewport.surface DOM rect")?;
+    let (xmin_pt, _) =
+        face_anchor_and_normal(&pick_state.scene, "X-min").ok_or("missing X-min anchor")?;
+    let xmin_px = project_world_to_physical(&pick_state, &metrics, scale, xmin_pt)
+        .ok_or("X-min did not project")?;
+    pick_state.hover_at(
+        f64::from((xmin_px[0] - dom_vp[0]) / scale),
+        f64::from((xmin_px[1] - dom_vp[1]) / scale),
+    );
+    assert!(
+        pick_state.scene.hover.face_id.is_some(),
+        "cantilever X-min pick must hit visible face under initial presentation camera"
+    );
+    if let Some(cam) = &traj.steps[fixed_idx].camera {
+        apply_trajectory_camera(&mut pick_state, cam)?;
+    }
+    let (xmax_pt, _) =
+        face_anchor_and_normal(&pick_state.scene, "X-max").ok_or("missing X-max anchor")?;
+    let xmax_px = project_world_to_physical(&pick_state, &metrics, scale, xmax_pt)
+        .ok_or("X-max did not project after fixed-support orbit")?;
+    pick_state.hover_at(
+        f64::from((xmax_px[0] - dom_vp[0]) / scale),
+        f64::from((xmax_px[1] - dom_vp[1]) / scale),
+    );
+    assert!(
+        pick_state.scene.hover.face_id.is_some(),
+        "cantilever X-max pick must hit visible face after fixed-support orbit"
+    );
+
+    let guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "calibr_ai_closed_loop_1440p60_test_{}",
+        std::process::id()
+    )));
+    let _ = fs::remove_dir_all(&guard.0);
+    let opts = CompileTrajectoryOptions {
+        out_dir: guard.0.clone(),
+        video: TrajectoryVideoMode::None,
+        reference_frames_dir: None,
+    };
+    let report = compile_trajectory_file(&traj_path, &opts)?;
+    assert!(
+        report.passed,
+        "ai_closed_loop_optimize_1440p60 failed: {:?}",
+        report.steps
+    );
+    assert_eq!(report.failed_steps, 0);
+    assert_eq!(report.total_steps, traj.steps.len());
+    for step in &report.steps {
+        verify_non_black_png(&guard.0.join(&step.frame_path))?;
+    }
+    assert_eq!(
+        report.steps[base_fea_idx].checks.get("min_fos_lt"),
+        Some(&true),
+        "baseline FEA must prove min_fos < 2.0"
+    );
+    assert_eq!(
+        report.steps[post_fea_idx].checks.get("min_fos_ge"),
+        Some(&true),
+        "post-approve FEA must prove min_fos >= 2.5"
+    );
+    let fea_png = fs::read(guard.0.join(&report.steps[post_fea_idx].frame_path))?;
+    let drawing_png = fs::read(guard.0.join(&report.steps[drawing_idx].frame_path))?;
+    assert_ne!(
+        fea_png, drawing_png,
+        "drawing frame must differ from post-approve FEA frame"
+    );
+    Ok(())
+}
+
+#[test]
+fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let traj_path =
+        repo_root().join("scenarios/tutorials/assembly_motion_explode_1440p60.trajectory.json");
+    let raw = fs::read_to_string(&traj_path)?;
+    let traj = Trajectory::from_json_str(&raw)?;
+    assert_eq!(traj.resolution, Some([2560, 1440]));
+    assert_eq!(traj.ui_scale, Some(2.0));
+    assert_eq!(traj.motion_fps, Some(60));
+    assert_eq!(traj.pace_wpm, Some(130));
+    assert_eq!(traj.theme.as_deref(), Some("light"));
+
+    let mut chapters: Vec<&str> = Vec::new();
+    for step in &traj.steps {
+        if chapters.last().copied() != Some(step.chapter.as_str()) {
+            chapters.push(step.chapter.as_str());
+        }
+        let target_id = step
+            .target_semantic_id
+            .as_deref()
+            .ok_or_else(|| format!("step `{}` missing target_semantic_id", step.title))?;
+        assert!(
+            !target_id.trim().is_empty(),
+            "step `{}` has blank target_semantic_id",
+            step.title
+        );
+    }
+    assert_eq!(chapters.len(), 3, "expected 3 chapters, got {chapters:?}");
+
+    let schedules = build_step_schedules(&traj);
+    for sched in &schedules {
+        assert_eq!(
+            sched.glide_ticks + sched.click_ticks + sched.camera_ticks + sched.hold_ticks,
+            sched.total_ticks
+        );
+        assert!(sched.hold_ticks >= sched.frame_ticks.min(sched.total_ticks));
+    }
+
+    let motion_sim_idx = traj
+        .steps
+        .iter()
+        .position(|s| matches!(s.action, StudioAction::MotionSimulate { .. }))
+        .ok_or("missing MotionSimulate step")?;
+    let explode_open_idx = traj
+        .steps
+        .iter()
+        .position(|s| {
+            matches!(
+                &s.action,
+                StudioAction::ToolInvoke { label } if label.eq_ignore_ascii_case("Explode")
+            )
+        })
+        .ok_or("missing ToolInvoke(Explode) step")?;
+    let explode_auto_idx = traj
+        .steps
+        .iter()
+        .position(|s| matches!(s.action, StudioAction::ExplodeAuto))
+        .ok_or("missing ExplodeAuto step")?;
+    let explode_half_idx = traj
+        .steps
+        .iter()
+        .position(|s| {
+            matches!(
+                s.action,
+                StudioAction::ExplodeSetFactor { factor } if (factor - 0.5).abs() < 1e-6
+            )
+        })
+        .ok_or("missing ExplodeSetFactor(0.5) step")?;
+    let explode_full_idx = traj
+        .steps
+        .iter()
+        .rposition(|s| {
+            matches!(
+                s.action,
+                StudioAction::ExplodeSetFactor { factor } if (factor - 1.0).abs() < 1e-6
+            )
+        })
+        .ok_or("missing ExplodeSetFactor(1.0) step")?;
+
+    // Replay in-memory to verify solver motion steps, explode_steps, and witness_lines directly.
+    let mut sim_state = StudioState::blank();
+    for (idx, step) in traj.steps.iter().enumerate() {
+        sim_state
+            .dispatch_action(&step.action)
+            .map_err(|e| format!("step `{}` failed: {e}", step.title))?;
+        if let Some(cam) = &step.camera {
+            apply_trajectory_camera(&mut sim_state, cam)?;
+        }
+        if idx == motion_sim_idx {
+            let step_len = sim_state
+                .motion
+                .result
+                .as_ref()
+                .map_or(0, |r| r.steps.len());
+            assert!(
+                step_len > 1,
+                "MotionSimulate must generate > 1 trajectory steps, got {step_len}"
+            );
+        }
+        if idx == explode_auto_idx || idx == explode_full_idx {
+            assert!(
+                !sim_state.explode_steps.is_empty(),
+                "explode_steps must be populated after step {}",
+                idx + 1
+            );
+            assert!(
+                !sim_state.witness_lines.is_empty(),
+                "witness_lines must be populated after step {}",
+                idx + 1
+            );
+            assert!((sim_state.explode_factor - 1.0).abs() < 1e-6);
+        }
+    }
+
+    let guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "calibr_assembly_motion_explode_1440p60_test_{}",
+        std::process::id()
+    )));
+    let _ = fs::remove_dir_all(&guard.0);
+    let opts = CompileTrajectoryOptions {
+        out_dir: guard.0.clone(),
+        video: TrajectoryVideoMode::None,
+        reference_frames_dir: None,
+    };
+    let report = compile_trajectory_file(&traj_path, &opts)?;
+    assert!(
+        report.passed,
+        "assembly_motion_explode_1440p60 failed: {:?}",
+        report.steps
+    );
+    assert_eq!(report.failed_steps, 0);
+    assert_eq!(report.total_steps, traj.steps.len());
+    for step in &report.steps {
+        verify_non_black_png(&guard.0.join(&step.frame_path))?;
+    }
+    for idx in [
+        explode_open_idx,
+        explode_auto_idx,
+        explode_half_idx,
+        explode_full_idx,
+    ] {
+        assert_eq!(
+            report.steps[idx].checks.get("explode_factor"),
+            Some(&true),
+            "explode_factor check must pass at step {}",
+            idx + 1
+        );
+    }
+
+    let explode_zero_png = fs::read(guard.0.join(&report.steps[explode_open_idx].frame_path))?;
+    let explode_auto_png = fs::read(guard.0.join(&report.steps[explode_auto_idx].frame_path))?;
+    let explode_half_png = fs::read(guard.0.join(&report.steps[explode_half_idx].frame_path))?;
+    let explode_full_png = fs::read(guard.0.join(&report.steps[explode_full_idx].frame_path))?;
+    assert_ne!(
+        explode_zero_png, explode_auto_png,
+        "0% vs 100% auto-exploded PNG frames must differ"
+    );
+    assert_ne!(
+        explode_zero_png, explode_full_png,
+        "0% vs 100% slider-exploded PNG frames must differ"
+    );
+    assert_ne!(
+        explode_half_png, explode_full_png,
+        "50% vs 100% exploded PNG frames must differ"
+    );
+    Ok(())
+}

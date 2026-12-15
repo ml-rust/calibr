@@ -1,0 +1,396 @@
+{
+  "schema_version": 1,
+  "id": "ai_closed_loop_optimize_1440p60",
+  "title": "AI Closed-Loop CAD-FEA Optimization 1440p60",
+  "description": "Create a 100 x 10 x 10 mm aluminum cantilever, run baseline linear static FEA, converge beam height for a 2.5 safety factor via Assistant optimization, approve the staged patch, re-check FEA, and inspect the engineering drawing.",
+  "resolution": [
+    2560,
+    1440
+  ],
+  "ui_scale": 2.0,
+  "motion_fps": 60,
+  "pace_wpm": 130,
+  "theme": "light",
+  "steps": [
+    {
+      "chapter": "01 Parametric Cantilever",
+      "title": "Create Parametric Cantilever Beam",
+      "narration": "Create the 100 by 10 by 10 millimeter parametric aluminum cantilever beam.",
+      "action": {
+        "action": "doc_apply_cst",
+        "cst_source": "calibr 1\nunits mm\nlifecycle in_work\nparam length = 100 mm\nparam width = 10 mm\nparam height = 10 mm\nbody 1 \"Cantilever Bracket\"\nfeature 1 box \"Beam\" body=1 {\n    dx = length\n    dy = width\n    dz = height\n}\n"
+      },
+      "target_semantic_id": "topbar.file-menu",
+      "duration_ms": 6500,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "part",
+        "body_count": 1,
+        "volume_mm3": [
+          9990.0,
+          10010.0
+        ],
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "01 Parametric Cantilever",
+      "title": "Fit Cantilever Presentation View",
+      "narration": "Frame the cantilever beam to expose the fixed X-min support face.",
+      "action": {
+        "action": "view_fit"
+      },
+      "target_semantic_id": "hud.fit",
+      "camera": {
+        "eye": [
+          -45.0,
+          -80.0,
+          60.0
+        ],
+        "target": [
+          50.0,
+          5.0,
+          5.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fov_y": 40.0
+      },
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 900
+      },
+      "assert": {
+        "workspace": "part",
+        "body_count": 1,
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Switch to Simulation Workbench",
+      "narration": "Open the Simulation workbench for linear static structural analysis.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "simulation"
+      },
+      "target_semantic_id": "rail.sim",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Open Simulation Setup",
+      "narration": "Open the FEA setup inspector panel.",
+      "action": {
+        "action": "sim_open_setup"
+      },
+      "target_semantic_id": "sim.browser.study-settings",
+      "duration_ms": 5500,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Assign Aluminum 6061-T6",
+      "narration": "Assign Aluminum 6061-T6 from the material library.",
+      "action": {
+        "action": "sim_apply_material",
+        "slug": "al_6061_t6"
+      },
+      "target_semantic_id": "sim.material",
+      "duration_ms": 9500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Select Tet4 Mesh Order",
+      "narration": "Select four-node linear tetrahedral elements.",
+      "action": {
+        "action": "sim_set_element_order",
+        "order": "tet4"
+      },
+      "target_semantic_id": "sim.order.tet4",
+      "duration_ms": 5500,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Generate Tet4 Mesh",
+      "narration": "Generate the conforming tetrahedral finite-element mesh.",
+      "action": {
+        "action": "sim_generate_mesh"
+      },
+      "target_semantic_id": "sim.browser.mesh.more",
+      "duration_ms": 7000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Assign Fixed Support on X-Min",
+      "narration": "Pick the X-min root face as a fixed support.",
+      "action": {
+        "action": "sim_set_fixed_support",
+        "face_set": "X-min"
+      },
+      "target_semantic_id": "sim.fixed_set",
+      "camera": {
+        "eye": [
+          145.0,
+          -80.0,
+          60.0
+        ],
+        "target": [
+          50.0,
+          5.0,
+          5.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fov_y": 40.0
+      },
+      "duration_ms": 9000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 700
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Apply 2000 N Tip Load",
+      "narration": "Pick the X-max tip face and apply a 2000 N downward load.",
+      "action": {
+        "action": "sim_set_load",
+        "face_set": "X-max",
+        "force_n": [
+          0.0,
+          0.0,
+          -2000.0
+        ]
+      },
+      "target_semantic_id": "sim.load_set",
+      "duration_ms": 9000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Solve Baseline Linear Static FEA",
+      "narration": "Run baseline FEA and observe safety factor below 2.0.",
+      "action": {
+        "action": "sim_run_fea"
+      },
+      "target_semantic_id": "sim.run_study",
+      "duration_ms": 7000,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1,
+        "min_fos_lt": 2.0
+      }
+    },
+    {
+      "chapter": "03 AI Closed-Loop Optimize",
+      "title": "Open AI Design Assistant",
+      "narration": "Open the Assistant panel to launch closed-loop optimization.",
+      "action": {
+        "action": "copilot_toggle"
+      },
+      "target_semantic_id": "assistant.toggle",
+      "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 AI Closed-Loop Optimize",
+      "title": "Optimize Height for Safety Factor 2.5",
+      "narration": "Optimize beam height until minimum safety factor reaches 2.5.",
+      "action": {
+        "action": "assistant_optimize_design",
+        "min_fos": 2.5,
+        "target_param": "height",
+        "max_iters": 10
+      },
+      "target_semantic_id": "assistant.send",
+      "duration_ms": 8000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 AI Closed-Loop Optimize",
+      "title": "Approve Staged Optimization Patch",
+      "narration": "Approve the staged height patch to update the parametric solid.",
+      "action": {
+        "action": "assistant_approve_pending_patch"
+      },
+      "target_semantic_id": "assistant.review.approve",
+      "duration_ms": 7000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1,
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "04 Re-Verify FEA & Drawing",
+      "title": "Close Assistant Panel",
+      "narration": "Close the Assistant panel to inspect the updated cantilever.",
+      "action": {
+        "action": "copilot_toggle"
+      },
+      "target_semantic_id": "assistant.toggle",
+      "duration_ms": 5500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "04 Re-Verify FEA & Drawing",
+      "title": "Re-Check Linear Static FEA",
+      "narration": "Re-run FEA and check that minimum safety factor passes 2.5.",
+      "action": {
+        "action": "sim_run_fea"
+      },
+      "target_semantic_id": "sim.run_study",
+      "duration_ms": 7500,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1,
+        "min_fos_ge": 2.5
+      }
+    },
+    {
+      "chapter": "04 Re-Verify FEA & Drawing",
+      "title": "Project Four-View Engineering Drawing",
+      "narration": "Switch to the Drawing workbench for the updated four-view orthographic sheet.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "drawing"
+      },
+      "target_semantic_id": "rail.drawing",
+      "duration_ms": 7500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "drawing",
+        "body_count": 1
+      }
+    }
+  ]
+}

@@ -611,27 +611,36 @@ impl OrbitCamera {
         }
     }
 
-    /// Snaps the camera orientation to a [`StandardView`], optionally framing `bbox`.
-    pub fn snap_view(&mut self, view: StandardView, bbox: Option<([f64; 3], [f64; 3])>) {
-        let (dir_to_eye, up) = match view {
-            StandardView::Front => ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
-            StandardView::Back => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-            StandardView::Left => ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-            StandardView::Right => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-            StandardView::Top => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
-            StandardView::Bottom => ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0]),
-            StandardView::Isometric => (
-                normalize_or([1.0, -1.0, 1.0], [1.0, -1.0, 1.0]),
-                [0.0, 0.0, 1.0],
-            ),
-            StandardView::Trimetric => (
-                normalize_or([1.2, -1.7, 0.9], [1.0, -1.0, 1.0]),
-                [0.0, 0.0, 1.0],
-            ),
-        };
+    /// Snaps the camera orientation along `dir_to_eye` (pointing from target toward eye),
+    /// using an optional `up_hint` (falling back to Z-up or Y-up near poles) and optionally
+    /// framing `bbox`.
+    pub fn snap_direction(
+        &mut self,
+        dir_to_eye: [f64; 3],
+        up_hint: Option<[f64; 3]>,
+        bbox: Option<([f64; 3], [f64; 3])>,
+    ) {
+        if !is_finite3(dir_to_eye) || norm3(dir_to_eye) <= 1e-12 {
+            return;
+        }
+        let dir = normalize_or(dir_to_eye, [0.0, -1.0, 0.0]);
+        let up = up_hint
+            .filter(|&u| is_finite3(u) && norm3(u) > 1e-12)
+            .map(|u| normalize_or(u, [0.0, 0.0, 1.0]))
+            .filter(|&u| norm3(cross3(dir, u)) > 1e-6)
+            .unwrap_or_else(|| {
+                let z_up = [0.0, 0.0, 1.0];
+                if norm3(cross3(dir, z_up)) > 1e-6 {
+                    z_up
+                } else if dir[2] >= 0.0 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [0.0, -1.0, 0.0]
+                }
+            });
 
         let dist = match bbox {
-            Some((min, max)) => {
+            Some((min, max)) if is_finite3(min) && is_finite3(max) => {
                 let center = scale3(add3(min, max), 0.5);
                 let radius = (0.5 * norm3(sub3(max, min))).max(1e-3);
                 self.target = center;
@@ -645,11 +654,26 @@ impl OrbitCamera {
                     .max(self.near + 100.0);
                 d
             }
-            None => norm3(sub3(self.eye, self.target)).max(1.0),
+            _ => norm3(sub3(self.eye, self.target)).max(1.0),
         };
 
-        self.eye = add3(self.target, scale3(dir_to_eye, dist));
+        self.eye = add3(self.target, scale3(dir, dist));
         self.up = up;
+    }
+
+    /// Snaps the camera orientation to a [`StandardView`], optionally framing `bbox`.
+    pub fn snap_view(&mut self, view: StandardView, bbox: Option<([f64; 3], [f64; 3])>) {
+        let (dir_to_eye, up) = match view {
+            StandardView::Front => ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Back => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Left => ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Right => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Top => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            StandardView::Bottom => ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0]),
+            StandardView::Isometric => ([1.0, -1.0, 1.0], [0.0, 0.0, 1.0]),
+            StandardView::Trimetric => ([1.2, -1.7, 0.9], [0.0, 0.0, 1.0]),
+        };
+        self.snap_direction(dir_to_eye, Some(up), bbox);
     }
 
     /// Frames the axis-aligned bounding box `[min, max]` for viewport aspect ratio `aspect`.
@@ -1362,6 +1386,35 @@ mod tests {
                 "lens ray did not converge to focus point"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn snap_direction_orients_arbitrary_directions_and_handles_poles_and_bbox()
+    -> Result<(), ViewError> {
+        let mut cam = OrbitCamera::default();
+        let bbox = Some(([-10.0, -20.0, -5.0], [30.0, 20.0, 15.0]));
+
+        // Edge direction [0, -1, 1] with default Z-up.
+        cam.snap_direction([0.0, -1.0, 1.0], None, bbox);
+        cam.validate()?;
+        assert!(norm3(sub3(cam.target, [10.0, 0.0, 5.0])) < 1e-9);
+        let dir = normalize_or(sub3(cam.eye, cam.target), [0.0; 3]);
+        let exp = normalize_or([0.0, -1.0, 1.0], [0.0; 3]);
+        assert!(norm3(sub3(dir, exp)) < 1e-12);
+        assert!(norm3(sub3(cam.up, [0.0, 0.0, 1.0])) < 1e-12);
+
+        // Polar direction +Z with collinear Z-up hint falls back to +Y up.
+        cam.snap_direction([0.0, 0.0, 1.0], Some([0.0, 0.0, 1.0]), None);
+        cam.validate()?;
+        assert!(norm3(sub3(cam.up, [0.0, 1.0, 0.0])) < 1e-12);
+
+        // Zero / non-finite direction leaves camera unchanged.
+        let saved = cam;
+        cam.snap_direction([0.0, 0.0, 0.0], None, None);
+        assert_eq!(cam, saved);
+        cam.snap_direction([f64::NAN, 0.0, 1.0], None, None);
+        assert_eq!(cam, saved);
         Ok(())
     }
 }

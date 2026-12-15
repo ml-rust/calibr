@@ -809,6 +809,8 @@ pub struct CadScene {
     pub show_grid: bool,
     /// Toggles the interactive `76x76` ViewCube in the top-right corner.
     pub show_viewcube: bool,
+    /// Highlights the top-right ViewCube with a hover halo ring when `true`.
+    pub viewcube_hovered: bool,
     /// Toggles the RGB coordinate axis triad.
     pub show_triad: bool,
     /// Mold/tooling pull vector used by [`ShadingMode::DraftAngle`].
@@ -861,6 +863,7 @@ impl CadScene {
             selection: SelectionState::default(),
             show_grid: true,
             show_viewcube: true,
+            viewcube_hovered: false,
             show_triad: true,
             draft_pull_dir: [0.0, 0.0, 1.0],
             min_draft_deg: 2.0,

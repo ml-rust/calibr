@@ -59,7 +59,8 @@ pub(crate) use fea_solve::face_anchor_and_normal;
 pub(crate) use fea_solve::face_geometry_metrics;
 pub(crate) use fea_solve::{
     FeaSolveInput, FeaSolveOutput, SimMeshInput, SimMeshOutput, build_bcs_and_loads_for_candidate,
-    execute_fea_solve, execute_sim_mesh, extract_face_anchor_for_set, extract_face_boundary_box,
+    effective_fea_target_edge_mm, execute_fea_solve, execute_sim_mesh, extract_face_anchor_for_set,
+    extract_face_boundary_box,
 };
 pub use palette::{default_palette_items, palette_items_for_profile};
 pub use part_types::{

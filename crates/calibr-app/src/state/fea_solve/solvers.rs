@@ -222,6 +222,34 @@ fn extract_surface_wireframe_lines(tet_mesh: &TetMesh) -> Vec<([f32; 3], [f32; 3
         .collect()
 }
 
+/// Bounds the nominal tetrahedral target edge size (mm) to resolve thin spans consistently across
+/// live Study runs, parametric Design Studies, and Assistant closed-loop optimization.
+#[must_use]
+pub(crate) fn effective_fea_target_edge_mm(
+    sim_target_edge_mm: f64,
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+) -> f64 {
+    let dx = (bbox_max[0] - bbox_min[0]).abs();
+    let dy = (bbox_max[1] - bbox_min[1]).abs();
+    let dz = (bbox_max[2] - bbox_min[2]).abs();
+    let bounded = if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+        let min_span = dx.max(1.0).min(dy.max(1.0)).min(dz.max(1.0));
+        let max_ext = dx.max(dy).max(dz).max(1.0);
+        (min_span * 0.45)
+            .max(1.5)
+            .min(max_ext * 0.12)
+            .clamp(1.5, 16.0)
+    } else {
+        10.0
+    };
+    if sim_target_edge_mm.is_finite() && sim_target_edge_mm > 0.0 {
+        sim_target_edge_mm.min(bounded)
+    } else {
+        bounded
+    }
+}
+
 /// Pure tetrahedral mesh generator shared by synchronous tests and non-blocking background UI dispatch.
 ///
 /// # Errors
@@ -229,11 +257,7 @@ fn extract_surface_wireframe_lines(tet_mesh: &TetMesh) -> Vec<([f32; 3], [f32; 3
 /// Returns [`AppError`] if no solid body exists in `input.eval` or tetrahedral meshing fails.
 pub(crate) fn execute_sim_mesh(input: SimMeshInput) -> Result<SimMeshOutput, AppError> {
     let (bmin, bmax) = input.scene_bbox;
-    let max_ext = (bmax[0] - bmin[0])
-        .max(bmax[1] - bmin[1])
-        .max(bmax[2] - bmin[2])
-        .max(1.0);
-    let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+    let target_edge_mm = effective_fea_target_edge_mm(f64::INFINITY, bmin, bmax);
 
     let mut setup = input.setup;
     setup.element_order = input.element_order;
@@ -271,11 +295,7 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
     let primary_body = solid_bodies[0].1;
 
     let (bmin, bmax) = input.scene_bbox;
-    let max_ext = (bmax[0] - bmin[0])
-        .max(bmax[1] - bmin[1])
-        .max(bmax[2] - bmin[2])
-        .max(1.0);
-    let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+    let target_edge_mm = effective_fea_target_edge_mm(f64::INFINITY, bmin, bmax);
 
     let mut setup = input.setup;
     setup.reconcile_legacy_sync();

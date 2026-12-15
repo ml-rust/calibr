@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 use crate::state::{
     ComputeRevisionStamp, InspectorPanel, SimSetupState, StudioState,
-    build_bcs_and_loads_for_candidate, extract_face_anchor_for_set, extract_face_boundary_box,
+    build_bcs_and_loads_for_candidate, effective_fea_target_edge_mm, extract_face_anchor_for_set,
+    extract_face_boundary_box,
 };
 
 /// Default deterministic PRNG seed for LHS and NSGA-II design studies.
@@ -205,11 +206,7 @@ pub fn execute_design_study(input: DesignStudyInput) -> Result<StudyResult, Stri
         && has_configured_fea(&setup)
     {
         let (bmin, bmax) = input.scene_bbox;
-        let max_ext = (bmax[0] - bmin[0])
-            .max(bmax[1] - bmin[1])
-            .max(bmax[2] - bmin[2])
-            .max(1.0);
-        let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+        let target_edge_mm = effective_fea_target_edge_mm(f64::INFINITY, bmin, bmax);
 
         let material = IsotropicMaterial {
             youngs_modulus_mpa: setup.youngs_modulus_mpa.max(1.0),

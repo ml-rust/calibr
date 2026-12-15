@@ -719,3 +719,84 @@ fn prepare_live_action_offloads_assistant_optimize_and_playbook_and_rejects_stal
     assert!(state.apply_compute_result(stale_outcome).is_err());
     Ok(())
 }
+
+#[test]
+fn run_live_fea_matches_assistant_optimize_mesh_and_fos_parity() -> Result<(), AppError> {
+    let cantilever_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param length = 100 mm\n",
+        "param width = 10 mm\n",
+        "param height = 10 mm\n",
+        "body 1 \"Cantilever Bracket\"\n",
+        "feature 1 box \"Beam\" body=1 {\n",
+        "    dx = length\n",
+        "    dy = width\n",
+        "    dz = height\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(cantilever_src)?;
+    let mut state = StudioState::blank();
+    state.history = CommandHistory::new(doc, DEFAULT_UNDO_CAPACITY);
+    state.sync_params_from_history();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -2000.0]), Some("X-max"), None)?;
+
+    let live_before_vm = f64::from(state.run_live_fea()?);
+    let live_before_fos = state
+        .sim_setup
+        .min_fos
+        .ok_or_else(|| AppError::Render("missing baseline min_fos from run_live_fea".to_owned()))?;
+
+    let opt_res = state.dispatch_action(&StudioAction::AssistantOptimizeDesign {
+        min_fos: Some(2.5),
+        max_disp_mm: None,
+        max_mass_g: None,
+        target_param: Some("height".to_owned()),
+        max_iters: Some(10),
+        material: None,
+        load_newtons: None,
+        fixed_set: None,
+        load_set: None,
+        target_edge_mm: None,
+    })?;
+    assert_eq!(opt_res.data["converged"].as_bool(), Some(true));
+    let opt_before_fos = opt_res.data["before"]["min_fos"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing before.min_fos".to_owned()))?;
+    let opt_before_vm = opt_res.data["before"]["peak_vm_mpa"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing before.peak_vm_mpa".to_owned()))?;
+    let opt_after_fos = opt_res.data["after"]["min_fos"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing after.min_fos".to_owned()))?;
+    let opt_after_vm = opt_res.data["after"]["peak_vm_mpa"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing after.peak_vm_mpa".to_owned()))?;
+
+    assert!(
+        (live_before_fos - opt_before_fos).abs() <= 0.02,
+        "baseline Run Study FOS ({live_before_fos:.4}) must match optimization before FOS ({opt_before_fos:.4})"
+    );
+    assert!(
+        (live_before_vm - opt_before_vm).abs() / opt_before_vm.max(1.0) <= 0.02,
+        "baseline Run Study Peak VM ({live_before_vm:.2}) must match optimization before Peak VM ({opt_before_vm:.2})"
+    );
+
+    let _ = state.dispatch_action(&StudioAction::AssistantApprovePendingPatch)?;
+    let live_after_vm = f64::from(state.run_live_fea()?);
+    let live_after_fos = state.sim_setup.min_fos.ok_or_else(|| {
+        AppError::Render("missing post-approve min_fos from run_live_fea".to_owned())
+    })?;
+    assert!(
+        (live_after_fos - opt_after_fos).abs() <= 0.02,
+        "post-approve Run Study FOS ({live_after_fos:.4}) must match optimization after FOS ({opt_after_fos:.4})"
+    );
+    assert!(
+        (live_after_vm - opt_after_vm).abs() / opt_after_vm.max(1.0) <= 0.02,
+        "post-approve Run Study Peak VM ({live_after_vm:.2}) must match optimization after Peak VM ({opt_after_vm:.2})"
+    );
+    Ok(())
+}

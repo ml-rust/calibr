@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use super::{
     ComputeRevisionStamp, CopilotFeaComparison, CopilotMessage, SimLoadDirection, SimLoadKind,
-    SimSetupState, StudioState, build_bcs_and_loads_for_candidate, extract_face_anchor_for_set,
-    extract_face_boundary_box,
+    SimSetupState, StudioState, build_bcs_and_loads_for_candidate, effective_fea_target_edge_mm,
+    extract_face_anchor_for_set, extract_face_boundary_box,
 };
 
 /// Result returned by [`StudioState::copilot_run_design_optimize`].
@@ -328,11 +328,9 @@ impl StudioState {
             })
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
         let (bmin, bmax) = scene_bbox;
-        let dx = (bmax[0] - bmin[0]).abs().max(1.0);
-        let dy = (bmax[1] - bmin[1]).abs().max(1.0);
-        let dz = (bmax[2] - bmin[2]).abs().max(1.0);
-        let max_ext = dx.max(dy).max(dz);
-        let min_span = dx.min(dy).min(dz);
+        let dx = (bmax[0] - bmin[0]).abs();
+        let dy = (bmax[1] - bmin[1]).abs();
+        let dz = (bmax[2] - bmin[2]).abs();
         let target_edge_mm = match overrides.target_edge_mm {
             Some(v) => {
                 if !v.is_finite() || v <= 0.0 {
@@ -342,16 +340,7 @@ impl StudioState {
                 }
                 v
             }
-            None => {
-                if max_ext.is_finite() && min_span.is_finite() {
-                    (min_span * 0.45)
-                        .max(1.5)
-                        .min(max_ext * 0.12)
-                        .clamp(1.5, 16.0)
-                } else {
-                    10.0
-                }
-            }
+            None => effective_fea_target_edge_mm(f64::INFINITY, bmin, bmax),
         };
 
         let mut legacy_overridden = false;
@@ -510,7 +499,7 @@ impl StudioState {
             goal_summary: goal_summary.clone(),
         };
         let sf_delta = format!(
-            "Min FOS {:.2} -> {:.2}",
+            "Min FOS {:.2} \u{2192} {:.2}",
             outcome.before.min_fos, outcome.after.min_fos
         );
 
@@ -524,7 +513,7 @@ impl StudioState {
             };
             let title = match (outcome.param_before, outcome.param_after) {
                 (Some(b), Some(a)) => {
-                    format!("Optimize {param_label}: {b:.2} -> {a:.2}{unit_suffix}")
+                    format!("Optimize {param_label}: {b:.2} \u{2192} {a:.2}{unit_suffix}")
                 }
                 _ => format!("Optimize {param_label}"),
             };

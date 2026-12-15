@@ -18,6 +18,8 @@ pub enum GizmoKind {
     PushPullArrow,
     /// Fillet radius drag handle along an edge bisector.
     FilletRadiusHandle,
+    /// Chamfer distance drag handle along an edge bisector.
+    ChamferDistanceHandle,
     /// Circular rotation ring handle for draft angle adjustment.
     DraftAngleRing,
     /// Translation arrow aligned with the `+X` axis.
@@ -99,6 +101,7 @@ pub fn pick_gizmo_handle(
             ),
             GizmoKind::PushPullArrow
             | GizmoKind::FilletRadiusHandle
+            | GizmoKind::ChamferDistanceHandle
             | GizmoKind::TranslateAxisX
             | GizmoKind::TranslateAxisY
             | GizmoKind::TranslateAxisZ => pick_arrow_handle(
@@ -211,6 +214,9 @@ pub fn gizmo_handles_to_overlay_lines(handles: &[GizmoHandle]) -> Vec<OverlayLin
             GizmoKind::DraftAngleRing => {
                 emit_ring_lines(handle.origin, axis, handle.length_mm, color, &mut lines);
             }
+            GizmoKind::ChamferDistanceHandle => {
+                emit_chamfer_bevel_lines(handle.origin, axis, handle.length_mm, color, &mut lines);
+            }
             GizmoKind::PushPullArrow
             | GizmoKind::FilletRadiusHandle
             | GizmoKind::TranslateAxisX
@@ -230,6 +236,7 @@ fn gizmo_accent_color(kind: GizmoKind, active: bool) -> [f32; 4] {
         GizmoKind::TranslateAxisZ => [0.28_f32, 0.60, 0.98, 1.0],
         GizmoKind::PushPullArrow => [0.12_f32, 0.78, 0.96, 1.0],
         GizmoKind::FilletRadiusHandle => [0.98_f32, 0.68, 0.16, 1.0],
+        GizmoKind::ChamferDistanceHandle => [0.98_f32, 0.58, 0.12, 1.0],
         GizmoKind::DraftAngleRing => [0.86_f32, 0.36, 0.96, 1.0],
     };
     if active {
@@ -271,9 +278,54 @@ fn emit_arrow_lines(
         let ang = (i as f64) * TAU / (CONE_SPOKES as f64);
         *pt = ring_point(base_center, u_ax, v_ax, head_r, ang);
     }
-    for i in 0..CONE_SPOKES {
-        let p0 = ring_pts[i];
-        let p1 = ring_pts[(i + 1) % CONE_SPOKES];
+    push_cone_fan(tip, &ring_pts, color, out);
+}
+
+fn emit_chamfer_bevel_lines(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    length_mm: f64,
+    color: [f32; 4],
+    out: &mut Vec<OverlayLine3d>,
+) {
+    let tip = add3(origin, scale3(axis, length_mm));
+    // Shaft line.
+    out.push(OverlayLine3d {
+        start: origin,
+        end: tip,
+        color,
+    });
+
+    // Bevel chevron head and 4-sided diamond collar at the tip.
+    let head_len = length_mm * 0.24;
+    let head_r = length_mm * 0.18;
+    let base_center = sub3(tip, scale3(axis, head_len));
+    let (u_ax, v_ax) = orthonormal_basis(axis);
+    let corners = [
+        add3(base_center, scale3(u_ax, head_r)),
+        add3(base_center, scale3(v_ax, head_r)),
+        sub3(base_center, scale3(u_ax, head_r)),
+        sub3(base_center, scale3(v_ax, head_r)),
+    ];
+    push_cone_fan(tip, &corners, color, out);
+    // Trailing bevel chevron tick distinguishing chamfer handles from round fillet cones.
+    let tick_tip = sub3(tip, scale3(axis, head_len * 0.65));
+    let tick_base = sub3(tick_tip, scale3(axis, head_len * 0.7));
+    let tick_r = head_r * 0.85;
+    for sign in [-1.0_f64, 1.0_f64] {
+        out.push(OverlayLine3d {
+            start: tick_tip,
+            end: add3(tick_base, scale3(u_ax, sign * tick_r)),
+            color,
+        });
+    }
+}
+
+fn push_cone_fan(tip: [f64; 3], ring: &[[f64; 3]], color: [f32; 4], out: &mut Vec<OverlayLine3d>) {
+    let n = ring.len();
+    for i in 0..n {
+        let p0 = ring[i];
+        let p1 = ring[(i + 1) % n];
         out.push(OverlayLine3d {
             start: tip,
             end: p0,
@@ -392,5 +444,34 @@ mod tests {
         // Overlay builder emits shaft + cone head for arrows and ring + chevron for DraftAngleRing.
         let lines = gizmo_handles_to_overlay_lines(&handles);
         assert_eq!(lines.len(), (1 + 2 * CONE_SPOKES) * 2 + (RING_SEGMENTS + 2));
+    }
+
+    #[test]
+    fn chamfer_distance_handle_ray_pick_and_amber_bevel_lines() {
+        let handles = vec![GizmoHandle {
+            id: 40,
+            kind: GizmoKind::ChamferDistanceHandle,
+            origin: [10.0, 0.0, 15.0],
+            axis: [
+                0.0,
+                -std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            length_mm: 16.0,
+            hit_radius_px: 14.0,
+            active: false,
+        }];
+        let hit = pick_gizmo_handle(&handles, [10.0, -30.0, 21.0], [0.0, 1.0, 0.0], 0.1);
+        assert_eq!(hit, Some(40));
+
+        let miss = pick_gizmo_handle(&handles, [30.0, -30.0, 21.0], [0.0, 1.0, 0.0], 0.1);
+        assert_eq!(miss, None);
+
+        let lines = gizmo_handles_to_overlay_lines(&handles);
+        assert_eq!(lines.len(), 11);
+        for line in &lines {
+            assert!(is_finite3(line.start) && is_finite3(line.end));
+            assert!(line.color[0] > 0.9 && line.color[1] > 0.4 && line.color[2] < 0.3);
+        }
     }
 }

@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 cadr = { workspace = true }
+calibr-ai = { workspace = true }
 calibr-features = { workspace = true, default-features = false }
 calibr-model = { workspace = true }
 calibr-sim = { workspace = true, default-features = false }

@@ -2384,3 +2384,174 @@ fn sketch_finish_centers_camera_on_sketch_centroid_and_bounds_large_scene() -> R
     );
     Ok(())
 }
+
+#[test]
+fn feature_builder_3d_handles_drag_and_chamfer_lifecycle() -> Result<(), AppError> {
+    use calibr_axp::StudioAction;
+
+    use crate::state::ViewportLiveSlice;
+    use crate::viewport_bridge::{new_shared_bridge, sync_bridge_live};
+
+    // 1. Active sketch Extrude emits PushPullArrow anchored at largest profile centroid along +normal.
+    let mut state = StudioState::blank();
+    state.set_viewport_size(1200, 800);
+    state.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: Some(0.0),
+        body_id: None,
+        face_index: None,
+    })?;
+    state.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [0.0, 0.0],
+        max: [40.0, 30.0],
+    })?;
+    state.snap_view(StandardView::Isometric);
+
+    state.open_feature_builder(FeatureBuilderKind::Extrude);
+    assert_eq!(state.active_gizmo_handles.len(), 1);
+    let h1 = state.active_gizmo_handles[0];
+    assert_eq!(h1.kind, GizmoKind::PushPullArrow);
+    assert!((h1.origin[0] - 20.0).abs() < 1e-6);
+    assert!((h1.origin[1] - 15.0).abs() < 1e-6);
+    assert!((h1.origin[2] - 20.0).abs() < 1e-6);
+    assert!((h1.axis[2] - 1.0).abs() < 1e-6);
+
+    // Enabling Direction 2 emits a second opposite-direction PushPullArrow handle with distinct id.
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "direction2".to_owned(),
+        value: "true".to_owned(),
+    })?;
+    assert_eq!(state.active_gizmo_handles.len(), 2);
+    let h_primary = state.active_gizmo_handles[0];
+    let h_dir2 = state.active_gizmo_handles[1];
+    assert_ne!(h_primary.id, h_dir2.id);
+    assert_eq!(h_dir2.kind, GizmoKind::PushPullArrow);
+    assert!((h_dir2.origin[0] - 20.0).abs() < 1e-6);
+    assert!((h_dir2.origin[1] - 15.0).abs() < 1e-6);
+    assert!((h_dir2.origin[2] + 10.0).abs() < 1e-6);
+    assert!((h_dir2.axis[2] + 1.0).abs() < 1e-6);
+
+    // Dragging primary handle updates visual position and primary_value on release with 0 undo pushes.
+    let undo_before = state.history.undo_stack.undo_len();
+    state.start_gizmo_drag_for_handle(h_primary.id, h_primary.kind, [400.0, 400.0]);
+    state.update_gizmo_drag(400.0, 340.0);
+    assert!(state.active_gizmo_handles[0].origin[2] > 20.5);
+    assert!(state.commit_gizmo_drag()?);
+    assert_eq!(state.history.undo_stack.undo_len(), undo_before);
+    let updated_primary = match &state.inspector {
+        InspectorPanel::FeatureBuilder(fb) => {
+            assert_eq!(fb.kind, FeatureBuilderKind::Extrude);
+            state.eval_inline_length_mm(&fb.primary_value)?
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected FeatureBuilder(Extrude) to remain open, got {other:?}"
+            )));
+        }
+    };
+    assert!(updated_primary > 20.5);
+    assert!((state.active_gizmo_handles[0].origin[2] - updated_primary).abs() < 0.02);
+
+    // Dragging Direction 2 handle via ViewportLiveSlice updates direction2_distance cleanly.
+    let bridge = new_shared_bridge(&state);
+    let live = ViewportLiveSlice::new(&state);
+    let h_dir2 = state.active_gizmo_handles[1];
+    state.start_gizmo_drag_for_handle(h_dir2.id, h_dir2.kind, [400.0, 400.0]);
+    live.reset_from_state(&state);
+    live.seed_gizmo_context_from_state(&state);
+    assert!(live.update_gizmo_drag_live(400.0, 460.0));
+    assert!(sync_bridge_live(&bridge, &live));
+    let live_dir2_z = bridge
+        .lock()
+        .map_err(|_| AppError::Render("bridge mutex poisoned".to_owned()))?
+        .latest
+        .gizmo_handles
+        .get(1)
+        .map(|h| h.origin[2])
+        .ok_or_else(|| AppError::Render("missing dir2 handle on bridge".to_owned()))?;
+    assert!(live_dir2_z < -10.5);
+    live.flush_to_state(&mut state);
+    assert!(state.commit_gizmo_drag()?);
+    assert_eq!(state.history.undo_stack.undo_len(), undo_before);
+    let updated_dir2 = match &state.inspector {
+        InspectorPanel::FeatureBuilder(fb) => {
+            assert_eq!(fb.kind, FeatureBuilderKind::Extrude);
+            state.eval_inline_length_mm(&fb.direction2_distance)?
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected FeatureBuilder(Extrude) to remain open, got {other:?}"
+            )));
+        }
+    };
+    assert!(updated_dir2 > 10.5);
+
+    // Closing clears handles.
+    state.close_feature_builder();
+    assert_eq!(state.inspector, InspectorPanel::Hidden);
+    assert!(state.active_gizmo_handles.is_empty());
+
+    // 2. Cut, Fillet, and Chamfer handles on evaluated solid body fallback and Chamfer drag/apply.
+    let mut body_state = StudioState::default();
+    let _ = body_state.evaluate_and_sync_scene()?;
+    body_state.open_feature_builder(FeatureBuilderKind::Cut);
+    assert_eq!(body_state.active_gizmo_handles.len(), 1);
+    assert_eq!(
+        body_state.active_gizmo_handles[0].kind,
+        GizmoKind::PushPullArrow
+    );
+    assert!((body_state.active_gizmo_handles[0].origin[0] - 40.0).abs() < 1e-6);
+    assert!((body_state.active_gizmo_handles[0].origin[1] - 20.0).abs() < 1e-6);
+    assert!((body_state.active_gizmo_handles[0].origin[2] - 6.0).abs() < 1e-6);
+    assert!((body_state.active_gizmo_handles[0].axis[2] + 1.0).abs() < 1e-6);
+
+    body_state.open_feature_builder(FeatureBuilderKind::Fillet);
+    assert_eq!(body_state.active_gizmo_handles.len(), 1);
+    assert_eq!(
+        body_state.active_gizmo_handles[0].kind,
+        GizmoKind::FilletRadiusHandle
+    );
+    assert!((body_state.active_gizmo_handles[0].origin[0] - 40.0).abs() < 1e-6);
+    assert!(body_state.active_gizmo_handles[0].origin[1].abs() < 1e-6);
+    assert!((body_state.active_gizmo_handles[0].origin[2] - 16.0).abs() < 1e-6);
+
+    body_state.open_feature_builder(FeatureBuilderKind::Chamfer);
+    assert_eq!(body_state.active_gizmo_handles.len(), 1);
+    let ch = body_state.active_gizmo_handles[0];
+    assert_eq!(ch.kind, GizmoKind::ChamferDistanceHandle);
+    assert!((ch.origin[0] - 40.0).abs() < 1e-6);
+    assert!(ch.origin[1].abs() < 1e-6);
+    assert!((ch.origin[2] - 16.0).abs() < 1e-6);
+    assert!((ch.axis[1] + std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    assert!((ch.axis[2] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+
+    let body_undo_before = body_state.history.undo_stack.undo_len();
+    body_state.start_gizmo_drag_for_handle(ch.id, ch.kind, [400.0, 400.0]);
+    body_state.update_gizmo_drag(400.0, 340.0);
+    assert!(body_state.active_gizmo_handles[0].length_mm > ch.length_mm);
+    assert!(body_state.commit_gizmo_drag()?);
+    assert_eq!(body_state.history.undo_stack.undo_len(), body_undo_before);
+    let chamfer_d = match &body_state.inspector {
+        InspectorPanel::FeatureBuilder(fb) => {
+            assert_eq!(fb.kind, FeatureBuilderKind::Chamfer);
+            body_state.eval_inline_length_mm(&fb.primary_value)?
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected FeatureBuilder(Chamfer) to remain open, got {other:?}"
+            )));
+        }
+    };
+    assert!(chamfer_d > 1.5);
+
+    body_state.close_feature_builder();
+    assert!(body_state.active_gizmo_handles.is_empty());
+
+    // Applying Chamfer closes the builder and clears handles.
+    body_state.open_feature_builder(FeatureBuilderKind::Chamfer);
+    assert_eq!(body_state.active_gizmo_handles.len(), 1);
+    let _fid = body_state.apply_feature_builder()?;
+    assert_eq!(body_state.inspector, InspectorPanel::Hidden);
+    assert!(body_state.active_gizmo_handles.is_empty());
+    Ok(())
+}

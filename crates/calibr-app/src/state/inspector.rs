@@ -364,6 +364,8 @@ impl StudioState {
                 kind.title()
             ),
         ));
+        self.refresh_gizmo_handles();
+        self.bump_sketch_revision();
     }
 
     /// Closes `InspectorPanel::FeatureBuilder` and resets focus/tool state without mutating the CST.
@@ -375,6 +377,16 @@ impl StudioState {
         self.active_part_collector = None;
         self.text_input_focused = false;
         self.focused_semantic_id = None;
+        if self
+            .active_gizmo_drag
+            .as_ref()
+            .is_some_and(|d| d.feature_builder_target.is_some())
+        {
+            self.active_gizmo_drag = None;
+            self.dim_hud = None;
+        }
+        self.refresh_gizmo_handles();
+        self.bump_sketch_revision();
     }
 
     /// Evaluates and commits the currently open [`InspectorPanel::FeatureBuilder`] into the live
@@ -385,6 +397,13 @@ impl StudioState {
     /// Returns [`AppError`] if no feature builder is open, an input expression is invalid, a
     /// required target body is missing, or parametric B-Rep evaluation fails.
     pub fn apply_feature_builder(&mut self) -> Result<FeatureId, AppError> {
+        if self
+            .active_gizmo_drag
+            .as_ref()
+            .is_some_and(|d| d.feature_builder_target.is_some())
+        {
+            let _ = self.commit_gizmo_drag()?;
+        }
         let builder = match &self.inspector {
             InspectorPanel::FeatureBuilder(fb) => fb.as_ref().clone(),
             _ => {

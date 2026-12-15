@@ -312,6 +312,8 @@ impl StudioState {
                         )));
                     }
                 }
+                self.refresh_gizmo_handles();
+                self.bump_sketch_revision();
                 (
                     format!("Set feature builder {key} = {value}"),
                     json!({ "key": key, "value": value }),

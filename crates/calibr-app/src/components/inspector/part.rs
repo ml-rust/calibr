@@ -857,9 +857,12 @@ pub(super) fn render_feature_builder(
                     &body_chip_label,
                     "Active Body (click to pick)...",
                     Callback::new(move |_| {
-                        if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector {
+                        let mut app = state.write();
+                        if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
                             b.target_body_id = None;
                         }
+                        app.refresh_gizmo_handles();
+                        app.bump_sketch_revision();
                     }),
                 )}
             }
@@ -1175,6 +1178,9 @@ pub(super) fn render_feature_builder(
                         if let InspectorPanel::FeatureBuilder(b) = &mut app.inspector {
                             b.primary_value = next_val;
                         }
+                        app.refresh_gizmo_handles();
+                        app.bump_sketch_revision();
+                        sync_bridge(&bridge.read(), &app);
                     },
                 }
             }
@@ -1264,6 +1270,9 @@ pub(super) fn render_feature_builder(
                                 if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
                                     b.direction2_enabled = !b.direction2_enabled;
                                 }
+                                app.refresh_gizmo_handles();
+                                app.bump_sketch_revision();
+                                sync_bridge(&bridge.read(), &app);
                             }),
                         )}
                     }
@@ -1295,6 +1304,9 @@ pub(super) fn render_feature_builder(
                         if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
                             b.direction2_distance = next_val;
                         }
+                        app.refresh_gizmo_handles();
+                        app.bump_sketch_revision();
+                        sync_bridge(&bridge.read(), &app);
                     },
                 }
             }

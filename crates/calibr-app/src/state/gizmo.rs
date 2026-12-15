@@ -2,16 +2,240 @@
 
 use std::collections::BTreeMap;
 
-use cadr::brep::{EdgeId, FaceId, TessellationLod};
+use cadr::brep::{EdgeId, FaceId, Profile2d, ProfileLoop2d, ProfileSegment2d, TessellationLod};
 use calibr::features::EvaluatorConfig;
 use calibr::model::{BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
-use calibr::view::{DisplayMaterial, GizmoHandle, GizmoKind, pick_gizmo_handle};
+use calibr::sketch::extract_profiles;
+use calibr::view::{DisplayMaterial, GizmoHandle, GizmoKind, OrbitCamera, pick_gizmo_handle};
 
 use super::fea_solve::mesh_aabb;
 use super::inspector::format_persistent_ref_anchor;
-use super::{ActiveGizmoDrag, DimHudState, InspectorPanel, StudioState, explode_axis_label};
+use super::{
+    ActiveGizmoDrag, DimHudState, FeatureBuilderDragTarget, FeatureBuilderKind, InspectorPanel,
+    StudioState, explode_axis_label,
+};
 use crate::document::upsert_param_patch;
 use crate::error::AppError;
+
+pub(crate) const FB_HANDLE_PRIMARY: u32 = 101;
+pub(crate) const FB_HANDLE_DIRECTION2: u32 = 102;
+
+const EDGE_BISECTOR_FALLBACK: [f64; 3] = [
+    0.0,
+    -std::f64::consts::FRAC_1_SQRT_2,
+    std::f64::consts::FRAC_1_SQRT_2,
+];
+
+fn feature_builder_default_value(
+    kind: FeatureBuilderKind,
+    target: FeatureBuilderDragTarget,
+) -> f64 {
+    match (kind, target) {
+        (_, FeatureBuilderDragTarget::Direction2) | (FeatureBuilderKind::Cut, _) => 10.0,
+        (FeatureBuilderKind::Extrude, _) => 20.0,
+        (FeatureBuilderKind::Fillet, _) => 2.0,
+        (FeatureBuilderKind::Chamfer, _) => 1.5,
+        _ => 10.0,
+    }
+}
+
+pub(crate) fn step_feature_builder_gizmo_drag(
+    drag: &mut ActiveGizmoDrag,
+    handles: &mut [GizmoHandle],
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    screen_x: f64,
+    screen_y: f64,
+    mm_per_px: f64,
+) -> f64 {
+    let delta = compute_feature_builder_gizmo_delta(
+        drag,
+        camera,
+        viewport_size,
+        screen_x,
+        screen_y,
+        mm_per_px,
+    );
+    let next_val = (drag.feature_builder_base_value + delta).clamp(0.1, 1000.0);
+    drag.current_delta_mm = next_val - drag.feature_builder_base_value;
+    for h in handles {
+        if h.id == drag.handle_id {
+            update_feature_builder_handle_visual(h, drag, next_val);
+        }
+    }
+    next_val
+}
+
+pub(crate) fn resolve_explode_drag_axis(
+    kind: GizmoKind,
+    base_offset: [f64; 3],
+    delta_mm: f64,
+) -> ([f64; 3], f64) {
+    let (axis_idx, pos_axis, neg_axis) = match kind {
+        GizmoKind::TranslateAxisX => (0usize, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+        GizmoKind::TranslateAxisY => (1usize, [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]),
+        _ => (2usize, [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+    };
+    let signed_dist = base_offset[axis_idx] + delta_mm;
+    if signed_dist >= 0.0 {
+        (pos_axis, signed_dist)
+    } else {
+        (neg_axis, -signed_dist)
+    }
+}
+
+fn insert_edge_selection_params(
+    params: &mut BTreeMap<String, String>,
+    resolved_edge_midpoint: Option<[f64; 3]>,
+) {
+    if let Some(mid) = resolved_edge_midpoint {
+        params.insert(
+            "edges".to_string(),
+            format!(
+                "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
+                mid[0], mid[1], mid[2]
+            ),
+        );
+        params.insert("edge_tol".to_string(), "2 mm".to_string());
+    } else {
+        params.insert("edges".to_string(), "all".to_string());
+    }
+}
+
+fn normalize_nonzero3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len.is_finite() && len > 1e-6 {
+        Some([v[0] / len, v[1] / len, v[2] / len])
+    } else {
+        None
+    }
+}
+
+fn loop_signed_area_and_centroid(lp: &ProfileLoop2d) -> (f64, [f64; 2]) {
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    for seg in &lp.segments {
+        let (t0, t1) = seg.domain();
+        let steps = match seg {
+            ProfileSegment2d::Line { .. } => 1_usize,
+            ProfileSegment2d::Arc { sweep, .. } => {
+                ((sweep.abs() / (std::f64::consts::PI / 16.0)).ceil() as usize).clamp(8, 64)
+            }
+            ProfileSegment2d::Circle { .. } => 64,
+            ProfileSegment2d::Nurbs(_) => 24,
+        };
+        for k in 0..steps {
+            let t = t0 + (t1 - t0) * (k as f64) / (steps as f64);
+            if let Ok(uv) = seg.eval(t)
+                && uv[0].is_finite()
+                && uv[1].is_finite()
+            {
+                pts.push(uv);
+            }
+        }
+    }
+    if pts.is_empty() {
+        return (0.0, [0.0, 0.0]);
+    }
+    if pts.len() >= 3 {
+        let mut area2 = 0.0_f64;
+        let mut cx = 0.0_f64;
+        let mut cy = 0.0_f64;
+        for i in 0..pts.len() {
+            let p0 = pts[i];
+            let p1 = pts[(i + 1) % pts.len()];
+            let cross = p0[0] * p1[1] - p1[0] * p0[1];
+            area2 += cross;
+            cx += (p0[0] + p1[0]) * cross;
+            cy += (p0[1] + p1[1]) * cross;
+        }
+        if area2.abs() > 1e-9 {
+            return (0.5 * area2, [cx / (3.0 * area2), cy / (3.0 * area2)]);
+        }
+    }
+    let inv = 1.0 / (pts.len() as f64);
+    let [sx, sy] = pts
+        .iter()
+        .fold([0.0_f64; 2], |[ax, ay], p| [ax + p[0], ay + p[1]]);
+    (0.0, [sx * inv, sy * inv])
+}
+
+fn profile_centroid_2d(profile: &Profile2d) -> [f64; 2] {
+    let (outer_area, outer_c) = loop_signed_area_and_centroid(&profile.outer);
+    let outer_abs = outer_area.abs();
+    if outer_abs <= 1e-9 || profile.holes.is_empty() {
+        return outer_c;
+    }
+    let mut net_area = outer_abs;
+    let mut mx = outer_c[0] * outer_abs;
+    let mut my = outer_c[1] * outer_abs;
+    for hole in &profile.holes {
+        let (ha, hc) = loop_signed_area_and_centroid(hole);
+        let ha_abs = ha.abs();
+        net_area -= ha_abs;
+        mx -= hc[0] * ha_abs;
+        my -= hc[1] * ha_abs;
+    }
+    if net_area > 1e-9 {
+        [mx / net_area, my / net_area]
+    } else {
+        outer_c
+    }
+}
+
+pub(crate) fn compute_feature_builder_gizmo_delta(
+    drag: &ActiveGizmoDrag,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    screen_x: f64,
+    screen_y: f64,
+    mm_per_px: f64,
+) -> f64 {
+    let p0 = drag.feature_builder_base_origin;
+    let p1 = [
+        p0[0] + drag.feature_builder_axis[0] * 5.0,
+        p0[1] + drag.feature_builder_axis[1] * 5.0,
+        p0[2] + drag.feature_builder_axis[2] * 5.0,
+    ];
+    if let (Some(s0), Some(s1)) = (
+        camera.project_point(p0, viewport_size.0, viewport_size.1),
+        camera.project_point(p1, viewport_size.0, viewport_size.1),
+    ) {
+        let sx = f64::from(s1[0] - s0[0]);
+        let sy = f64::from(s1[1] - s0[1]);
+        let len = sx.hypot(sy);
+        if len > 1e-3 {
+            let dx = screen_x - drag.start_screen[0];
+            let dy = screen_y - drag.start_screen[1];
+            return ((dx * sx + dy * sy) / len) * mm_per_px;
+        }
+    }
+    (drag.start_screen[1] - screen_y) * mm_per_px
+}
+
+pub(crate) fn update_feature_builder_handle_visual(
+    handle: &mut GizmoHandle,
+    drag: &ActiveGizmoDrag,
+    next_val: f64,
+) {
+    match handle.kind {
+        GizmoKind::PushPullArrow => {
+            let delta_offset = next_val.max(1.0) - drag.feature_builder_base_value.max(1.0);
+            handle.origin = [
+                drag.feature_builder_base_origin[0] + drag.feature_builder_axis[0] * delta_offset,
+                drag.feature_builder_base_origin[1] + drag.feature_builder_axis[1] * delta_offset,
+                drag.feature_builder_base_origin[2] + drag.feature_builder_axis[2] * delta_offset,
+            ];
+        }
+        GizmoKind::FilletRadiusHandle | GizmoKind::ChamferDistanceHandle => {
+            let delta_len = next_val - drag.feature_builder_base_value;
+            handle.length_mm = (drag.feature_builder_base_length_mm + delta_len).clamp(6.0, 120.0);
+        }
+        GizmoKind::DraftAngleRing
+        | GizmoKind::TranslateAxisX
+        | GizmoKind::TranslateAxisY
+        | GizmoKind::TranslateAxisZ => {}
+    }
+}
 
 pub(crate) fn compute_gizmo_delta(
     kind: GizmoKind,
@@ -108,18 +332,7 @@ pub(crate) fn build_gizmo_patch_with(
             let rad = delta.abs().clamp(0.5, 12.0);
             let mut params = BTreeMap::new();
             params.insert("radius".to_string(), format!("{rad:.2} mm"));
-            if let Some(mid) = resolved_edge_midpoint {
-                params.insert(
-                    "edges".to_string(),
-                    format!(
-                        "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
-                        mid[0], mid[1], mid[2]
-                    ),
-                );
-                params.insert("edge_tol".to_string(), "2 mm".to_string());
-            } else {
-                params.insert("edges".to_string(), "all".to_string());
-            }
+            insert_edge_selection_params(&mut params, resolved_edge_midpoint);
             let mut decl = FeatureDecl::new(fid, "fillet", format!("Fillet R{rad:.1}"))
                 .with_deps(deps)
                 .with_params(params);
@@ -130,6 +343,23 @@ pub(crate) fn build_gizmo_patch_with(
                     feature: Box::new(decl),
                 }),
                 format!("Fillet R{rad:.2} mm"),
+            ))
+        }
+        GizmoKind::ChamferDistanceHandle => {
+            let dist = delta.abs().clamp(0.2, 12.0);
+            let mut params = BTreeMap::new();
+            params.insert("distance".to_string(), format!("{dist:.2} mm"));
+            insert_edge_selection_params(&mut params, resolved_edge_midpoint);
+            let mut decl = FeatureDecl::new(fid, "chamfer", format!("Chamfer C{dist:.1}"))
+                .with_deps(deps)
+                .with_params(params);
+            decl.body = Some(drag.target_body);
+            Some((
+                CstPatch::single(PatchOp::InsertFeature {
+                    before,
+                    feature: Box::new(decl),
+                }),
+                format!("Chamfer C{dist:.2} mm"),
             ))
         }
         GizmoKind::DraftAngleRing => {
@@ -255,11 +485,12 @@ impl StudioState {
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-        self.world_triad_anchor = Some([
+        let fallback_top_center = [
             0.5 * (bmin[0] + bmax[0]),
             0.5 * (bmin[1] + bmax[1]),
             bmax[2],
-        ]);
+        ];
+        self.world_triad_anchor = Some(fallback_top_center);
         self.inspector = InspectorPanel::DirectEdit {
             title,
             op_name: op_name.to_string(),
@@ -277,6 +508,11 @@ impl StudioState {
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let fallback_top_center = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            bmax[2],
+        ];
         let diag = ((bmax[0] - bmin[0]).powi(2)
             + (bmax[1] - bmin[1]).powi(2)
             + (bmax[2] - bmin[2]).powi(2))
@@ -326,20 +562,143 @@ impl StudioState {
             return;
         }
 
+        if let InspectorPanel::FeatureBuilder(ref fb) = self.inspector {
+            match fb.kind {
+                FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut => {
+                    let default_depth =
+                        feature_builder_default_value(fb.kind, FeatureBuilderDragTarget::Primary);
+                    let primary_dist = self
+                        .eval_inline_length_mm(&fb.primary_value)
+                        .unwrap_or(default_depth)
+                        .clamp(0.1, 1000.0);
+                    let sketch_anchor = self.active_sketch.as_ref().and_then(|(sk, _)| {
+                        extract_profiles(sk).ok().and_then(|profiles| {
+                            profiles
+                                .into_iter()
+                                .max_by(|a, b| a.area.total_cmp(&b.area))
+                                .map(|ep| {
+                                    (
+                                        sk.plane.lift_point(profile_centroid_2d(&ep.profile)),
+                                        sk.plane.normal(),
+                                    )
+                                })
+                        })
+                    });
+                    let (base_anchor, plane_normal) = sketch_anchor.unwrap_or_else(|| {
+                        let fallback_normal = self
+                            .active_sketch
+                            .as_ref()
+                            .map_or([0.0, 0.0, 1.0], |(sk, _)| sk.plane.normal());
+                        (fallback_top_center, fallback_normal)
+                    });
+                    let plane_n = normalize_nonzero3(plane_normal).unwrap_or([0.0, 0.0, 1.0]);
+                    let dir1 = if fb.kind == FeatureBuilderKind::Cut {
+                        [-plane_n[0], -plane_n[1], -plane_n[2]]
+                    } else {
+                        plane_n
+                    };
+                    let make_push_pull = |id: u32, dir: [f64; 3], dist: f64| {
+                        let offset = dist.max(1.0);
+                        GizmoHandle {
+                            id,
+                            kind: GizmoKind::PushPullArrow,
+                            origin: [
+                                base_anchor[0] + dir[0] * offset,
+                                base_anchor[1] + dir[1] * offset,
+                                base_anchor[2] + dir[2] * offset,
+                            ],
+                            axis: dir,
+                            length_mm: arrow_len,
+                            hit_radius_px: 14.0,
+                            active: false,
+                        }
+                    };
+                    self.active_gizmo_handles.push(make_push_pull(
+                        FB_HANDLE_PRIMARY,
+                        dir1,
+                        primary_dist,
+                    ));
+                    if fb.direction2_enabled {
+                        let dir2_dist = self
+                            .eval_inline_length_mm(&fb.direction2_distance)
+                            .unwrap_or_else(|_| {
+                                feature_builder_default_value(
+                                    fb.kind,
+                                    FeatureBuilderDragTarget::Direction2,
+                                )
+                            })
+                            .clamp(0.1, 1000.0);
+                        let dir2 = [-dir1[0], -dir1[1], -dir1[2]];
+                        self.active_gizmo_handles.push(make_push_pull(
+                            FB_HANDLE_DIRECTION2,
+                            dir2,
+                            dir2_dist,
+                        ));
+                    }
+                }
+                FeatureBuilderKind::Fillet | FeatureBuilderKind::Chamfer => {
+                    let target_body = fb
+                        .target_body_id
+                        .map(BodyId)
+                        .unwrap_or_else(|| self.active_body_id());
+                    let selected_edge = self
+                        .scene
+                        .selection
+                        .selected_edges
+                        .iter()
+                        .find(|&&(bid, _)| bid == target_body)
+                        .or_else(|| self.scene.selection.selected_edges.iter().next())
+                        .copied();
+                    let (mn, mx) = self
+                        .scene
+                        .bodies
+                        .get(&target_body)
+                        .and_then(|b| mesh_aabb(&b.mesh.welded_positions))
+                        .unwrap_or((bmin, bmax));
+                    let fallback_mid = [0.5 * (mn[0] + mx[0]), mn[1], mx[2]];
+                    let (edge_mid, edge_bisector) = if let Some((bid, eid)) = selected_edge {
+                        let mid = self.resolve_edge_midpoint(bid, eid).unwrap_or(fallback_mid);
+                        let bisector = self.resolve_edge_outward_bisector(bid, eid);
+                        (mid, bisector)
+                    } else {
+                        (fallback_mid, EDGE_BISECTOR_FALLBACK)
+                    };
+                    let handle_kind = if fb.kind == FeatureBuilderKind::Fillet {
+                        GizmoKind::FilletRadiusHandle
+                    } else {
+                        GizmoKind::ChamferDistanceHandle
+                    };
+                    let default_val =
+                        feature_builder_default_value(fb.kind, FeatureBuilderDragTarget::Primary);
+                    let val = self
+                        .eval_inline_length_mm(&fb.primary_value)
+                        .unwrap_or(default_val)
+                        .clamp(0.1, 1000.0);
+                    self.active_gizmo_handles.push(GizmoHandle {
+                        id: FB_HANDLE_PRIMARY,
+                        kind: handle_kind,
+                        origin: edge_mid,
+                        axis: edge_bisector,
+                        length_mm: (arrow_len * 0.55 + val).clamp(6.0, 120.0),
+                        hit_radius_px: 14.0,
+                        active: false,
+                    });
+                }
+                FeatureBuilderKind::Revolve
+                | FeatureBuilderKind::Hole
+                | FeatureBuilderKind::Shell
+                | FeatureBuilderKind::Draft => {}
+            }
+            return;
+        }
+
         if let Some(&(bid, fid)) = self.scene.selection.selected_faces.iter().next() {
             let (origin, normal) = self
                 .last_eval
                 .as_ref()
                 .and_then(|ev| ev.bodies.get(&bid))
                 .and_then(|b| b.solid.face_plane_info(fid).ok())
-                .unwrap_or((
-                    [
-                        0.5 * (bmin[0] + bmax[0]),
-                        0.5 * (bmin[1] + bmax[1]),
-                        bmax[2],
-                    ],
-                    [0.0, 0.0, 1.0],
-                ));
+                .unwrap_or((fallback_top_center, [0.0, 0.0, 1.0]));
             self.active_gizmo_handles.push(GizmoHandle {
                 id: 1,
                 kind: GizmoKind::PushPullArrow,
@@ -453,6 +812,57 @@ impl StudioState {
             h.active = h.id == handle_id;
         }
         let is_explode = self.inspector == InspectorPanel::ExplodedView;
+        let fb_target = if let InspectorPanel::FeatureBuilder(ref fb) = self.inspector {
+            match fb.kind {
+                FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut
+                    if kind == GizmoKind::PushPullArrow =>
+                {
+                    if handle_id == FB_HANDLE_DIRECTION2 && fb.direction2_enabled {
+                        Some(FeatureBuilderDragTarget::Direction2)
+                    } else {
+                        Some(FeatureBuilderDragTarget::Primary)
+                    }
+                }
+                FeatureBuilderKind::Fillet if kind == GizmoKind::FilletRadiusHandle => {
+                    Some(FeatureBuilderDragTarget::Primary)
+                }
+                FeatureBuilderKind::Chamfer if kind == GizmoKind::ChamferDistanceHandle => {
+                    Some(FeatureBuilderDragTarget::Primary)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (fb_base_value, fb_base_origin, fb_axis, fb_base_length_mm) = if let (
+            Some(target),
+            InspectorPanel::FeatureBuilder(fb),
+        ) =
+            (fb_target, &self.inspector)
+        {
+            let raw = match target {
+                FeatureBuilderDragTarget::Primary => fb.primary_value.as_str(),
+                FeatureBuilderDragTarget::Direction2 => fb.direction2_distance.as_str(),
+            };
+            let default_val = feature_builder_default_value(fb.kind, target);
+            let base_val = self
+                .eval_inline_length_mm(raw)
+                .unwrap_or(default_val)
+                .clamp(0.1, 1000.0);
+            let matched = self
+                .active_gizmo_handles
+                .iter()
+                .find(|h| h.id == handle_id)
+                .or_else(|| self.active_gizmo_handles.iter().find(|h| h.kind == kind));
+            (
+                base_val,
+                matched.map_or([0.0, 0.0, 0.0], |h| h.origin),
+                matched.map_or([0.0, 0.0, 1.0], |h| h.axis),
+                matched.map_or(15.0, |h| h.length_mm),
+            )
+        } else {
+            (0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0)
+        };
         let target_body = if is_explode {
             self.explode_draft_body_id
                 .map(BodyId)
@@ -496,6 +906,11 @@ impl StudioState {
             target_body,
             target_face,
             target_edge,
+            feature_builder_target: fb_target,
+            feature_builder_base_value: fb_base_value,
+            feature_builder_base_origin: fb_base_origin,
+            feature_builder_axis: fb_axis,
+            feature_builder_base_length_mm: fb_base_length_mm,
             explode_base_steps,
             explode_base_factor,
             explode_base_offset,
@@ -507,19 +922,35 @@ impl StudioState {
         });
         let (title, field_name) = if is_explode {
             ("Explode Step", "distance")
+        } else if let Some(target) = fb_target {
+            match (kind, target) {
+                (GizmoKind::PushPullArrow, FeatureBuilderDragTarget::Direction2) => {
+                    ("Direction 2 Depth", "depth2")
+                }
+                (GizmoKind::PushPullArrow, _) => ("Extrude Depth", "depth"),
+                (GizmoKind::FilletRadiusHandle, _) => ("Fillet Radius", "radius"),
+                (GizmoKind::ChamferDistanceHandle, _) => ("Chamfer Distance", "distance"),
+                _ => ("Feature Parameter", "value"),
+            }
         } else {
             match kind {
                 GizmoKind::PushPullArrow => ("Push / Pull Face", "delta"),
                 GizmoKind::FilletRadiusHandle => ("Fillet Radius", "radius"),
+                GizmoKind::ChamferDistanceHandle => ("Chamfer Distance", "distance"),
                 GizmoKind::DraftAngleRing => ("Draft Angle", "angle"),
                 GizmoKind::TranslateAxisX
                 | GizmoKind::TranslateAxisY
                 | GizmoKind::TranslateAxisZ => ("Move / Extrude", "distance"),
             }
         };
+        let initial_hud_val = if fb_target.is_some() {
+            format!("{fb_base_value:.2} mm")
+        } else {
+            "0.00 mm".to_string()
+        };
         self.dim_hud = Some(DimHudState {
             title: title.to_string(),
-            fields: vec![(field_name.to_string(), "0.00 mm".to_string())],
+            fields: vec![(field_name.to_string(), initial_hud_val)],
             active_idx: 0,
         });
         self.bump_sketch_revision();
@@ -549,13 +980,114 @@ impl StudioState {
     }
 
     pub(super) fn resolve_edge_midpoint(&self, bid: BodyId, eid: EdgeId) -> Option<[f64; 3]> {
-        let body = self.scene.bodies.get(&bid)?;
-        let edge = body.mesh.edges.iter().find(|e| e.edge == eid)?;
-        if edge.vertex_indices.is_empty() {
-            return None;
+        if let Some(body) = self.scene.bodies.get(&bid)
+            && let Some(edge) = body.mesh.edges.iter().find(|e| e.edge == eid)
+            && !edge.vertex_indices.is_empty()
+        {
+            let n = edge.vertex_indices.len();
+            if n == 1 {
+                return body
+                    .mesh
+                    .welded_positions
+                    .get(edge.vertex_indices[0])
+                    .copied();
+            }
+            if n % 2 == 1 {
+                let mid_vi = edge.vertex_indices[n / 2];
+                return body.mesh.welded_positions.get(mid_vi).copied();
+            }
+            let vi_a = edge.vertex_indices[n / 2 - 1];
+            let vi_b = edge.vertex_indices[n / 2];
+            if let (Some(pa), Some(pb)) = (
+                body.mesh.welded_positions.get(vi_a),
+                body.mesh.welded_positions.get(vi_b),
+            ) {
+                return Some([
+                    0.5 * (pa[0] + pb[0]),
+                    0.5 * (pa[1] + pb[1]),
+                    0.5 * (pa[2] + pb[2]),
+                ]);
+            }
         }
-        let mid_vi = edge.vertex_indices[edge.vertex_indices.len() / 2];
-        body.mesh.welded_positions.get(mid_vi).copied()
+        let (solid, _) = self.body_solid_and_history(bid)?;
+        let edge = solid.model.edges.get(eid)?;
+        let t_mid = 0.5 * (edge.t_range.0 + edge.t_range.1);
+        edge.curve.try_eval(t_mid).ok()
+    }
+
+    pub(super) fn resolve_edge_outward_bisector(&self, bid: BodyId, eid: EdgeId) -> [f64; 3] {
+        if let Some(body) = self.scene.bodies.get(&bid)
+            && let Some(edge) = body.mesh.edges.iter().find(|e| e.edge == eid)
+            && edge.vertex_indices.len() >= 2
+        {
+            let seg_idx = (edge.vertex_indices.len() - 1) / 2;
+            let va = edge.vertex_indices[seg_idx];
+            let vb = edge.vertex_indices[seg_idx + 1];
+            let mut per_face: BTreeMap<FaceId, [f64; 3]> = BTreeMap::new();
+            for (tri_idx, tri) in body.mesh.welded_triangles.iter().enumerate() {
+                if tri.contains(&va)
+                    && tri.contains(&vb)
+                    && let (Some(&fid), Some(tri_n)) = (
+                        body.mesh.triangle_faces.get(tri_idx),
+                        body.mesh.face_normals.get(tri_idx),
+                    )
+                {
+                    let avg_n = [
+                        (tri_n[0][0] + tri_n[1][0] + tri_n[2][0]) / 3.0,
+                        (tri_n[0][1] + tri_n[1][1] + tri_n[2][1]) / 3.0,
+                        (tri_n[0][2] + tri_n[1][2] + tri_n[2][2]) / 3.0,
+                    ];
+                    let entry = per_face.entry(fid).or_insert([0.0, 0.0, 0.0]);
+                    entry[0] += avg_n[0];
+                    entry[1] += avg_n[1];
+                    entry[2] += avg_n[2];
+                }
+            }
+            if !per_face.is_empty() {
+                let mut sum = [0.0_f64; 3];
+                for fn_raw in per_face.into_values() {
+                    if let Some(unit_n) = normalize_nonzero3(fn_raw) {
+                        sum[0] += unit_n[0];
+                        sum[1] += unit_n[1];
+                        sum[2] += unit_n[2];
+                    }
+                }
+                if let Some(bisector) = normalize_nonzero3(sum) {
+                    return bisector;
+                }
+            }
+        }
+        if let Some((solid, _)) = self.body_solid_and_history(bid) {
+            let mut sum = [0.0_f64; 3];
+            for fid in solid.face_ids() {
+                if solid
+                    .face_edge_ids(fid)
+                    .is_ok_and(|eids| eids.contains(&eid))
+                {
+                    let n_opt = solid
+                        .face_plane_info(fid)
+                        .map(|(_, n)| n)
+                        .ok()
+                        .or_else(|| solid.face_signature(fid).ok().map(|s| s.normal))
+                        .or_else(|| {
+                            solid
+                                .model
+                                .faces
+                                .get(fid)
+                                .map(|f| f.face_normal_at(0.0, 0.0))
+                        });
+                    if let Some(n) = n_opt.and_then(normalize_nonzero3) {
+                        sum[0] += n[0];
+                        sum[1] += n[1];
+                        sum[2] += n[2];
+                    }
+                }
+            }
+            if let Some(bisector) = normalize_nonzero3(sum) {
+                return bisector;
+            }
+        }
+        EDGE_BISECTOR_FALLBACK
     }
 
     pub(super) fn build_gizmo_patch(&self, drag: &ActiveGizmoDrag) -> Option<(CstPatch, String)> {
@@ -586,9 +1118,29 @@ impl StudioState {
     /// `dim_hud` readout, and previews the staged geometry without mutating `self.history.doc`.
     pub fn update_gizmo_drag(&mut self, screen_x: f64, screen_y: f64) {
         let mm_per_px = self.pixel_pick_tolerance(1.0).max(0.15);
+        let camera = self.scene.camera;
+        let viewport_size = self.viewport_size;
         let Some(ref mut drag) = self.active_gizmo_drag else {
             return;
         };
+        if drag.feature_builder_target.is_some() {
+            let next_val = step_feature_builder_gizmo_drag(
+                drag,
+                &mut self.active_gizmo_handles,
+                &camera,
+                viewport_size,
+                screen_x,
+                screen_y,
+                mm_per_px,
+            );
+            if let Some(ref mut hud) = self.dim_hud
+                && let Some(slot) = hud.fields.first_mut()
+            {
+                slot.1 = format!("{next_val:.2} mm");
+            }
+            self.bump_sketch_revision();
+            return;
+        }
         let delta =
             compute_gizmo_delta(drag.kind, drag.start_screen, screen_x, screen_y, mm_per_px);
         drag.current_delta_mm = delta;
@@ -597,33 +1149,29 @@ impl StudioState {
         } else {
             "mm"
         };
+        let explode_step = drag.explode_base_steps.as_ref().map(|_| {
+            (
+                drag.kind,
+                drag.explode_base_offset,
+                drag.explode_base_factor,
+                drag.target_body,
+            )
+        });
         if let Some(ref mut hud) = self.dim_hud
             && let Some(slot) = hud.fields.first_mut()
         {
             slot.1 = format!("{delta:+.2} {unit}");
         }
-        let drag_snapshot = drag.clone();
-        if drag_snapshot.explode_base_steps.is_some() {
-            let (axis_idx, pos_axis, neg_axis) = match drag_snapshot.kind {
-                GizmoKind::TranslateAxisX => (0usize, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
-                GizmoKind::TranslateAxisY => (1usize, [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]),
-                _ => (2usize, [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
-            };
-            let base_along = drag_snapshot.explode_base_offset[axis_idx];
-            let signed_dist = base_along + delta;
-            let (unit_axis, abs_dist) = if signed_dist >= 0.0 {
-                (pos_axis, signed_dist)
-            } else {
-                (neg_axis, -signed_dist)
-            };
-            if drag_snapshot.explode_base_factor <= 1e-6 {
+        if let Some((kind, base_offset, base_factor, target_body)) = explode_step {
+            let (unit_axis, abs_dist) = resolve_explode_drag_axis(kind, base_offset, delta);
+            if base_factor <= 1e-6 {
                 self.explode_steps.clear();
                 self.explode_factor = 1.0;
             } else if self.explode_factor <= 1e-6 {
                 self.explode_factor = 1.0;
             }
             let full_dist = abs_dist / self.explode_factor.max(1e-6);
-            self.add_or_update_explode_step(drag_snapshot.target_body.0, unit_axis, full_dist);
+            self.add_or_update_explode_step(target_body.0, unit_axis, full_dist);
             if let Some(ref mut hud) = self.dim_hud
                 && let Some(slot) = hud.fields.first_mut()
             {
@@ -631,8 +1179,11 @@ impl StudioState {
             }
             return;
         }
-        if let Some((patch, _)) = self.build_gizmo_patch(&drag_snapshot) {
-            let mut preview_doc = drag_snapshot.base_cst.clone();
+        let Some(drag_ref) = self.active_gizmo_drag.as_ref() else {
+            return;
+        };
+        if let Some((patch, _)) = self.build_gizmo_patch(drag_ref) {
+            let mut preview_doc = drag_ref.base_cst.clone();
             if preview_doc.apply_patch(&patch).is_ok() {
                 let active_sketches = self.active_sketches_map();
                 if let Ok(eval) = calibr::features::evaluate_document(
@@ -686,6 +1237,12 @@ impl StudioState {
             self.bump_sketch_revision();
             return true;
         }
+        if drag.feature_builder_target.is_some() {
+            self.refresh_gizmo_handles();
+            self.toast = Some((false, "Feature Builder gizmo drag canceled".to_string()));
+            self.bump_sketch_revision();
+            return true;
+        }
         self.history.doc = drag.base_cst;
         self.last_eval_digest = None;
         if !self.history.doc.features().is_empty() {
@@ -709,6 +1266,31 @@ impl StudioState {
             h.active = false;
         }
         self.dim_hud = None;
+        if let Some(target) = drag.feature_builder_target {
+            let next_val =
+                (drag.feature_builder_base_value + drag.current_delta_mm).clamp(0.1, 1000.0);
+            let formatted = format!("{next_val:.2} mm");
+            let mut updated = false;
+            let param_label = match target {
+                FeatureBuilderDragTarget::Primary => "parameter",
+                FeatureBuilderDragTarget::Direction2 => "Direction 2 depth",
+            };
+            if let InspectorPanel::FeatureBuilder(ref mut fb) = self.inspector {
+                match target {
+                    FeatureBuilderDragTarget::Primary => fb.primary_value = formatted.clone(),
+                    FeatureBuilderDragTarget::Direction2 => {
+                        fb.direction2_distance = formatted.clone();
+                    }
+                }
+                updated = true;
+            }
+            self.refresh_gizmo_handles();
+            self.bump_sketch_revision();
+            if updated {
+                self.toast = Some((false, format!("Updated {param_label}: {formatted}")));
+            }
+            return Ok(updated);
+        }
         if drag.explode_base_steps.is_some() {
             self.refresh_gizmo_handles();
             self.toast = Some((

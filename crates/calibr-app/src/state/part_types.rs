@@ -315,6 +315,15 @@ pub(super) fn explode_axis_index(axis: [f64; 3]) -> usize {
     }
 }
 
+/// Target parameter driven by an interactive 3D Feature Builder gizmo drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FeatureBuilderDragTarget {
+    /// Drives `FeatureBuilderState::primary_value`.
+    Primary,
+    /// Drives `FeatureBuilderState::direction2_distance`.
+    Direction2,
+}
+
 /// Active interactive 3D gizmo drag session with zero-mutation rollback on `Esc`
 /// and atomic single-`Ctrl+Z` commit on pointer-up.
 #[derive(Debug, Clone)]
@@ -335,6 +344,16 @@ pub struct ActiveGizmoDrag {
     pub target_face: Option<FaceId>,
     /// Optional picked edge anchor.
     pub target_edge: Option<EdgeId>,
+    /// Open Feature Builder parameter target when dragging a Feature Builder handle (`None` for Direct Edit / Explode).
+    pub feature_builder_target: Option<FeatureBuilderDragTarget>,
+    /// Pre-drag scalar value (in mm) of the targeted Feature Builder field at drag start.
+    pub feature_builder_base_value: f64,
+    /// Handle world-space origin `[x, y, z]` captured at drag start for live visual updates.
+    pub feature_builder_base_origin: [f64; 3],
+    /// Handle unit axis `[ax, ay, az]` captured at drag start.
+    pub feature_builder_axis: [f64; 3],
+    /// Handle visual length in millimetres captured at drag start.
+    pub feature_builder_base_length_mm: f64,
     /// Pre-drag exploded-view step snapshot captured when dragging inside `ExplodedView`.
     pub explode_base_steps: Option<Vec<ExplodeStepEntry>>,
     /// Pre-drag `explode_factor` captured when dragging inside `ExplodedView`.

@@ -9,12 +9,15 @@ use calibr::features::EvaluatorConfig;
 use calibr::model::{BodyId, ConfigId, FeatureId};
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchConstraintId, SketchPlane};
 use calibr::view::{
-    CadScene, DisplayMaterial, HoverState, NavAction, OrbitCamera, SceneBody, SceneBvh,
+    CadScene, DisplayMaterial, GizmoHandle, HoverState, NavAction, OrbitCamera, SceneBody, SceneBvh,
 };
 
 use super::core::{orbit_camera_by, pan_camera_by, zoom_camera_by};
 use super::explode::translate_scene_body_delta;
-use super::gizmo::{build_gizmo_patch_with, compute_gizmo_delta};
+use super::gizmo::{
+    build_gizmo_patch_with, compute_gizmo_delta, resolve_explode_drag_axis,
+    step_feature_builder_gizmo_drag,
+};
 use super::picking::{hover_pick_with_bvh, pixel_pick_tolerance_for};
 use super::sketch::{
     is_sketch_draw_tool_active_parts, pick_sketch_constraint_hover_at_parts,
@@ -123,6 +126,8 @@ pub struct ViewportLiveData {
     pub sketch_dirty: bool,
     /// Active interactive 3D gizmo drag session, if any.
     pub active_gizmo_drag: Option<ActiveGizmoDrag>,
+    /// Mirrored pickable 3D gizmo handles for off-VDOM Feature Builder visual tracking.
+    pub active_gizmo_handles: Vec<GizmoHandle>,
     /// Invariant evaluation context captured when gizmo drag started.
     pub gizmo_context: Option<LiveGizmoContext>,
     /// Most recent screen coordinate `[x, y]` during a gizmo drag.
@@ -183,6 +188,7 @@ impl ViewportLiveData {
             active_sketch_drag: state.active_sketch_drag.clone(),
             sketch_dirty: false,
             active_gizmo_drag: state.active_gizmo_drag.clone(),
+            active_gizmo_handles: state.active_gizmo_handles.clone(),
             gizmo_context: None,
             last_gizmo_screen: None,
             preview_bodies: None,
@@ -213,6 +219,8 @@ pub struct LiveBridgeDelta {
     pub sketch_override: Option<LiveSketchDelta>,
     /// Staged body mesh overrides when `gizmo_dirty` produced preview meshes.
     pub preview_bodies: Option<BTreeMap<BodyId, SceneBody>>,
+    /// Updated 3D gizmo handles when a Feature Builder handle moves live during drag.
+    pub gizmo_handles: Option<Vec<GizmoHandle>>,
 }
 
 /// Sketch overlay fields transferred by [`LiveBridgeDelta`].
@@ -332,6 +340,7 @@ impl ViewportLiveSlice {
         }
         if !data.gizmo_dirty {
             data.active_gizmo_drag = state.active_gizmo_drag.clone();
+            data.active_gizmo_handles = state.active_gizmo_handles.clone();
         }
         if state.geometry_revision != data.bvh_geometry_revision
             || data.synced_active_tab_id != tab_id
@@ -443,6 +452,7 @@ impl ViewportLiveSlice {
         };
         if let Ok(mut data) = self.data.lock() {
             data.active_gizmo_drag = Some(drag.clone());
+            data.active_gizmo_handles = state.active_gizmo_handles.clone();
             data.gizmo_context = Some(ctx);
             data.last_gizmo_screen = Some(drag.start_screen);
             data.preview_bodies = None;
@@ -710,56 +720,85 @@ impl ViewportLiveSlice {
 
     /// Updates the live gizmo drag delta and stages preview body meshes off-VDOM with zero undo pushes.
     pub fn update_gizmo_drag_live(&self, screen_x: f64, screen_y: f64) -> bool {
-        let (drag_snap, ctx_opt, camera_eye) = {
+        let (explode_work, cst_work) = {
             let Ok(mut data) = self.data.lock() else {
                 return false;
             };
             let mm_per_px =
                 pixel_pick_tolerance_for(&data.camera, data.viewport_size, 1.0).max(0.15);
-            let Some(ref mut drag) = data.active_gizmo_drag else {
+            let camera = data.camera;
+            let viewport_size = data.viewport_size;
+            let data_ref = &mut *data;
+            let Some(ref mut drag) = data_ref.active_gizmo_drag else {
                 return false;
             };
+            if drag.feature_builder_target.is_some() {
+                let next_val = step_feature_builder_gizmo_drag(
+                    drag,
+                    &mut data_ref.active_gizmo_handles,
+                    &camera,
+                    viewport_size,
+                    screen_x,
+                    screen_y,
+                    mm_per_px,
+                );
+                data_ref.last_gizmo_screen = Some([screen_x, screen_y]);
+                data_ref.gizmo_dim_label = Some(format!("{next_val:.2} mm"));
+                data_ref.gizmo_dirty = true;
+                drop(data);
+                self.bump_revision();
+                return true;
+            }
             let delta =
                 compute_gizmo_delta(drag.kind, drag.start_screen, screen_x, screen_y, mm_per_px);
             drag.current_delta_mm = delta;
-            let drag_snap = drag.clone();
-            let unit = if drag_snap.kind == calibr::view::GizmoKind::DraftAngleRing {
+            let unit = if drag.kind == calibr::view::GizmoKind::DraftAngleRing {
                 "deg"
             } else {
                 "mm"
             };
-            data.last_gizmo_screen = Some([screen_x, screen_y]);
-            data.gizmo_dim_label = Some(format!("{delta:+.2} {unit}"));
-            data.gizmo_dirty = true;
-            (drag_snap, data.gizmo_context.clone(), data.camera.eye)
-        };
-
-        let Some(ctx) = ctx_opt else {
-            self.bump_revision();
-            return true;
-        };
-
-        if drag_snap.explode_base_steps.is_some() {
-            let (axis_idx, pos_axis, neg_axis) = match drag_snap.kind {
-                calibr::view::GizmoKind::TranslateAxisX => {
-                    (0usize, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0])
+            data_ref.last_gizmo_screen = Some([screen_x, screen_y]);
+            data_ref.gizmo_dim_label = Some(format!("{delta:+.2} {unit}"));
+            data_ref.gizmo_dirty = true;
+            if let Some(ctx) = data_ref.gizmo_context.as_ref() {
+                if drag.explode_base_steps.is_some() {
+                    (
+                        Some((
+                            drag.kind,
+                            drag.explode_base_offset,
+                            drag.explode_base_factor,
+                            drag.target_body,
+                            delta,
+                            ctx.explode_factor,
+                            ctx.explode_base_body.clone(),
+                            camera.eye,
+                        )),
+                        None,
+                    )
+                } else {
+                    (None, Some((drag.clone(), ctx.clone())))
                 }
-                calibr::view::GizmoKind::TranslateAxisY => {
-                    (1usize, [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])
-                }
-                _ => (2usize, [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
-            };
-            let base_along = drag_snap.explode_base_offset[axis_idx];
-            let signed_dist = base_along + drag_snap.current_delta_mm;
-            let (unit_axis, abs_dist) = if signed_dist >= 0.0 {
-                (pos_axis, signed_dist)
             } else {
-                (neg_axis, -signed_dist)
-            };
-            let factor = if drag_snap.explode_base_factor <= 1e-6 {
+                (None, None)
+            }
+        };
+
+        if let Some((
+            kind,
+            base_offset,
+            base_factor,
+            target_body,
+            delta_mm,
+            explode_factor,
+            explode_base_body,
+            camera_eye,
+        )) = explode_work
+        {
+            let (unit_axis, abs_dist) = resolve_explode_drag_axis(kind, base_offset, delta_mm);
+            let factor = if base_factor <= 1e-6 {
                 1.0
             } else {
-                ctx.explode_factor.max(1e-6)
+                explode_factor.max(1e-6)
             };
             let full_dist = abs_dist / factor;
             let target_offset = [
@@ -768,19 +807,19 @@ impl ViewportLiveSlice {
                 unit_axis[2] * abs_dist,
             ];
             let delta = [
-                target_offset[0] - drag_snap.explode_base_offset[0],
-                target_offset[1] - drag_snap.explode_base_offset[1],
-                target_offset[2] - drag_snap.explode_base_offset[2],
+                target_offset[0] - base_offset[0],
+                target_offset[1] - base_offset[1],
+                target_offset[2] - base_offset[2],
             ];
             if let Ok(mut data) = self.data.lock() {
                 data.gizmo_dim_label = Some(format!(
                     "{full_dist:.1} mm ({})",
                     explode_axis_label(unit_axis)
                 ));
-                if let Some(mut body) = ctx.explode_base_body {
+                if let Some(mut body) = explode_base_body {
                     translate_scene_body_delta(&mut body, delta, camera_eye);
                     let mut bodies = BTreeMap::new();
-                    bodies.insert(drag_snap.target_body, body);
+                    bodies.insert(target_body, body);
                     data.preview_bodies = Some(bodies);
                 }
                 self.bump_revision();
@@ -788,17 +827,19 @@ impl ViewportLiveSlice {
             return true;
         }
 
-        if let Some((patch, _)) = build_gizmo_patch_with(
-            &drag_snap,
-            &drag_snap.base_cst,
-            ctx.next_fid,
-            ctx.deps,
-            ctx.before,
-            ctx.resolved_face_anchor.as_deref(),
-            ctx.resolved_edge_midpoint,
-            ctx.pull_direction,
-        ) {
-            let mut preview_doc = drag_snap.base_cst.clone();
+        if let Some((drag_snap, ctx)) = cst_work
+            && let Some((patch, _)) = build_gizmo_patch_with(
+                &drag_snap,
+                &drag_snap.base_cst,
+                ctx.next_fid,
+                ctx.deps,
+                ctx.before,
+                ctx.resolved_face_anchor.as_deref(),
+                ctx.resolved_edge_midpoint,
+                ctx.pull_direction,
+            )
+        {
+            let mut preview_doc = drag_snap.base_cst;
             if preview_doc.apply_patch(&patch).is_ok()
                 && let Ok(eval) = calibr::features::evaluate_document(
                     &preview_doc,
@@ -857,6 +898,16 @@ impl ViewportLiveSlice {
         } else {
             None
         };
+        let gizmo_handles = if data.gizmo_dirty
+            && data
+                .active_gizmo_drag
+                .as_ref()
+                .is_some_and(|d| d.feature_builder_target.is_some())
+        {
+            Some(data.active_gizmo_handles.clone())
+        } else {
+            None
+        };
         Some(LiveBridgeDelta {
             live_revision: rev,
             camera: data.camera_dirty.then_some(data.camera),
@@ -867,6 +918,7 @@ impl ViewportLiveSlice {
             } else {
                 None
             },
+            gizmo_handles,
         })
     }
 
@@ -922,15 +974,20 @@ impl ViewportLiveSlice {
             data.sketch_dirty = false;
         }
         let explode_screen = if data.gizmo_dirty {
-            let is_explode = data
-                .active_gizmo_drag
-                .as_ref()
-                .is_some_and(|d| d.explode_base_steps.is_some());
+            let (is_explode, is_fb) = data.active_gizmo_drag.as_ref().map_or((false, false), |d| {
+                (
+                    d.explode_base_steps.is_some(),
+                    d.feature_builder_target.is_some(),
+                )
+            });
             if let (Some(s_drag), Some(l_drag)) = (
                 state.active_gizmo_drag.as_mut(),
                 data.active_gizmo_drag.as_ref(),
             ) {
                 s_drag.current_delta_mm = l_drag.current_delta_mm;
+            }
+            if is_fb {
+                state.active_gizmo_handles = data.active_gizmo_handles.clone();
             }
             if let (Some(hud), Some(lbl)) = (state.dim_hud.as_mut(), data.gizmo_dim_label.as_ref())
                 && let Some(slot) = hud.fields.first_mut()

@@ -597,6 +597,9 @@ pub fn sync_bridge_live(
     if delta.camera.is_some() && guard.latest.render_frame_rgba.is_some() {
         Arc::make_mut(&mut guard.latest).render_frame_rgba = None;
     }
+    if let Some(gizmo_handles) = delta.gizmo_handles {
+        Arc::make_mut(&mut guard.latest).gizmo_handles = gizmo_handles;
+    }
     if let Some(sk) = delta.sketch_override {
         let snap = Arc::make_mut(&mut guard.latest);
         if let Some(active) = sk.active_sketch {

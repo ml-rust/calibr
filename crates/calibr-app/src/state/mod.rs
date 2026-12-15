@@ -58,8 +58,8 @@ pub(crate) use fea_solve::{
 pub use palette::{default_palette_items, palette_items_for_profile};
 pub use part_types::{
     ActiveGizmoDrag, ActiveSketchDrag, ContextMenuState, DimHudState, DraftingCommand,
-    ExplodeStepEntry, MakerShapeKind, SketchDimEditState, explode_axis_from_label,
-    explode_axis_label,
+    ExplodeStepEntry, FeatureBuilderDragTarget, MakerShapeKind, SketchDimEditState,
+    explode_axis_from_label, explode_axis_label,
 };
 pub use sheet_metal::build_flat_pattern_dxf_string;
 pub(crate) use sim_types::MassPropsCache;

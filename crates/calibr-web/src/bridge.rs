@@ -1,6 +1,6 @@
 //! JSON and byte-buffer bridge wrapping [`StudioCoreSession`] for browser and `wasm32` hosts.
 
-use calibr_studio_core::{ShadingMode, StudioCoreSession};
+use calibr_studio_core::{ShadingMode, StudioCoreSession, ThemeMode};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -33,6 +33,22 @@ impl WebStudioHandle {
     pub fn load_cst(&mut self, src: &str) -> Result<String, String> {
         let session = StudioCoreSession::from_cst(src).map_err(|e| e.to_string())?;
         self.session = session;
+        Ok(self.summary_json())
+    }
+
+    /// Returns the 5 curated sample descriptors serialized as a deterministic JSON array.
+    #[must_use]
+    pub fn list_samples(&self) -> String {
+        serde_json::to_string(&self.session.list_samples()).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Loads one curated sample by `id`, frames the camera, and returns the new summary JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if `id` is unknown or evaluation fails.
+    pub fn load_sample(&mut self, id: &str) -> Result<String, String> {
+        let _ = self.session.load_sample(id).map_err(|e| e.to_string())?;
         Ok(self.summary_json())
     }
 
@@ -81,6 +97,119 @@ impl WebStudioHandle {
     /// Zooms the viewport camera by multiplicative `factor` (`< 1.0` zooms in, `> 1.0` zooms out).
     pub fn zoom(&mut self, factor: f64) {
         self.session.zoom(factor);
+    }
+
+    /// Frames all visible geometry to fit viewport aspect ratio `aspect`.
+    pub fn fit_all(&mut self, aspect: f64) {
+        self.session.fit_all(aspect);
+    }
+
+    /// Snaps the viewport camera to a named standard view (`front`, `back`, `left`, `right`,
+    /// `top`, `bottom`, `isometric`, or `trimetric`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string when `view` is unrecognized.
+    pub fn snap_view(&mut self, view: &str) -> Result<(), String> {
+        self.session.try_snap_view(view).map_err(|e| e.to_string())
+    }
+
+    /// Hit-tests the top-right 26-zone ViewCube at `(px, py)` and snaps the camera when hit.
+    pub fn click_viewcube(
+        &mut self,
+        px: f32,
+        py: f32,
+        vp_w: u32,
+        vp_h: u32,
+        dpi_scale: f32,
+    ) -> bool {
+        self.session.click_viewcube(px, py, vp_w, vp_h, dpi_scale)
+    }
+
+    /// Updates ViewCube hover state for pointer `(px, py)` and returns whether any zone is hovered.
+    pub fn hover_viewcube(
+        &mut self,
+        px: f32,
+        py: f32,
+        vp_w: u32,
+        vp_h: u32,
+        dpi_scale: f32,
+    ) -> bool {
+        self.session.hover_viewcube(px, py, vp_w, vp_h, dpi_scale)
+    }
+
+    /// Enables or clears an analytical 3D section cut plane along `axis` (`"x"`, `"y"`, `"z"`)
+    /// at normalized `offset_ratio` in `-0.9..=0.9`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string when `axis` is invalid.
+    pub fn set_section_plane(
+        &mut self,
+        enabled: bool,
+        axis: &str,
+        offset_ratio: f64,
+    ) -> Result<(), String> {
+        self.session
+            .try_set_section_plane(enabled, axis, offset_ratio)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Meshes the primary solid, runs real FP64 linear static FEA under `load_n`, applies contour
+    /// colors for `plot_mode`, and returns serialized `WebFeaSummary` JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if meshing, boundary setup, or solving fails.
+    pub fn run_fea(&mut self, plot_mode: &str, load_n: f64) -> Result<String, String> {
+        let summary = self
+            .session
+            .run_fea(plot_mode, load_n)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&summary).map_err(|e| e.to_string())
+    }
+
+    /// Switches the active FEA scalar contour mode (`"von_mises"`, `"fos"`, or `"displacement"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string when `mode` is unrecognized.
+    pub fn set_fea_plot_mode(&mut self, mode: &str) -> Result<(), String> {
+        self.session
+            .try_set_fea_plot_mode(mode)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Clears active FEA results, vertex scalars, and colorbar legend.
+    pub fn clear_fea(&mut self) {
+        self.session.clear_fea();
+    }
+
+    /// Switches between 3D model viewport (`false`) and projected ISO A3 2D drawing sheet (`true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if HLR drawing projection fails.
+    pub fn set_drawing_mode(&mut self, enabled: bool) -> Result<(), String> {
+        self.session
+            .set_drawing_mode(enabled)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Switches the viewport color theme (`"dark"` or `"light"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string when `theme` is unrecognized.
+    pub fn set_theme(&mut self, theme: &str) -> Result<(), String> {
+        let parsed = parse_theme_mode(theme)?;
+        self.session.set_theme(parsed);
+        Ok(())
+    }
+
+    /// Updates the HiDPI HUD scale factor used when rendering RGBA8 frames.
+    pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
+        self.session.set_dpi_scale(dpi_scale);
     }
 
     /// Sets the active viewport shading mode by canonical name.
@@ -149,6 +278,14 @@ fn parse_shading_mode(mode: &str) -> Result<ShadingMode, String> {
         other => Err(format!(
             "unknown shading mode '{other}' (expected shaded_with_edges, wireframe, hidden_line, zebra, curvature, draft_angle, realistic_pbr)"
         )),
+    }
+}
+
+fn parse_theme_mode(theme: &str) -> Result<ThemeMode, String> {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" => Ok(ThemeMode::Dark),
+        "light" => Ok(ThemeMode::Light),
+        other => Err(format!("unknown theme '{other}' (expected dark or light)")),
     }
 }
 
@@ -231,6 +368,60 @@ mod tests {
             .as_f64()
             .ok_or_else(|| "missing cube volume_mm3".to_string())?;
         assert!((cube_vol - 8_000.0).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn web_studio_handle_samples_viewcube_section_fea_and_drawing() -> Result<(), String> {
+        let mut handle = WebStudioHandle::new()?;
+        let samples_json: Value =
+            serde_json::from_str(&handle.list_samples()).map_err(|e| e.to_string())?;
+        let samples = samples_json
+            .as_array()
+            .ok_or_else(|| "list_samples must return array".to_string())?;
+        assert_eq!(samples.len(), 5);
+
+        let loaded_raw = handle.load_sample("fea-l-bracket")?;
+        let loaded: Value = serde_json::from_str(&loaded_raw).map_err(|e| e.to_string())?;
+        assert_eq!(loaded["sample_id"], "fea-l-bracket");
+
+        handle.snap_view("front")?;
+        handle.snap_view("isometric")?;
+        handle.fit_all(16.0 / 9.0);
+        let vc_cx = 800.0_f32 - 12.0 - 38.0;
+        let vc_cy = 12.0_f32 + 38.0;
+        assert!(handle.hover_viewcube(vc_cx, vc_cy, 800, 600, 1.0));
+        assert!(!handle.hover_viewcube(12.0, 12.0, 800, 600, 1.0));
+        assert!(handle.click_viewcube(vc_cx, vc_cy, 800, 600, 1.0));
+
+        handle.set_section_plane(true, "z", 0.0)?;
+        handle.set_section_plane(false, "z", 0.0)?;
+
+        let fea_raw = handle.run_fea("von_mises", 1000.0)?;
+        let fea: Value = serde_json::from_str(&fea_raw).map_err(|e| e.to_string())?;
+        assert!(
+            fea["min_fos"]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+        );
+        assert!(
+            fea["peak_vm_mpa"]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+        );
+        handle.set_fea_plot_mode("fos")?;
+        handle.clear_fea();
+
+        handle.set_theme("light")?;
+        handle.set_drawing_mode(true)?;
+        let draw_frame = handle.render_rgba_frame(320, 240);
+        assert_eq!(draw_frame.len(), 320 * 240 * 4);
+        let mut draw_colors: BTreeSet<[u8; 3]> = BTreeSet::new();
+        for &[r, g, b, _] in draw_frame.as_chunks::<4>().0 {
+            draw_colors.insert([r, g, b]);
+        }
+        assert!(draw_colors.len() > 8);
+        handle.set_drawing_mode(false)?;
         Ok(())
     }
 }

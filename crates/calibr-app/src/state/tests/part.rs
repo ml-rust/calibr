@@ -680,6 +680,14 @@ fn exploded_view_panel_auto_explode_slider_manual_and_gizmo() -> Result<(), AppE
             assert!((step.axis[2] - 1.0).abs() < 1e-6);
             assert!(step.distance_mm >= 56.0);
         }
+        if step.body_id == 2 || step.body_id == 3 {
+            assert!(
+                (step.axis[0] - 1.0).abs() < 1e-6,
+                "horizontal sleeve body {} should explode along +X, got {:?}",
+                step.body_id,
+                step.axis
+            );
+        }
     }
 
     // 3. Slider at 50% scales all offsets smoothly to half.

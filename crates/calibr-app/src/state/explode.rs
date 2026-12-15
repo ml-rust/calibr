@@ -186,20 +186,37 @@ impl StudioState {
             let dx = origin[0] - anchor_center[0];
             let dy = origin[1] - anchor_center[1];
             let dz = origin[2] - anchor_center[2];
+            let ext_x = (bmax[0] - bmin[0]).abs();
+            let ext_y = (bmax[1] - bmin[1]).abs();
+            let ext_z = (bmax[2] - bmin[2]).abs();
+            let name_lower = body_name.to_ascii_lowercase();
+            let is_fastener_like = is_fastener
+                || ["bolt", "screw", "shcs", "nut", "washer"]
+                    .iter()
+                    .any(|kw| name_lower.contains(kw));
+            let vertical_fastener = ext_z + 0.5 >= ext_x.max(ext_y);
 
             // Respect mate separation when a part or fastener sits entirely beside the anchor along +/-X.
-            let mated_lateral_x = is_fastener
+            let mated_lateral_x = is_fastener_like
                 && !self.assembly_mates.is_empty()
                 && (bmin[0] >= anchor_aabb.1[0] - 1.0 || bmax[0] <= anchor_aabb.0[0] + 1.0);
 
+            // Extract coaxial horizontal cylindrical sleeves (above base and forward of vertical web) along +X.
+            let horizontal_sleeve_x = !is_fastener_like
+                && bmin[0] > anchor_aabb.0[0] + 5.0
+                && origin[2] > anchor_center[2] + 5.0
+                && (ext_y - ext_z).abs() <= 1.0;
+
             let (axis, distance_mm) = if count <= 1 {
                 ([0.0, 0.0, 1.0], CLEARANCE_GAP_MM)
-            } else if is_fastener && !mated_lateral_x {
+            } else if (is_fastener || (is_fastener_like && vertical_fastener)) && !mated_lateral_x {
                 let dist =
                     (max_assembly_z - bmin[2] + CLEARANCE_GAP_MM).max(FASTENER_LIFT_FLOOR_MM);
                 ([0.0, 0.0, 1.0], dist)
             } else {
-                let dir_key: [i8; 3] = if mated_lateral_x {
+                let dir_key: [i8; 3] = if horizontal_sleeve_x {
+                    [1, 0, 0]
+                } else if mated_lateral_x {
                     if dx >= 0.0 { [1, 0, 0] } else { [-1, 0, 0] }
                 } else {
                     let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());

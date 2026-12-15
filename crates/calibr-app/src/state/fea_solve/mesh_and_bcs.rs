@@ -607,6 +607,7 @@ pub(crate) fn build_bcs_and_loads_for_candidate(
         )
     };
 
+    let mut load_tris: Vec<[usize; 3]> = Vec::new();
     let (mut load_nodes, load_geom) = if let Some(anchor) = load_anchor {
         let fid = calibr_study::resolve_face_anchor_on_body(body, anchor)?;
         let (nodes, tris) = calibr_study::collect_face_nodes_and_tris_on_mesh(mesh, fid);
@@ -616,25 +617,79 @@ pub(crate) fn build_bcs_and_loads_for_candidate(
             )));
         }
         let geom = face_load_geometry_from_mesh_tris(&mesh.nodes, &tris);
+        load_tris = tris;
         (nodes, geom)
     } else {
-        let nodes = select_boundary_nodes_with_mesh_and_box(
-            Some(mesh),
-            Some(&body.solid),
-            None,
-            &mesh.nodes,
-            &setup.load_set,
-            false,
-            load_face_box_fallback,
-        );
-        let geom = resolve_face_ids_for_label(&body.solid, Some((mesh, None)), &setup.load_set)
-            .into_iter()
-            .find_map(|fid| {
+        let fids = if load_face_box_fallback.is_none() {
+            resolve_face_ids_for_label(&body.solid, Some((mesh, None)), &setup.load_set)
+        } else {
+            Vec::new()
+        };
+        let mut nodes = BTreeSet::new();
+        for &fid in &fids {
+            let (fnodes, ftris) = calibr_study::collect_face_nodes_and_tris_on_mesh(mesh, fid);
+            nodes.extend(fnodes);
+            load_tris.extend(ftris);
+        }
+        if nodes.is_empty() {
+            load_tris.clear();
+            nodes = select_boundary_nodes_with_mesh_and_box(
+                Some(mesh),
+                Some(&body.solid),
+                None,
+                &mesh.nodes,
+                &setup.load_set,
+                false,
+                load_face_box_fallback,
+            );
+        }
+        let geom = if !load_tris.is_empty() {
+            face_load_geometry_from_mesh_tris(&mesh.nodes, &load_tris)
+        } else {
+            fids.into_iter().find_map(|fid| {
                 let (_, tris) = calibr_study::collect_face_nodes_and_tris_on_mesh(mesh, fid);
                 face_load_geometry_from_mesh_tris(&mesh.nodes, &tris)
-            });
+            })
+        };
         (nodes, geom)
     };
+
+    if setup.load_kind == SimLoadKind::DistributedForce
+        && !load_tris.is_empty()
+        && let Some(ref geom) = load_geom
+        && geom.area_mm2 > 1e-9
+        && !load_tris
+            .iter()
+            .all(|tri| tri.iter().all(|ni| fixed_nodes.contains(ni)))
+    {
+        let resolved_force_n = match setup.load_direction {
+            SimLoadDirection::NormalToFace => {
+                let f = setup.load_force_n;
+                let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+                [
+                    -geom.normal[0] * mag,
+                    -geom.normal[1] * mag,
+                    -geom.normal[2] * mag,
+                ]
+            }
+            _ => setup.load_force_n,
+        };
+        let bc = DirichletBc {
+            nodes: fixed_nodes,
+            fix_xyz: [true, true, true],
+            prescribed_mm: [0.0, 0.0, 0.0],
+        };
+        let inv_area = geom.area_mm2.recip();
+        let traction = SurfaceTraction {
+            triangles: load_tris,
+            traction_mpa: [
+                resolved_force_n[0] * inv_area,
+                resolved_force_n[1] * inv_area,
+                resolved_force_n[2] * inv_area,
+            ],
+        };
+        return Ok((vec![bc], Vec::new(), vec![traction]));
+    }
 
     let (_, _, bc, loads) = assemble_bc_and_nodal_loads(
         &mesh.nodes,
@@ -931,6 +986,27 @@ pub(crate) fn extract_face_boundary_box(
     has_pts.then_some((bmin, bmax))
 }
 
+fn collect_subface_boundary_nodes(
+    mesh: &TetMesh,
+    imprint: Option<&AnalysisImprintMap>,
+    orig_fid: FaceId,
+    selected: &mut BTreeSet<usize>,
+) {
+    let subfaces = imprint
+        .map(|imp| imp.subfaces_for_face(orig_fid))
+        .unwrap_or_else(|| vec![orig_fid]);
+    for sfid in subfaces {
+        if let Some(tris) = mesh.boundary_face_tris.get(&sfid) {
+            for tri in tris {
+                selected.extend(tri.iter().copied());
+            }
+        }
+        if let Some(fnodes) = mesh.boundary_face_nodes.get(&sfid) {
+            selected.extend(fnodes.iter().copied());
+        }
+    }
+}
+
 pub(in crate::state) fn select_boundary_nodes_with_mesh_and_box(
     tet_mesh: Option<&TetMesh>,
     solid: Option<&KernelSolid>,
@@ -940,29 +1016,27 @@ pub(in crate::state) fn select_boundary_nodes_with_mesh_and_box(
     is_fixed: bool,
     face_box: Option<([f64; 3], [f64; 3])>,
 ) -> BTreeSet<usize> {
-    if let (Some(mesh), Some(sol), Some((face_idx, _))) =
-        (tet_mesh, solid, parse_face_set_name(set_name))
-        && let Some(orig_fid) = sol
-            .face_ids()
-            .into_iter()
-            .find(|fid| fid.index() == face_idx)
-    {
-        let subfaces = imprint
-            .map(|imp| imp.subfaces_for_face(orig_fid))
-            .unwrap_or_else(|| vec![orig_fid]);
-        let mut selected = BTreeSet::new();
-        for sfid in subfaces {
-            if let Some(tris) = mesh.boundary_face_tris.get(&sfid) {
-                for tri in tris {
-                    selected.extend(tri.iter().copied());
+    if let (Some(mesh), Some(sol)) = (tet_mesh, solid) {
+        if let Some((face_idx, _)) = parse_face_set_name(set_name) {
+            if let Some(orig_fid) = sol
+                .face_ids()
+                .into_iter()
+                .find(|fid| fid.index() == face_idx)
+            {
+                let mut selected = BTreeSet::new();
+                collect_subface_boundary_nodes(mesh, imprint, orig_fid, &mut selected);
+                if !selected.is_empty() {
+                    return selected;
                 }
             }
-            if let Some(fnodes) = mesh.boundary_face_nodes.get(&sfid) {
-                selected.extend(fnodes.iter().copied());
+        } else if face_box.is_none() && parse_extremal_axis(set_name).is_some() {
+            let mut selected = BTreeSet::new();
+            for orig_fid in resolve_face_ids_for_label(sol, Some((mesh, imprint)), set_name) {
+                collect_subface_boundary_nodes(mesh, imprint, orig_fid, &mut selected);
             }
-        }
-        if !selected.is_empty() {
-            return selected;
+            if !selected.is_empty() {
+                return selected;
+            }
         }
     }
     select_boundary_nodes_with_box(nodes, set_name, is_fixed, face_box)

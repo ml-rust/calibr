@@ -245,11 +245,22 @@ impl<'a> CadFeaEvaluator<'a> {
             .map_err(|e| format!("static FEA solve failed: {e}"))?;
 
             let (_, min_fos) = compute_nodal_fos(&fea_result, fea.yield_strength_mpa);
-            (
-                fea_result.max_von_mises_mpa,
-                fea_result.max_displacement_mm,
-                min_fos,
-            )
+            let nodal_peak_vm_mpa = fea_result
+                .nodal_stress_mpa
+                .iter()
+                .map(|&[sx, sy, sz, txy, tyz, txz]| {
+                    let vm_sq = 0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))
+                        + 3.0 * (txy * txy + tyz * tyz + txz * txz);
+                    vm_sq.max(0.0).sqrt()
+                })
+                .filter(|v| v.is_finite())
+                .fold(0.0_f64, f64::max);
+            let peak_vm_mpa = if nodal_peak_vm_mpa > 0.0 {
+                nodal_peak_vm_mpa
+            } else {
+                fea_result.max_von_mises_mpa
+            };
+            (peak_vm_mpa, fea_result.max_displacement_mm, min_fos)
         } else {
             (0.0, 0.0, MAX_FACTOR_OF_SAFETY)
         };

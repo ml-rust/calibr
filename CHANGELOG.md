@@ -7,6 +7,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-15
+
+### Added
+
+- `calibr-view` adds `LiveFrameOverrides`, `render_to_texture_view_with_overrides`, and `hit_test_viewcube` for zero-copy live camera, hover, and preview rendering and interactive ViewCube snapping.
+- GPU 2D polygon fills triangulate hole cutouts with Eberly hole bridging and ear clipping to match CPU even-odd rendering.
+- Simulation browsers add dedicated Thermal BCs, Contacts, Bolt Preloads, Design Studies, and empty-study collections with single-object inspectors, load and support draft cancel or apply bars, and study-switch confirmation.
+- The collapsible lower panel adds tabbed Jobs, FEA Convergence, and Motion Timeline views toggled from a clickable status-bar Jobs button.
+- Assistant patch staging evaluates a live B-Rep preview diff to display added and removed ghost geometry in the viewport, and narrow layouts add a Back to properties button.
+- The File menu adds Recent files and a Preferences popover, open tabs disambiguate duplicate filenames with parent folders, and Render Studio PNG export opens a native save dialog with resolution readout.
+
+### Changed
+
+- CPU ViewCube and corner triad overlays scale by `dpi_scale`, and 2D callout pills clamp inside viewport bounds and separate vertically to avoid overlaps.
+- CAM G-code post-processing now requires a passing dexel and gouge verification run before emitting NC output.
+- Motion playback ticks run at the studio root so lower-panel timeline playback continues when the right inspector is closed.
+
+### Fixed
+
+- Assistant ghost preview bodies are excluded from mesh exports, mass properties, and BOM generation and are cleaned up on undo, redo, save, import, and document switches.
+- Simulation multi-physics browser edits refresh 3D viewport overlays immediately, and `sync_bridge` tracks Simulation workspace entry and progressive path-tracer samples.
+- Headless screenshot CI no longer installs system JetBrains Mono fonts that conflicted with bundled Orlo font checks.
+
 ## [0.13.0] - 2026-12-15
 
 ### Breaking
@@ -292,7 +315,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - First release: parametric modeling, sketching, assemblies, 2D drawings, STEP and mesh import and export, and simulation.
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/ml-rust/calibr/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ml-rust/calibr/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ml-rust/calibr/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ml-rust/calibr/compare/v0.10.1...v0.11.0

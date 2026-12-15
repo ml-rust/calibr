@@ -1183,13 +1183,15 @@ fn append_scalar_colorbar_2d(
     if let Some(sf) = legend.safety_factor {
         let badge_y0 = bar_y1 + 10.0 * dpi_scale;
         let badge_y1 = badge_y0 + 24.0 * dpi_scale;
+        let (sf_lbl, fill_col, border_col, text_col) =
+            crate::scene::scalar_colorbar_sf_badge(sf, fea_post.fos_threshold);
         push_2d_rect_quad(
             quads,
             x0 + 8.0 * dpi_scale,
             badge_y0,
             x1 - 8.0 * dpi_scale,
             badge_y1,
-            [0.10, 0.42, 0.26, 0.85],
+            fill_col,
         );
         push_2d_quad_outline(
             quads,
@@ -1198,14 +1200,13 @@ fn append_scalar_colorbar_2d(
             x1 - 8.0 * dpi_scale,
             badge_y1,
             1.0 * dpi_scale,
-            [0.24, 0.82, 0.52, 0.95],
+            border_col,
         );
-        let sf_lbl = format!("SF: {sf:.2} PASS");
         push_2d_orlo_text(
             quads,
             &sf_lbl,
             [x0 + 16.0 * dpi_scale, badge_y0 + 5.0 * dpi_scale],
-            [0.86, 0.98, 0.90, 1.0],
+            text_col,
             11.5 * dpi_scale,
         );
     }

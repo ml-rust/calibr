@@ -500,6 +500,36 @@ pub(crate) fn eval_fea_scalar_srgb(
     }
 }
 
+/// Computes the `ScalarColorbar` SF badge label and `(fill, border, text)` sRGB RGBA colors
+/// by comparing `safety_factor` against `fos_threshold` (falling back to `2.0` if non-finite or `<= 0`).
+#[must_use]
+pub(crate) fn scalar_colorbar_sf_badge(
+    safety_factor: f32,
+    fos_threshold: f64,
+) -> (String, [f32; 4], [f32; 4], [f32; 4]) {
+    let limit = if fos_threshold.is_finite() && fos_threshold > 0.0 {
+        fos_threshold
+    } else {
+        2.0
+    };
+    let pass = safety_factor.is_finite() && f64::from(safety_factor) >= limit;
+    if pass {
+        (
+            format!("SF: {safety_factor:.2} PASS"),
+            [0.08, 0.36, 0.22, 0.90],
+            [0.24, 0.82, 0.52, 0.95],
+            [0.92, 0.99, 0.94, 1.0],
+        )
+    } else {
+        (
+            format!("SF: {safety_factor:.2} FAIL"),
+            [0.54, 0.10, 0.14, 0.90],
+            [0.92, 0.28, 0.30, 0.95],
+            [0.99, 0.92, 0.92, 1.0],
+        )
+    }
+}
+
 /// Linear, diameter, or radius dimension drawn inside a 2D orthographic drawing view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawingDim2d {
@@ -1784,5 +1814,19 @@ mod tests {
             assert!(y0 <= 56.0 + 1e-4);
             assert!(y1 <= 360.0 - 14.0 + 1e-4);
         }
+    }
+
+    #[test]
+    fn scalar_colorbar_sf_badge_checks_threshold_and_switches_pass_fail() {
+        let (lbl_fail, fill_fail, border_fail, _) = scalar_colorbar_sf_badge(0.28, 2.0);
+        assert_eq!(lbl_fail, "SF: 0.28 FAIL");
+        assert!(fill_fail[0] > fill_fail[1] && border_fail[0] > border_fail[1]);
+
+        let (lbl_boundary, fill_pass, border_pass, _) = scalar_colorbar_sf_badge(2.0, 2.0);
+        assert_eq!(lbl_boundary, "SF: 2.00 PASS");
+        assert!(fill_pass[1] > fill_pass[0] && border_pass[1] > border_pass[0]);
+
+        let (lbl_custom_fail, _, _, _) = scalar_colorbar_sf_badge(2.3, 2.5);
+        assert_eq!(lbl_custom_fail, "SF: 2.30 FAIL");
     }
 }

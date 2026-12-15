@@ -1440,13 +1440,15 @@ pub(super) fn draw_scalar_colorbar(
     if let Some(sf) = legend.safety_factor {
         let badge_y0 = bar_y1 + 10.0 * hud_scale;
         let badge_y1 = badge_y0 + 24.0 * hud_scale;
+        let (sf_lbl, fill_col, border_col, text_col) =
+            crate::scene::scalar_colorbar_sf_badge(sf, fea_post.fos_threshold);
         fill_rect_px(
             fb,
             x0 + 8.0 * hud_scale,
             badge_y0,
             x1 - 8.0 * hud_scale,
             badge_y1,
-            [0.10, 0.42, 0.26, 0.85],
+            fill_col,
         );
         stroke_rect_px(
             fb,
@@ -1454,14 +1456,13 @@ pub(super) fn draw_scalar_colorbar(
             badge_y0,
             x1 - 8.0 * hud_scale,
             badge_y1,
-            [0.24, 0.82, 0.52, 0.95],
+            border_col,
             1.0 * hud_scale,
         );
-        let sf_lbl = format!("SF: {sf:.2} PASS");
         draw_orlo_text_px(
             &sf_lbl,
             [x0 + 16.0 * hud_scale, badge_y0 + 5.0 * hud_scale],
-            [0.86, 0.98, 0.90, 1.0],
+            text_col,
             11.5 * hud_scale,
             fb,
         );

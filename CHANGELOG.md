@@ -7,6 +7,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
+### Added
+
+- `calibr-ai` adds `OptimizeGoal`, `FeaMetricSnapshot`, and `parse_optimize_goal_from_prompt` for typed safety-factor, displacement, and mass optimization goals with unit normalization.
+- `calibr-study` adds a deterministic closed-loop CAD and FP64 FEA optimizer (`run_closed_loop_optimize`) with physics warm-starting, bracketed bisection, multi-variable fallback, and cancellation support.
+- `calibr-axp` registers the `calibr.sim.optimize` capability and `StudioAction::AssistantOptimizeDesign` action for headless dry-run optimization and live Studio review staging.
+- Assistant review cards display before-and-after FEA metrics (`Min FOS`, `Peak VM`, `Max Disp`, `Mass`) and run optimization asynchronously off the UI thread with atomic approve, discard, and undo.
+- Feature Builder adds live 3D drag handles for Blind Extrude, Cut, Fillet, and Chamfer with real-time dimension readouts and unit-formatted commit values.
+- `calibr-view` adds 26-zone ViewCube face, edge, and corner snapping with hover highlights, drag-to-orbit promotion, and GPU section-cap caching.
+- Studio wires file shortcuts (`Ctrl+N`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+I`, `Ctrl+W`, `Ctrl+,`), TopBar Preferences controls, and persisted recent files and settings.
+
+### Changed
+
+- Assistant ghost-diff previews live in `CopilotState::preview_ghost_bodies` via `LiveFrameOverrides` and tessellate post-patch B-Rep geometry using the active material density instead of mutating scene bodies.
+- Live orbit, hover, ViewCube hover, and gizmo drag ticks update `LiveOverridesOwned` without cloning `ViewportSnapshot` or rebuilding unchanged overlay caches.
+- GPU 2D overlay rendering emits thick and dashed strokes for lines, polylines, and circles and draws a circular triad center hub to match CPU rendering.
+
+### Fixed
+
+- Non-undo CST edits and config switches invalidate staged ghost previews and flag revision conflicts.
+- Multi-tab close and `Ctrl+W` prompt before discarding dirty edits, and text inputs and blocking modals suppress background modeling, undo, redo, and tab shortcuts.
+- Workspace switches clear stale Feature Builder gizmo handles and cancel active drags, and candidate FEA surface tractions exclude fixed-node triangles.
+
 ## [0.14.0] - 2026-12-15
 
 ### Added

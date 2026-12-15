@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "assembly_motion_explode_1440p60",
   "title": "Multi-Body Assembly, Rigid-Body Motion & Exploded View 1440p60",
-  "description": "Open the mounting bracket assembly, configure and insert an ISO 4762 M8 fastener, solve a clean distance mate and interference check, pin fasteners and drive a revolute motor on the Bearing Clamp in Motion without falling parts, and animate an exploded view.",
+  "description": "Open the mounting bracket assembly, configure and insert an ISO 4762 M10 fastener, solve a clean distance mate and interference check, pin fasteners and drive a linear slider actuator on the Bearing Clamp in Motion without falling parts, and animate an exploded view.",
   "resolution": [
     2560,
     1440
@@ -95,12 +95,12 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Select M8 Fastener Thread Size",
-      "narration": "Select the M8 ISO 4762 socket head cap screw size.",
+      "title": "Select M10 Fastener Thread Size",
+      "narration": "Select the M10 ISO 4762 socket head cap screw size.",
       "action": {
         "action": "tool_setup_set_param",
         "param": "hw_size",
-        "value": "M8"
+        "value": "M10"
       },
       "target_semantic_id": "tool_setup.assembly_hw_size",
       "duration_ms": 5500,
@@ -117,12 +117,12 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Set Fastener Length to 20 mm",
-      "narration": "Set the cap screw shank length to twenty millimeters.",
+      "title": "Set Fastener Length to 25 mm",
+      "narration": "Set the cap screw shank length to twenty-five millimeters.",
       "action": {
         "action": "tool_setup_set_param",
         "param": "fastener_length",
-        "value": "20"
+        "value": "25"
       },
       "target_semantic_id": "tool_setup.assembly_hw_len",
       "duration_ms": 5500,
@@ -140,7 +140,7 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Apply Insert Part Fastener",
-      "narration": "Click Apply to insert the ISO 4762 M8 fastener into the assembly.",
+      "narration": "Click Apply to insert the ISO 4762 M10 fastener into the assembly.",
       "action": {
         "action": "tool_setup_apply"
       },
@@ -203,7 +203,7 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Select Fastener as Entity B",
-      "narration": "Assign the inserted M8 cap screw as mate entity B.",
+      "narration": "Assign the inserted M10 cap screw as mate entity B.",
       "action": {
         "action": "tool_setup_set_param",
         "param": "part_b",
@@ -269,7 +269,7 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Apply Distance Assembly Mate",
-      "narration": "Solve the distance mate and position the M8 cap screw cleanly outboard.",
+      "narration": "Solve the distance mate and position the M10 cap screw cleanly outboard.",
       "action": {
         "action": "tool_setup_apply"
       },
@@ -374,8 +374,8 @@
     },
     {
       "chapter": "02 Rigid-Body Motion",
-      "title": "Ground ISO 4762 M8 Fastener",
-      "narration": "Pin the inserted M8 socket head cap screw fixed to ground.",
+      "title": "Ground ISO 4762 M10 Fastener",
+      "narration": "Pin the inserted M10 socket head cap screw fixed to ground.",
       "action": {
         "action": "motion_set_body_fixed",
         "body_id": 5,
@@ -396,12 +396,12 @@
     },
     {
       "chapter": "02 Rigid-Body Motion",
-      "title": "Add Bearing Clamp Revolute Motor",
-      "narration": "Drive the bearing clamp around its X bore axis with a 2.5 N-m revolute motor.",
+      "title": "Add Bearing Clamp Slider Actuator",
+      "narration": "Drive the bearing clamp forward along the positive X shaft bore with a linear slider actuator.",
       "action": {
         "action": "motion_add_joint",
-        "name": "Bearing Pivot Motor",
-        "kind": "revolute",
+        "name": "Bearing Bore Slider",
+        "kind": "slider",
         "parent_body": 1,
         "child_body": 2,
         "axis": [
@@ -409,7 +409,7 @@
           0.0,
           0.0
         ],
-        "torque_nm": 2.5
+        "force_n": 0.015
       },
       "target_semantic_id": "tool.add-joint",
       "duration_ms": 6500,
@@ -450,12 +450,33 @@
     {
       "chapter": "02 Rigid-Body Motion",
       "title": "Play Motion Trajectory",
-      "narration": "Play back smooth bearing clamp rotation at 60 frames per second.",
+      "narration": "Play back smooth positive-X bearing clamp sliding motion at 60 frames per second.",
       "action": {
         "action": "motion_toggle_play"
       },
       "target_semantic_id": "motion.play",
       "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Scrub Motion to Step 20",
+      "narration": "Inspect Bearing Clamp displaced smoothly forward along the X shaft bore at step twenty.",
+      "action": {
+        "action": "motion_scrub",
+        "step": 20
+      },
+      "target_semantic_id": "motion.timeline",
+      "duration_ms": 5500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -540,14 +561,14 @@
       "target_semantic_id": "explode.auto",
       "camera": {
         "eye": [
-          185.0,
-          -135.0,
+          195.0,
+          -145.0,
           120.0
         ],
         "target": [
-          42.0,
+          50.0,
           0.0,
-          26.0
+          32.0
         ],
         "up": [
           0.0,

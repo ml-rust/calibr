@@ -1732,6 +1732,16 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         .iter()
         .position(|s| matches!(s.action, StudioAction::MotionSimulate { .. }))
         .ok_or("missing MotionSimulate step")?;
+    let motion_scrub_idx = traj
+        .steps
+        .iter()
+        .position(|s| matches!(s.action, StudioAction::MotionScrub { .. }))
+        .ok_or("missing MotionScrub step")?;
+    let motion_reset_idx = traj
+        .steps
+        .iter()
+        .position(|s| matches!(s.action, StudioAction::MotionReset))
+        .ok_or("missing MotionReset step")?;
     let explode_open_idx = traj
         .steps
         .iter()
@@ -1770,6 +1780,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
 
     // Replay in-memory to verify solver motion steps, explode_steps, and witness_lines directly.
     let mut sim_state = StudioState::blank();
+    let mut motion_baseline_centroids: Vec<(BodyId, [f64; 3])> = Vec::new();
     for (idx, step) in traj.steps.iter().enumerate() {
         sim_state
             .dispatch_action(&step.action)
@@ -1782,7 +1793,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
                 .scene
                 .bodies
                 .get(&BodyId(5))
-                .ok_or("missing inserted M8 fastener body 5 after distance mate")?
+                .ok_or("missing inserted M10 fastener body 5 after distance mate")?
                 .mesh
                 .welded_positions
                 .iter()
@@ -1790,10 +1801,13 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
                 .fold(f64::INFINITY, f64::min);
             assert!(
                 bolt5_min_x > 64.0,
-                "distance mate must keep M8 fastener outboard of bracket & Bearing Clamp (min_x={bolt5_min_x})"
+                "distance mate must keep M10 fastener outboard of bracket & Bearing Clamp (min_x={bolt5_min_x})"
             );
         }
         if idx == motion_sim_idx {
+            motion_baseline_centroids = (1_u64..=5)
+                .map(|id| (BodyId(id), sim_state.scene_body_centroid(BodyId(id))))
+                .collect();
             let res = sim_state
                 .motion
                 .result
@@ -1806,7 +1820,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
             );
             assert!(
                 res.max_constraint_violation < 1e-4,
-                "expected tight revolute constraint alignment, got {}",
+                "expected tight slider constraint alignment, got {}",
                 res.max_constraint_violation
             );
 
@@ -1850,36 +1864,85 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
                 }
             }
 
-            // Bearing Clamp (body 2) must stay pinned at its bore center and rotate cleanly around +X.
+            // Bearing Clamp (body 2) must translate cleanly forward along +X with zero rotation/lateral drift.
             assert!(
                 !sim_state.motion.fixed_bodies.contains(&BodyId(2)),
-                "Bearing Clamp (body 2) must remain free to rotate"
+                "Bearing Clamp (body 2) must remain free to slide"
             );
             let clamp_slot = body_slot(2)?;
             let clamp_p0 = res.steps[0].poses[clamp_slot].trans;
             let clamp_r0 = res.steps[0].poses[clamp_slot].rot;
-            let mut max_clamp_rot_delta = 0.0_f64;
+            let mut max_clamp_slide_mm = 0.0_f64;
             for (step_idx, step_pose) in res.steps.iter().enumerate() {
                 let pk = step_pose.poses[clamp_slot].trans;
                 let rk = step_pose.poses[clamp_slot].rot;
-                let disp = ((pk[0] - clamp_p0[0]).powi(2)
-                    + (pk[1] - clamp_p0[1]).powi(2)
-                    + (pk[2] - clamp_p0[2]).powi(2))
-                .sqrt();
+                let dx_mm = (pk[0] - clamp_p0[0]) * 1000.0;
+                let lat_drift_m = (pk[1] - clamp_p0[1]).hypot(pk[2] - clamp_p0[2]);
                 assert!(
-                    disp < 1e-6,
-                    "Bearing Clamp drifted by {disp} m at step {step_idx}"
+                    dx_mm >= -1e-6,
+                    "Bearing Clamp moved backward by {dx_mm} mm at step {step_idx}"
+                );
+                assert!(
+                    lat_drift_m < 1e-6,
+                    "Bearing Clamp lateral/Z slider drift {lat_drift_m} m at step {step_idx}"
                 );
                 let rot_delta: f64 = (0..3)
                     .flat_map(|r| (0..3).map(move |c| (r, c)))
                     .map(|(r, c)| (rk[r][c] - clamp_r0[r][c]).abs())
                     .fold(0.0_f64, f64::max);
-                max_clamp_rot_delta = max_clamp_rot_delta.max(rot_delta);
+                assert!(
+                    rot_delta < 1e-6,
+                    "Bearing Clamp rotated under locked slider by {rot_delta} at step {step_idx}"
+                );
+                max_clamp_slide_mm = max_clamp_slide_mm.max(dx_mm);
             }
             assert!(
-                max_clamp_rot_delta > 1e-3,
-                "Bearing Clamp must rotate cleanly during MBD simulation, max rot delta={max_clamp_rot_delta}"
+                max_clamp_slide_mm > 15.0 && max_clamp_slide_mm < 80.0,
+                "Bearing Clamp must slide visibly along +X inside the viewport, max_dx={max_clamp_slide_mm:.2} mm"
             );
+        }
+        if idx == motion_scrub_idx {
+            let &(bid2, c0) = &motion_baseline_centroids[1];
+            assert_eq!(bid2, BodyId(2));
+            let c2 = sim_state.scene_body_centroid(BodyId(2));
+            assert!(
+                c2[0] - c0[0] > 10.0,
+                "MotionScrub must visibly displace Bearing Clamp along +X (dx={:.2} mm)",
+                c2[0] - c0[0]
+            );
+            assert!(
+                (c2[1] - c0[1]).hypot(c2[2] - c0[2]) < 1e-3,
+                "MotionScrub must keep Bearing Clamp aligned on X bore axis"
+            );
+            for (bid, base_c) in &motion_baseline_centroids {
+                if *bid == BodyId(2) {
+                    continue;
+                }
+                let cur_c = sim_state.scene_body_centroid(*bid);
+                let drift = ((cur_c[0] - base_c[0]).powi(2)
+                    + (cur_c[1] - base_c[1]).powi(2)
+                    + (cur_c[2] - base_c[2]).powi(2))
+                .sqrt();
+                assert!(
+                    drift < 1e-9,
+                    "grounded body #{} moved by {drift} mm during MotionScrub",
+                    bid.0
+                );
+            }
+        }
+        if idx == motion_reset_idx {
+            for (bid, base_c) in &motion_baseline_centroids {
+                let cur_c = sim_state.scene_body_centroid(*bid);
+                let drift = ((cur_c[0] - base_c[0]).powi(2)
+                    + (cur_c[1] - base_c[1]).powi(2)
+                    + (cur_c[2] - base_c[2]).powi(2))
+                .sqrt();
+                assert!(
+                    drift < 1e-9,
+                    "body #{} failed to snap back on MotionReset (drift={drift} mm)",
+                    bid.0
+                );
+            }
         }
         if idx == explode_auto_idx || idx == explode_full_idx {
             assert!(

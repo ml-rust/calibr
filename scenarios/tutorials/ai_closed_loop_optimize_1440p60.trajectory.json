@@ -83,7 +83,7 @@
     {
       "chapter": "01 Model Cantilever Beam",
       "title": "Finish Cantilever Sketch",
-      "narration": "Finish the constrained sketch profile and return to Part modeling.",
+      "narration": "Finish the closed sketch profile and return to Part modeling.",
       "action": {
         "action": "sketch_finish",
         "discard": false
@@ -301,12 +301,12 @@
       "target_semantic_id": "sim.fixed_set",
       "camera": {
         "eye": [
-          145.0,
+          -55.0,
           -80.0,
-          60.0
+          50.0
         ],
         "target": [
-          50.0,
+          45.0,
           5.0,
           5.0
         ],
@@ -343,12 +343,30 @@
         ]
       },
       "target_semantic_id": "sim.load_set",
+      "camera": {
+        "eye": [
+          120.0,
+          -95.0,
+          58.0
+        ],
+        "target": [
+          35.0,
+          5.0,
+          5.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fov_y": 40.0
+      },
       "duration_ms": 9000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
-        "camera_ms": 0
+        "camera_ms": 700
       },
       "assert": {
         "workspace": "sim",
@@ -363,6 +381,24 @@
         "action": "sim_run_fea"
       },
       "target_semantic_id": "sim.run_study",
+      "camera": {
+        "eye": [
+          120.0,
+          -95.0,
+          58.0
+        ],
+        "target": [
+          35.0,
+          5.0,
+          5.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fov_y": 40.0
+      },
       "duration_ms": 7000,
       "motion": false,
       "transition": {
@@ -467,6 +503,24 @@
         "action": "sim_run_fea"
       },
       "target_semantic_id": "sim.run_study",
+      "camera": {
+        "eye": [
+          120.0,
+          -95.0,
+          58.0
+        ],
+        "target": [
+          35.0,
+          5.0,
+          5.0
+        ],
+        "up": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "fov_y": 40.0
+      },
       "duration_ms": 7500,
       "motion": false,
       "transition": {

@@ -152,8 +152,9 @@ jobs:
           publish_wave "Wave 2" calibr-accel calibr-io calibr-sim calibr-sketch
           publish_wave "Wave 3" calibr-features calibr-view
           # calibr-draw dev-depends on calibr-features (Wave 3); nothing before Wave 6 depends on calibr-draw.
-          publish_wave "Wave 4" calibr-ai calibr-assembly calibr-draw calibr-ergo calibr-study
-          publish_wave "Wave 5" calibr-mbd
+          publish_wave "Wave 4" calibr-ai calibr-assembly calibr-draw calibr-ergo
+          # calibr-study depends on calibr-ai (Wave 4); calibr-mbd depends on calibr-assembly (Wave 4).
+          publish_wave "Wave 5" calibr-mbd calibr-study
           publish_wave "Wave 6" calibr
 
   preflight:

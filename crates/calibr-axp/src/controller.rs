@@ -969,6 +969,21 @@ pub enum StudioAction {
         /// Optional maximum evaluation iteration budget (`1..=24`).
         #[serde(default)]
         max_iters: Option<usize>,
+        /// Optional material preset slug or alias override applied before solving.
+        #[serde(default)]
+        material: Option<String>,
+        /// Optional scalar load force magnitude in Newtons (negative acts along `-Z`).
+        #[serde(default)]
+        load_newtons: Option<f64>,
+        /// Optional boundary condition fixed face set label (for example `"X-min"` or `"x_min"`).
+        #[serde(default)]
+        fixed_set: Option<String>,
+        /// Optional loaded boundary face set label (for example `"X-max"` or `"x_max"`).
+        #[serde(default)]
+        load_set: Option<String>,
+        /// Optional target tetrahedral element edge length in millimeters (`> 0`).
+        #[serde(default)]
+        target_edge_mm: Option<f64>,
     },
 }
 

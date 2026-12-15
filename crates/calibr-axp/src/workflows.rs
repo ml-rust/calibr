@@ -52,7 +52,9 @@ use crate::state_provider::{
     DOC_MUTATION_URIS, build_document_history_from_parts, scan_workspace_cad_files,
 };
 
-pub(crate) fn resolve_solid_material_alias(raw: &str) -> String {
+/// Resolves user-friendly solid material aliases into canonical `matlr` preset slugs.
+#[must_use]
+pub fn resolve_solid_material_alias(raw: &str) -> String {
     let key = raw.trim().to_ascii_lowercase();
     match key.as_str() {
         "aluminum" | "al6061" | "al_6061" | "6061" => "al_6061_t6".to_owned(),

@@ -102,4 +102,5 @@ pub use trajectory::{
 pub use workflows::{
     brep_inertia_kg_m2, compute_cam_for_eval, compute_cfd_for_eval, compute_mbd_for_eval,
     compute_mbd_for_eval_with_joints, compute_toolpath_metrics, mates_to_mbd_joints,
+    resolve_solid_material_alias,
 };

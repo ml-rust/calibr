@@ -928,10 +928,15 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         StudioAction::MotionTogglePlay,
         StudioAction::AssistantOptimizeDesign {
             min_fos: Some(2.5),
-            max_disp_mm: None,
-            max_mass_g: None,
+            max_disp_mm: Some(0.5),
+            max_mass_g: Some(250.0),
             target_param: Some("height".to_owned()),
             max_iters: Some(10),
+            material: Some("al6061".to_owned()),
+            load_newtons: Some(-1500.0),
+            fixed_set: Some("x_min".to_owned()),
+            load_set: Some("x_max".to_owned()),
+            target_edge_mm: Some(6.0),
         },
     ];
     assert_eq!(samples.len(), 142);

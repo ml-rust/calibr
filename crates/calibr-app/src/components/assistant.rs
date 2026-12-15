@@ -501,6 +501,18 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             key: "pb-{pb.title()}",
                             class: "playbook-card",
                             onclick: move |_| {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if pb == CopilotPlaybookKind::RunFeaAndReinforce {
+                                    dispatch_async_optimize(
+                                        state,
+                                        bridge,
+                                        active_cancel,
+                                        elapsed_secs,
+                                        calibr::ai::OptimizeGoal::default(),
+                                        None,
+                                    );
+                                    return;
+                                }
                                 let mut app = state.write();
                                 if let Err(err) = app.dispatch_human_action(
                                     &StudioAction::AssistantRunPlaybook {
@@ -1503,6 +1515,99 @@ fn worker_actor_kind(worker: &str) -> calibr_axp::ActorKind {
     }
 }
 
+/// Runs closed-loop FEA optimization on `rt.spawn_blocking` so playbook buttons and
+/// optimize prompts never block the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_async_optimize(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    mut active_cancel: Signal<Option<Arc<AtomicBool>>>,
+    mut elapsed_secs: Signal<u64>,
+    goal: calibr::ai::OptimizeGoal,
+    prompt: Option<String>,
+) {
+    let turn_started = std::time::Instant::now();
+    elapsed_secs.set(0);
+    let job = {
+        let mut app = state.write();
+        match app.begin_assistant_optimize_turn(goal.clone(), prompt.as_deref(), turn_started) {
+            Ok(Some(job)) => {
+                sync_bridge(&bridge.read(), &app);
+                job
+            }
+            Ok(None) => return,
+            Err(_) => {
+                sync_bridge(&bridge.read(), &app);
+                return;
+            }
+        }
+    };
+
+    let stamp = job.stamp;
+    let cancel_flag = Arc::clone(&job.cancel);
+    active_cancel.set(Some(Arc::clone(&cancel_flag)));
+
+    let rt = match crate::state::shared_axp_tokio_rt() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut app = state.write();
+            let elapsed_ms = u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            app.finish_assistant_optimize_turn(
+                stamp,
+                goal,
+                false,
+                Ok(Err(err.to_string())),
+                elapsed_ms,
+            );
+            sync_bridge(&bridge.read(), &app);
+            active_cancel.set(None);
+            return;
+        }
+    };
+
+    let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let tick_handle = rt.spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if tick_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    rt.spawn_blocking(move || {
+        let _ = tx.send(crate::state::execute_design_optimize_job(job));
+    });
+
+    dioxus_native::prelude::spawn(async move {
+        let outcome = loop {
+            tokio::select! {
+                res = &mut rx => break res,
+                Some(()) = tick_rx.recv() => {
+                    elapsed_secs.set(turn_started.elapsed().as_secs());
+                }
+            }
+        };
+        tick_handle.abort();
+
+        let cancelled = cancel_flag.load(Ordering::Relaxed);
+        let elapsed_ms = u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut app = state.write();
+        app.finish_assistant_optimize_turn(
+            stamp,
+            goal,
+            cancelled,
+            outcome.map_err(|_| ()),
+            elapsed_ms,
+        );
+        sync_bridge(&bridge.read(), &app);
+        active_cancel.set(None);
+    });
+}
+
 /// Spawns a non-blocking BYOK LLM turn onto `shared_axp_tokio_rt()` using the persistent
 /// `CalibrAxpHost` + `AssistantHarness`, drains [`calibr_axp::CopilotStreamEvent`] updates onto
 /// the Dioxus UI thread, persists `default.rkyv`, and performs bidirectional CAD sync.
@@ -1519,28 +1624,25 @@ fn dispatch_assistant_turn(
         TurnIo,
     };
 
+    if let Some(goal) = calibr::ai::parse_optimize_goal_from_prompt(&prompt) {
+        dispatch_async_optimize(
+            state,
+            bridge,
+            active_cancel,
+            elapsed_secs,
+            goal,
+            Some(prompt),
+        );
+        return;
+    }
+
     let turn_started = std::time::Instant::now();
     elapsed_secs.set(0);
     let (assistant_runtime, host_res, doc_cst, workspace_root, config, context_header) = {
         let mut app = state.write();
         let context_header = app.assistant_active_context_summary();
         let workspace_root = app.assistant_workspace_root();
-        app.copilot.messages.push(CopilotMessage {
-            is_user: true,
-            text: prompt.clone(),
-            tool_traces: Vec::new(),
-            traces_expanded: false,
-            turn_elapsed_ms: None,
-        });
-        app.copilot.prompt_history.push(prompt.clone());
-        if app.copilot.prompt_history.len() > 64 {
-            let excess = app.copilot.prompt_history.len() - 64;
-            app.copilot.prompt_history.drain(0..excess);
-        }
-        app.copilot.prompt_history_idx = None;
-        app.copilot.unsent_draft.clear();
-        app.copilot.prompt_input.clear();
-        app.copilot.mention_picker_open = false;
+        app.record_copilot_user_prompt(&prompt);
         app.copilot.is_running = true;
         app.copilot.turn_started_at = Some(turn_started);
         app.copilot.live_status_label = Some("Thinking...".to_owned());
@@ -2693,8 +2795,10 @@ fn build_inline_review_snapshot(
     let fea_comparison = pending.fea_comparison.as_ref().map(|cmp| {
         let status_label = if cmp.converged {
             format!("{} ({} evals)", cmp.goal_summary, cmp.iterations)
-        } else {
+        } else if cmp.goal_summary.trim().is_empty() {
             format!("Best of {} evals", cmp.iterations)
+        } else {
+            format!("{} (best of {} evals)", cmp.goal_summary, cmp.iterations)
         };
         let rows = vec![
             InlineFeaRow {

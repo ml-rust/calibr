@@ -490,5 +490,127 @@ fn inline_review_snapshot_includes_before_after_fea_comparison() -> Result<(), A
     assert_eq!(fea_cmp.rows[1].label, "Peak VM");
     assert_eq!(fea_cmp.rows[2].label, "Max Disp");
     assert_eq!(fea_cmp.rows[3].label, "Mass");
+
+    let mut non_converged_pending = pending;
+    if let Some(ref mut cmp) = non_converged_pending.fea_comparison {
+        cmp.converged = false;
+        cmp.iterations = 6;
+    }
+    let non_conv_snap = build_inline_review_snapshot(&state, &non_converged_pending);
+    let non_conv_cmp = non_conv_snap
+        .fea_comparison
+        .ok_or_else(|| AppError::Render("expected non-converged fea_comparison".to_owned()))?;
+    assert_eq!(
+        non_conv_cmp.status_label,
+        "Min FOS >= 2.50 (best of 6 evals)"
+    );
+    Ok(())
+}
+
+#[test]
+fn staging_modified_body_patch_tessellates_post_patch_ghost_with_active_density()
+-> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    let (bid, baseline_body) = state
+        .scene
+        .bodies
+        .iter()
+        .next()
+        .map(|(&id, body)| (id, body.clone()))
+        .ok_or_else(|| AppError::Render("expected baseline body in evaluated scene".to_owned()))?;
+    let (_, scene_bmax) = baseline_body
+        .local_aabb
+        .ok_or_else(|| AppError::Render("expected baseline body local_aabb".to_owned()))?;
+    let baseline_scene_bodies = state.scene.bodies.clone();
+
+    let patch = upsert_param_patch("height", "24 mm");
+    state.copilot_stage_dry_run_patch("Grow height", "16 -> 24 mm", patch, "OK", "SF +")?;
+
+    // Live scene remains untouched while ghost holds post-patch tessellated geometry.
+    assert_eq!(state.scene.bodies, baseline_scene_bodies);
+    let ghost = state
+        .copilot
+        .preview_ghost_bodies
+        .get(&bid)
+        .ok_or_else(|| AppError::Render("expected modified ghost body preview".to_owned()))?;
+    assert_eq!(ghost.diff_tag, DiffTag::Modified);
+    assert_eq!(ghost.diff_highlight, DiffHighlight::Added);
+
+    let (_, ghost_bmax) = ghost
+        .local_aabb
+        .ok_or_else(|| AppError::Render("expected ghost body local_aabb".to_owned()))?;
+    assert!(
+        (scene_bmax[2] - 16.0).abs() < 1e-3,
+        "expected baseline scene max Z ~ 16.0 mm, got {}",
+        scene_bmax[2]
+    );
+    assert!(
+        (ghost_bmax[2] - 24.0).abs() < 1e-3,
+        "expected post-patch ghost max Z ~ 24.0 mm, got {}",
+        ghost_bmax[2]
+    );
+    assert!(ghost.mesh.welded_positions.iter().any(|p| p[2] > 23.5));
+    assert!(
+        baseline_body
+            .mesh
+            .welded_positions
+            .iter()
+            .all(|p| p[2] < 16.5)
+    );
+    assert_ne!(
+        ghost.mesh.welded_positions,
+        baseline_body.mesh.welded_positions
+    );
+
+    // Review card mass delta uses the active study material density (2700 kg/m^3 Aluminum).
+    let pending = state
+        .copilot
+        .pending_patch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("expected staged pending_patch".to_owned()))?;
+    let density = state.active_material_density_kg_m3();
+    assert!((density - 2_700.0).abs() < 1e-3);
+    let expected_mass_delta_g = pending.volume_delta_mm3 * density * 1e-6;
+    assert!(
+        (pending.mass_delta_g - expected_mass_delta_g).abs() < 1e-3,
+        "expected mass_delta_g {expected_mass_delta_g:.2} g, got {:.2} g",
+        pending.mass_delta_g
+    );
+    Ok(())
+}
+
+#[test]
+fn apply_cst_patch_invalidates_ghost_previews_and_marks_revision_conflict() -> Result<(), AppError>
+{
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    state.copilot_stage_dry_run_patch(
+        "Raise height",
+        "16 -> 24 mm",
+        upsert_param_patch("height", "24 mm"),
+        "OK",
+        "SF +",
+    )?;
+    assert!(!state.copilot.preview_ghost_bodies.is_empty());
+    assert!(
+        state
+            .copilot
+            .pending_patch
+            .as_ref()
+            .is_some_and(|p| !p.revision_conflict)
+    );
+
+    state.apply_cst_patch(upsert_param_patch("width", "96 mm"), "Manual param edit")?;
+    assert!(state.copilot.preview_ghost_bodies.is_empty());
+    assert!(
+        state
+            .copilot
+            .pending_patch
+            .as_ref()
+            .is_some_and(|p| p.revision_conflict)
+    );
     Ok(())
 }

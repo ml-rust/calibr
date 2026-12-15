@@ -4,23 +4,25 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use calibr::model::LifecycleState;
 use calibr::view::{NavPreset, ThemeMode};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
+use dioxus_native::winit::window::{Theme as WinitTheme, Window};
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
-use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::root::{
+    LiveMountedNodes, PreferencesOpenSignal, register_mounted_node, trigger_close_document_tab,
+    trigger_import_file, trigger_new_document_tab, trigger_open_file, trigger_save_document,
+};
 use crate::components::viewport::dispatch_open_file;
 use crate::components::widgets::{
     OverlayPortalState, PopoverDescriptor, PopoverRegistry, PopoverSelect, SelectOption,
 };
-use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
-use crate::settings::{UI_ZOOM_PRESETS, nav_preset_slug, parse_nav_preset};
-use crate::state::{
-    DocumentTabSummary, FilePromptMode, FilePromptState, StudioState, ViewportLiveSlice,
-};
+use crate::settings::{ThemePreference, UI_ZOOM_PRESETS, nav_preset_slug, parse_nav_preset};
+use crate::state::{DocumentTabSummary, StudioState, ViewportLiveSlice};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[cfg(target_os = "macos")]
@@ -44,6 +46,12 @@ fn cached_dom_rect(state: &Signal<StudioState>, id: &str) -> Option<[f32; 4]> {
         let _ = (state, id);
         None
     }
+}
+
+fn non_empty_file_name(path: &Path) -> Option<&str> {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|s| !s.is_empty())
 }
 
 fn disambiguated_tab_labels(
@@ -70,9 +78,7 @@ fn disambiguated_tab_labels(
             let display = if is_duplicate {
                 if let Some(parent) = file_path
                     .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .and_then(std::ffi::OsStr::to_str)
-                    .filter(|s| !s.is_empty())
+                    .and_then(non_empty_file_name)
                 {
                     format!("{} — {parent}", tab.title)
                 } else {
@@ -98,10 +104,11 @@ pub fn TopBar() -> Element {
     let viewport_live = try_consume_context::<ViewportLiveSlice>();
     let mut portal = use_context::<Signal<OverlayPortalState>>();
     let mut popover_registry = try_consume_context::<PopoverRegistry>();
+    let os_window = try_consume_context::<Arc<dyn Window>>();
     let mut file_menu_mounted = use_signal(|| None::<Rc<MountedData>>);
     let mut hovered_tab = use_signal(|| None::<usize>);
     let mut focused_tab = use_signal(|| None::<usize>);
-    let mut prefs_open = use_signal(|| false);
+    let mut prefs_open = use_context::<PreferencesOpenSignal>().0;
 
     let (
         doc_tabs,
@@ -110,8 +117,10 @@ pub fn TopBar() -> Element {
         active_config,
         configs,
         theme,
+        theme_pref,
         nav_preset,
         ui_zoom_percent,
+        invert_scroll_zoom,
         recent_files,
         zen_mode,
         copilot_open,
@@ -127,8 +136,10 @@ pub fn TopBar() -> Element {
             app.active_config.clone(),
             app.configs.clone(),
             app.theme,
+            app.copilot.settings.studio.theme,
             app.nav_preset,
             app.ui_zoom_percent,
+            app.invert_scroll_zoom,
             app.recent_files.clone(),
             app.zen_mode,
             app.copilot.open,
@@ -160,19 +171,10 @@ pub fn TopBar() -> Element {
     } else {
         for (idx, entry) in recent_files.iter().take(5).enumerate() {
             let p = Path::new(entry);
-            let label = p
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(entry.as_str());
+            let label = non_empty_file_name(p).unwrap_or(entry.as_str());
             let mut opt = SelectOption::new(format!("recent:{entry}"), label)
                 .with_semantic_id(format!("topbar.recent.{idx}"));
-            if let Some(parent_hint) = p
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(std::ffi::OsStr::to_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(parent_hint) = p.parent().and_then(non_empty_file_name) {
                 opt = opt.with_hint(parent_hint);
             }
             file_menu_options.push(opt);
@@ -201,113 +203,19 @@ pub fn TopBar() -> Element {
                 }
             }
             "new" => {
-                let mut app = state.write();
-                if let Some(ref slice) = live {
-                    slice.flush_to_state(&mut app);
-                }
-                let _ = app.new_document_tab();
-                sync_bridge(&bridge.read(), &app);
-                if let Some(ref slice) = live {
-                    slice.reset_from_state(&app);
-                }
+                trigger_new_document_tab(state, bridge, live.as_ref());
             }
             "open" => {
-                let default_dir = state
-                    .read()
-                    .history
-                    .file_path
-                    .as_deref()
-                    .and_then(|p| p.parent())
-                    .map(std::path::Path::to_path_buf);
-                if has_native_file_dialog() {
-                    if let Some(path) = open_file_dialog(default_dir.as_deref()) {
-                        dispatch_open_file(state, bridge, path, false, "");
-                    }
-                } else {
-                    let mut app = state.write();
-                    let default_path = app
-                        .history
-                        .file_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| app.doc_title.clone());
-                    app.file_prompt = Some(FilePromptState {
-                        mode: FilePromptMode::Open,
-                        path_input: default_path,
-                    });
-                }
+                trigger_open_file(state, bridge);
             }
             "save" => {
-                let mut app = state.write();
-                if let Some(existing) = app.history.file_path.clone() {
-                    if let Err(err) = app.save_document(&existing) {
-                        app.toast = Some((true, format!("Save failed: {err}")));
-                    }
-                } else if has_native_file_dialog() {
-                    let default_name = app.doc_title.clone();
-                    if let Some(path) = save_file_dialog(&default_name, None)
-                        && let Err(err) = app.save_document(&path)
-                    {
-                        app.toast = Some((true, format!("Save failed: {err}")));
-                    }
-                } else {
-                    let default_path = app.doc_title.clone();
-                    app.file_prompt = Some(FilePromptState {
-                        mode: FilePromptMode::Save,
-                        path_input: default_path,
-                    });
-                }
-                sync_bridge(&bridge.read(), &app);
+                trigger_save_document(state, bridge, false);
             }
             "save_as" => {
-                let mut app = state.write();
-                let default_dir = app
-                    .history
-                    .file_path
-                    .as_deref()
-                    .and_then(|p| p.parent())
-                    .map(std::path::Path::to_path_buf);
-                let default_name = app.doc_title.clone();
-                if has_native_file_dialog() {
-                    if let Some(path) = save_file_dialog(&default_name, default_dir.as_deref())
-                        && let Err(err) = app.save_document(&path)
-                    {
-                        app.toast = Some((true, format!("Save failed: {err}")));
-                    }
-                } else {
-                    let default_path = app
-                        .history
-                        .file_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or(default_name);
-                    app.file_prompt = Some(FilePromptState {
-                        mode: FilePromptMode::Save,
-                        path_input: default_path,
-                    });
-                }
-                sync_bridge(&bridge.read(), &app);
+                trigger_save_document(state, bridge, true);
             }
             "import" => {
-                let default_dir = state
-                    .read()
-                    .history
-                    .file_path
-                    .as_deref()
-                    .and_then(|p| p.parent())
-                    .map(std::path::Path::to_path_buf);
-                if has_native_file_dialog() {
-                    if let Some(path) = open_file_dialog(default_dir.as_deref()) {
-                        dispatch_open_file(state, bridge, path, false, "Import failed: ");
-                    }
-                } else {
-                    let mut app = state.write();
-                    let default_path = app.doc_title.clone();
-                    app.file_prompt = Some(FilePromptState {
-                        mode: FilePromptMode::Open,
-                        path_input: default_path,
-                    });
-                }
+                trigger_import_file(state, bridge);
             }
             "export" => {
                 let mut app = state.write();
@@ -315,25 +223,7 @@ pub fn TopBar() -> Element {
                 sync_bridge(&bridge.read(), &app);
             }
             "close" => {
-                let mut app = state.write();
-                if let Some(ref slice) = live {
-                    slice.flush_to_state(&mut app);
-                }
-                let active_idx = app.active_tab_idx;
-                if app.close_document_tab(active_idx) {
-                    sync_bridge(&bridge.read(), &app);
-                    if let Some(ref slice) = live {
-                        slice.reset_from_state(&app);
-                    }
-                } else if app.is_dirty() {
-                    app.dirty_close_prompt = true;
-                } else {
-                    let _ = app.dispatch_human_action(&StudioAction::HubOpen);
-                    sync_bridge(&bridge.read(), &app);
-                    if let Some(ref slice) = live {
-                        slice.reset_from_state(&app);
-                    }
-                }
+                trigger_close_document_tab(state, bridge, live.as_ref(), None);
             }
             "preferences" => {
                 let next = !*prefs_open.read();
@@ -341,13 +231,11 @@ pub fn TopBar() -> Element {
             }
             _ => {
                 if let Some(entry) = choice.strip_prefix("recent:") {
-                    let entry = entry.to_owned();
-                    let p = Path::new(&entry);
-                    let pending_file = if p.is_file() {
-                        Some(PathBuf::from(p))
+                    if Path::new(entry).is_file() {
+                        dispatch_open_file(state, bridge, PathBuf::from(entry), false, "");
                     } else {
                         let mut app = state.write();
-                        let stem = entry.strip_suffix(".calibr").unwrap_or(&entry);
+                        let stem = entry.strip_suffix(".calibr").unwrap_or(entry);
                         if app.open_sample(stem).is_ok() {
                             sync_bridge(&bridge.read(), &app);
                             if let Some(ref slice) = live {
@@ -356,10 +244,6 @@ pub fn TopBar() -> Element {
                         } else {
                             app.toast = Some((true, format!("Recent file not found: {entry}")));
                         }
-                        None
-                    };
-                    if let Some(path) = pending_file {
-                        dispatch_open_file(state, bridge, path, false, "");
                     }
                 }
             }
@@ -579,24 +463,12 @@ pub fn TopBar() -> Element {
                                         onclick: {
                                             let live = viewport_live.clone();
                                             move |_| {
-                                                let mut app = state.write();
-                                                if let Some(ref slice) = live {
-                                                    slice.flush_to_state(&mut app);
-                                                }
-                                                if app.close_document_tab(idx) {
-                                                    sync_bridge(&bridge.read(), &app);
-                                                    if let Some(ref slice) = live {
-                                                        slice.reset_from_state(&app);
-                                                    }
-                                                } else if app.is_dirty() {
-                                                    app.dirty_close_prompt = true;
-                                                } else {
-                                                    let _ = app.dispatch_human_action(&StudioAction::HubOpen);
-                                                    sync_bridge(&bridge.read(), &app);
-                                                    if let Some(ref slice) = live {
-                                                        slice.reset_from_state(&app);
-                                                    }
-                                                }
+                                                trigger_close_document_tab(
+                                                    state,
+                                                    bridge,
+                                                    live.as_ref(),
+                                                    Some(idx),
+                                                );
                                             }
                                         },
                                         "×"
@@ -615,15 +487,7 @@ pub fn TopBar() -> Element {
                         onclick: {
                             let live = viewport_live.clone();
                             move |_| {
-                                let mut app = state.write();
-                                if let Some(ref slice) = live {
-                                    slice.flush_to_state(&mut app);
-                                }
-                                let _ = app.new_document_tab();
-                                sync_bridge(&bridge.read(), &app);
-                                if let Some(ref slice) = live {
-                                    slice.reset_from_state(&app);
-                                }
+                                trigger_new_document_tab(state, bridge, live.as_ref());
                             }
                         },
                         CadIconSvg { icon: CadIcon::Plus, size: 14 }
@@ -756,7 +620,7 @@ pub fn TopBar() -> Element {
                     div {
                         id: "topbar.preferences-panel",
                         class: "popover-menu",
-                        style: "position: fixed; top: 52px; left: 12px; width: 296px; padding: 10px 12px; z-index: 880; display: flex; flex-direction: column; gap: 10px;",
+                        style: "position: fixed; top: 52px; left: 12px; width: 312px; padding: 10px 12px; z-index: 880; display: flex; flex-direction: column; gap: 10px;",
                         div {
                             style: "display: flex; align-items: center; justify-content: space-between;",
                             span { class: "field-label", style: "font-weight: 600;", "Preferences" }
@@ -770,27 +634,33 @@ pub fn TopBar() -> Element {
                         div { class: "inspector-flat-row field-row",
                             span { class: "field-label", "Theme" }
                             div { class: "segmented-control",
-                                button {
-                                    class: if theme == ThemeMode::Dark { "seg-btn active" } else { "seg-btn" },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        if app.theme != ThemeMode::Dark {
-                                            let _ = app.dispatch_human_action(&StudioAction::ThemeToggle);
-                                            sync_bridge(&bridge.read(), &app);
+                                for pref in [
+                                    ThemePreference::System,
+                                    ThemePreference::Light,
+                                    ThemePreference::Dark,
+                                ] {
+                                    {
+                                        let win_for_theme = os_window.clone();
+                                        rsx! {
+                                            button {
+                                                key: "prefs-theme-{pref.label()}",
+                                                class: if theme_pref == pref { "seg-btn active" } else { "seg-btn" },
+                                                onclick: move |_| {
+                                                    let sys_mode = win_for_theme
+                                                        .as_ref()
+                                                        .and_then(|win| win.theme())
+                                                        .map(|t| match t {
+                                                            WinitTheme::Light => ThemeMode::Light,
+                                                            WinitTheme::Dark => ThemeMode::Dark,
+                                                        });
+                                                    let mut app = state.write();
+                                                    app.set_theme_preference(pref, sys_mode);
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
+                                                "{pref.label()}"
+                                            }
                                         }
-                                    },
-                                    "Dark"
-                                }
-                                button {
-                                    class: if theme == ThemeMode::Light { "seg-btn active" } else { "seg-btn" },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        if app.theme != ThemeMode::Light {
-                                            let _ = app.dispatch_human_action(&StudioAction::ThemeToggle);
-                                            sync_bridge(&bridge.read(), &app);
-                                        }
-                                    },
-                                    "Light"
+                                    }
                                 }
                             }
                         }
@@ -825,6 +695,29 @@ pub fn TopBar() -> Element {
                                         },
                                         "{percent}%"
                                     }
+                                }
+                            }
+                        }
+                        div { class: "inspector-flat-row field-row",
+                            span { class: "field-label", "Scroll Zoom" }
+                            div { class: "segmented-control",
+                                button {
+                                    class: if !invert_scroll_zoom { "seg-btn active" } else { "seg-btn" },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.set_invert_scroll_zoom(false);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Standard"
+                                }
+                                button {
+                                    class: if invert_scroll_zoom { "seg-btn active" } else { "seg-btn" },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.set_invert_scroll_zoom(true);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Inverted"
                                 }
                             }
                         }

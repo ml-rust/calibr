@@ -134,6 +134,175 @@ pub(crate) const LOWER_PANEL_TAB_JOBS: u8 = 0;
 pub(crate) const LOWER_PANEL_TAB_CONVERGENCE: u8 = 1;
 pub(crate) const LOWER_PANEL_TAB_TIMELINE: u8 = 2;
 
+/// Context handle controlling visibility of the TopBar Preferences popover.
+#[derive(Clone, Copy)]
+pub(crate) struct PreferencesOpenSignal(pub(crate) Signal<bool>);
+
+/// Opens a new document tab, flushing and resetting `viewport_live` when mounted.
+pub(crate) fn trigger_new_document_tab(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    viewport_live: Option<&ViewportLiveSlice>,
+) {
+    let mut app = state.write();
+    if let Some(slice) = viewport_live {
+        slice.flush_to_state(&mut app);
+    }
+    let _ = app.new_document_tab();
+    sync_bridge(&bridge.read(), &app);
+    if let Some(slice) = viewport_live {
+        slice.reset_from_state(&app);
+    }
+}
+
+/// Closes `tab_idx` (or the active tab when `None`), prompting on dirty single tabs or
+/// opening the Start Hub when the last clean tab closes.
+pub(crate) fn trigger_close_document_tab(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    viewport_live: Option<&ViewportLiveSlice>,
+    tab_idx: Option<usize>,
+) {
+    let mut app = state.write();
+    if let Some(slice) = viewport_live {
+        slice.flush_to_state(&mut app);
+    }
+    let idx = tab_idx.unwrap_or(app.active_tab_idx);
+    if app.close_document_tab(idx) {
+        sync_bridge(&bridge.read(), &app);
+        if let Some(slice) = viewport_live {
+            slice.reset_from_state(&app);
+        }
+    } else if app.is_dirty() {
+        app.dirty_close_prompt = true;
+        sync_bridge(&bridge.read(), &app);
+    } else {
+        let _ = app.dispatch_human_action(&calibr_axp::StudioAction::HubOpen);
+        sync_bridge(&bridge.read(), &app);
+        if let Some(slice) = viewport_live {
+            slice.reset_from_state(&app);
+        }
+    }
+}
+
+/// Saves the active document (or opens Save As when `save_as` is true) without holding
+/// `state.write()` across blocking native file dialogs.
+pub(crate) fn trigger_save_document(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    save_as: bool,
+) {
+    let (existing_path, default_dir, default_name) = {
+        let app = state.read();
+        let dir = app
+            .history
+            .file_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf);
+        (app.history.file_path.clone(), dir, app.doc_title.clone())
+    };
+    if !save_as && let Some(existing) = existing_path {
+        let mut app = state.write();
+        if let Err(err) = app.save_document(&existing) {
+            app.toast = Some((true, format!("Save failed: {err}")));
+        }
+        sync_bridge(&bridge.read(), &app);
+        return;
+    }
+    if has_native_file_dialog() {
+        let dir = if save_as {
+            default_dir.as_deref()
+        } else {
+            None
+        };
+        if let Some(path) = save_file_dialog(&default_name, dir) {
+            let mut app = state.write();
+            if let Err(err) = app.save_document(&path) {
+                app.toast = Some((true, format!("Save failed: {err}")));
+            }
+            sync_bridge(&bridge.read(), &app);
+        }
+    } else {
+        let path_input = if save_as {
+            existing_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or(default_name)
+        } else {
+            default_name
+        };
+        let mut app = state.write();
+        app.file_prompt = Some(FilePromptState {
+            mode: FilePromptMode::Save,
+            path_input,
+        });
+        sync_bridge(&bridge.read(), &app);
+    }
+}
+
+/// Opens a `.calibr` or supported CAD/mesh file via native file dialog or fallback prompt
+/// without holding `state.write()` across blocking native dialogs.
+pub(crate) fn trigger_open_file(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+) {
+    let default_dir = state
+        .read()
+        .history
+        .file_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf);
+    if has_native_file_dialog() {
+        if let Some(path) = open_file_dialog(default_dir.as_deref()) {
+            dispatch_open_file(state, bridge, path, false, "");
+        }
+    } else {
+        let mut app = state.write();
+        let default_path = app
+            .history
+            .file_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| app.doc_title.clone());
+        app.file_prompt = Some(FilePromptState {
+            mode: FilePromptMode::Open,
+            path_input: default_path,
+        });
+    }
+}
+
+/// Imports a CAD/mesh file via native file dialog or fallback prompt without holding
+/// `state.write()` across blocking native dialogs.
+pub(crate) fn trigger_import_file(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+) {
+    let (default_dir, show_start_hub, default_name) = {
+        let app = state.read();
+        let dir = app
+            .history
+            .file_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf);
+        (dir, app.show_start_hub, app.doc_title.clone())
+    };
+    if has_native_file_dialog() {
+        if let Some(path) = open_file_dialog(default_dir.as_deref()) {
+            dispatch_open_file(state, bridge, path, show_start_hub, "Import failed: ");
+        }
+    } else {
+        let mut app = state.write();
+        app.file_prompt = Some(FilePromptState {
+            mode: FilePromptMode::Open,
+            path_input: default_name,
+        });
+        sync_bridge(&bridge.read(), &app);
+    }
+}
+
 /// Context handle controlling visibility and active tab of the conditional Lower Panel.
 #[derive(Clone, Copy)]
 pub(crate) struct LowerPanelOpenSignal {
@@ -407,6 +576,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     });
     let _overlay_portal = use_context_provider(|| Signal::new(OverlayPortalState::default()));
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
+    let _prefs_open = use_context_provider(|| PreferencesOpenSignal(Signal::new(false)));
     let mut lower_panel = use_context_provider(|| LowerPanelOpenSignal {
         open: Signal::new(false),
         tab: Signal::new(LOWER_PANEL_TAB_JOBS),
@@ -1639,6 +1809,7 @@ fn GlobalShortcutsHost() -> Element {
     let mut overlay_portal = use_context::<Signal<OverlayPortalState>>();
     let mut vp_focus = use_context::<Signal<Option<ViewportInputFocus>>>();
     let lower_panel_toggle = try_consume_context::<LowerPanelOpenSignal>();
+    let prefs_open = try_consume_context::<PreferencesOpenSignal>();
     let mut modifiers = use_signal(ModifiersState::empty);
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
     #[cfg(not(target_arch = "wasm32"))]
@@ -1858,6 +2029,12 @@ fn GlobalShortcutsHost() -> Element {
                         }
                         return;
                     }
+                    if let Some(mut prefs) = prefs_open
+                        && *prefs.0.read()
+                    {
+                        prefs.0.set(false);
+                        return;
+                    }
                     let mut app = state.write();
                     let has_transient_popup = app.active_gizmo_drag.is_some()
                         || app.command_palette.is_some()
@@ -1996,51 +2173,28 @@ fn GlobalShortcutsHost() -> Element {
                     sync_bridge(&bridge.read(), &app);
                 }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("o") => {
-                    let default_dir = state
-                        .read()
-                        .history
-                        .file_path
-                        .as_deref()
-                        .and_then(|p| p.parent())
-                        .map(std::path::Path::to_path_buf);
-                    if has_native_file_dialog() {
-                        if let Some(path) = open_file_dialog(default_dir.as_deref()) {
-                            dispatch_open_file(state, bridge, path, false, "");
-                        }
-                    } else {
-                        let mut app = state.write();
-                        let default_path = app
-                            .history
-                            .file_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| app.doc_title.clone());
-                        app.file_prompt = Some(FilePromptState {
-                            mode: FilePromptMode::Open,
-                            path_input: default_path,
-                        });
+                    trigger_open_file(state, bridge);
+                }
+                Key::Character(ch) if ctrl && !shift && !alt && ch == "," => {
+                    if let Some(mut prefs) = prefs_open {
+                        let next = !*prefs.0.read();
+                        prefs.0.set(next);
                     }
                 }
-                Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("s") => {
-                    let mut app = state.write();
-                    if let Some(existing) = app.history.file_path.clone() {
-                        if let Err(err) = app.save_document(&existing) {
-                            app.toast = Some((true, format!("Save failed: {err}")));
-                        }
-                    } else if has_native_file_dialog() {
-                        let default_name = app.doc_title.clone();
-                        if let Some(path) = save_file_dialog(&default_name, None)
-                            && let Err(err) = app.save_document(&path)
-                        {
-                            app.toast = Some((true, format!("Save failed: {err}")));
-                        }
-                    } else {
-                        let default_path = app.doc_title.clone();
-                        app.file_prompt = Some(FilePromptState {
-                            mode: FilePromptMode::Save,
-                            path_input: default_path,
-                        });
-                    }
+                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("n") => {
+                    trigger_new_document_tab(state, bridge, viewport_live.as_ref());
+                }
+                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("s") => {
+                    trigger_save_document(state, bridge, false);
+                }
+                Key::Character(ch) if ctrl && shift && !alt && ch.eq_ignore_ascii_case("s") => {
+                    trigger_save_document(state, bridge, true);
+                }
+                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("i") => {
+                    trigger_import_file(state, bridge);
+                }
+                Key::Character(ch) if ctrl && !shift && !alt && ch.eq_ignore_ascii_case("w") => {
+                    trigger_close_document_tab(state, bridge, viewport_live.as_ref(), None);
                 }
                 Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("e") => {
                     state.write().open_export_modal();

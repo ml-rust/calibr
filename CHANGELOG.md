@@ -7,6 +7,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-15
+
+### Breaking
+
+- `calibr-view::RenderConfig` adds `dpi_scale` and drops `Eq`, and `CadScene` and `SelectionState` add `overlay_revision` and `hovered_faces`, so construct them with `Default::default()` or update explicit struct literals.
+
+### Added
+
+- Studio adopts a six-region workspace shell with a vertical workbench rail, context-sensitive tool strip, unified search pill, collapsible lower panel, and drag-resizable browser and inspector docks.
+- Dedicated browsers and flat single-object inspectors cover Part, Sketch, Simulation, Assembly, Sheet Metal, Surface, Drawing, CAM, Motion, Render, Inspect, Ergonomics, and Print Preflight workbenches.
+- An upper-left viewport display HUD provides quick controls for shading, fit, projection, isometric view, and active mode pills.
+- Assistant patches display inline parameter and feature review cards with per-body 3D ghost-diff highlights and shared browser diff badges.
+- Simulation workflows display floating 3D callout pills for loads and supports and highlight all coplanar faces on hover.
+- Demo Mode adds a `calibr-demo record` CLI alias to compile `.trajectory.json` walkthroughs into videos, step frames, and Markdown guides.
+
+### Changed
+
+- Compact Sketch and Part tool strips collapse secondary tools into a More popover while keeping Finish Sketch and Cancel pinned.
+- Offscreen rendering and drawing sheets scale HUD overlays, title blocks, BOM tables, and sheet frames by `dpi_scale` and fit ISO and ANSI aspect ratios symmetrically.
+- Simulation colorbar legends dock below the upper-left viewport HUD, and the File menu adds Save As, Import, and Close actions.
+
+### Fixed
+
+- Overlay 3D meshes respect active section planes, apply depth bias against solid faces, and cache GPU buffers across camera navigation.
+- Hidden and clipped faces no longer trigger false selection or hover highlights, and Assistant patch previews reject stale document or configuration revisions.
+- Sketch status bars report the active plane name and offset, and Assembly viewports fit and label bounds cleanly.
+
 ## [0.12.0] - 2026-12-14
 
 ### Added
@@ -265,7 +292,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - First release: parametric modeling, sketching, assemblies, 2D drawings, STEP and mesh import and export, and simulation.
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ml-rust/calibr/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/ml-rust/calibr/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ml-rust/calibr/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/ml-rust/calibr/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/calibr/compare/v0.9.0...v0.10.0

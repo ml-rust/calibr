@@ -511,6 +511,7 @@ fn live_frame_overrides_apply_zero_copy_camera_hover_faces_and_preview_bodies()
         }),
         hovered_faces: Some(&hovered_faces),
         preview_bodies: Some(&preview_map),
+        viewcube_hovered: None,
     };
 
     let styles = pack_body_styles_with_overrides(&scene, &overrides, None);
@@ -530,5 +531,57 @@ fn live_frame_overrides_apply_zero_copy_camera_hover_faces_and_preview_bodies()
 
     let grid_u = grid_uniforms_with_camera(&cam, [0.0; 3], 16.0 / 9.0, ThemeMode::Dark);
     assert!((grid_u.eye_offset_step[0] - 120.0).abs() < 1e-3);
+    Ok(())
+}
+
+#[test]
+fn section_cap_cache_key_invariant_on_camera_and_invalidates_on_section_or_body_change()
+-> Result<(), ViewError> {
+    let mut model = BrepModel::new();
+    let solid = model.make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0])?;
+    let mut scene = CadScene::new();
+    scene.add_solid(
+        BodyId(1),
+        "Block",
+        &model,
+        solid,
+        TessellationLod::Drag,
+        DisplayMaterial::aluminum(),
+    )?;
+    scene
+        .section
+        .planes
+        .push(SectionPlane::new([0.0, 0.0, 10.0], [0.0, 0.0, 1.0])?);
+
+    let key0 = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Dark);
+
+    // Camera orbit and hover must not invalidate section cap geometry cache.
+    scene.camera.orbit(0.45, -0.2);
+    scene.hover.body_id = Some(BodyId(1));
+    let key_orbit = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Dark);
+    assert_eq!(key0, key_orbit);
+
+    // Theme, RTE origin, section plane movement, and preview body changes must invalidate.
+    let key_light = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Light);
+    assert_ne!(key0, key_light);
+
+    let key_rte = SectionCapCacheKey::from_scene(&scene, None, [10.0, 0.0, 0.0], ThemeMode::Dark);
+    assert_ne!(key0, key_rte);
+
+    let mut moved_scene = scene.clone();
+    moved_scene.section.planes[0].origin[2] = 12.0;
+    let key_moved_plane =
+        SectionCapCacheKey::from_scene(&moved_scene, None, [0.0; 3], ThemeMode::Dark);
+    assert_ne!(key0, key_moved_plane);
+
+    let mut preview = BTreeMap::new();
+    if let Some(body) = scene.bodies.get(&BodyId(1)) {
+        let mut pb = body.clone();
+        pb.mark_geometry_dirty();
+        preview.insert(BodyId(1), pb);
+    }
+    let key_preview =
+        SectionCapCacheKey::from_scene(&scene, Some(&preview), [0.0; 3], ThemeMode::Dark);
+    assert_ne!(key0, key_preview);
     Ok(())
 }

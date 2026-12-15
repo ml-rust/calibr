@@ -26,8 +26,9 @@ use super::types::{
     EDGE_VERTEX_ATTRS, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayMeshVertex3d, GpuOverlayVertex2d,
     GpuOverlayVertex3d, GpuSectionCapVertex, GpuVertex, LiveFrameOverrides,
     OVERLAY_2D_VERTEX_ATTRS, OVERLAY_3D_VERTEX_ATTRS, OVERLAY_MESH_3D_VERTEX_ATTRS,
-    SECTION_CAP_VERTEX_ATTRS, SURFACE_VERTEX_ATTRS, build_overlay_2d_geometry_scaled_with_camera,
-    build_section_cap_geometry_with_preview, sanitize_dpi_scale,
+    SECTION_CAP_VERTEX_ATTRS, SURFACE_VERTEX_ATTRS,
+    build_overlay_2d_geometry_scaled_with_overrides, build_section_cap_geometry_with_preview,
+    sanitize_dpi_scale,
 };
 
 /// Main CAD surface, sharp B-Rep crease edge, and infinite metric grid WGSL shader source.
@@ -310,25 +311,30 @@ pub const fn normalize_sample_count(sample_count: u32) -> u32 {
     if sample_count >= 4 { 4 } else { 1 }
 }
 
+fn for_each_effective_body<'a>(
+    scene: &'a CadScene,
+    preview_bodies: Option<&'a BTreeMap<BodyId, SceneBody>>,
+    mut f: impl FnMut(BodyId, &'a SceneBody),
+) {
+    for (&bid, body) in &scene.bodies {
+        let effective = preview_bodies.and_then(|pb| pb.get(&bid)).unwrap_or(body);
+        f(bid, effective);
+    }
+    if let Some(pb) = preview_bodies {
+        for (&bid, body) in pb {
+            if !scene.bodies.contains_key(&bid) {
+                f(bid, body);
+            }
+        }
+    }
+}
+
 fn effective_bodies<'a>(
     scene: &'a CadScene,
     preview_bodies: Option<&'a BTreeMap<BodyId, SceneBody>>,
 ) -> Vec<(BodyId, &'a SceneBody)> {
     let mut out = Vec::with_capacity(scene.bodies.len() + preview_bodies.map_or(0, BTreeMap::len));
-    for (&bid, body) in &scene.bodies {
-        if let Some(ov) = preview_bodies.and_then(|pb| pb.get(&bid)) {
-            out.push((bid, ov));
-        } else {
-            out.push((bid, body));
-        }
-    }
-    if let Some(pb) = preview_bodies {
-        for (&bid, body) in pb {
-            if !scene.bodies.contains_key(&bid) {
-                out.push((bid, body));
-            }
-        }
-    }
+    for_each_effective_body(scene, preview_bodies, |bid, body| out.push((bid, body)));
     out
 }
 
@@ -534,7 +540,7 @@ fn pack_selected_faces_with_overrides(
 pub type GpuViewport = WgpuViewportPipeline;
 
 /// Cache key for FEA post-processing settings that affect uploaded per-body vertex/index buffers.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FeaPostCacheKey {
     plot_mode: FeaPlotMode,
     fos_threshold_bits: u64,
@@ -556,6 +562,106 @@ impl FeaPostCacheKey {
     }
 }
 
+/// Cache key for analytical section cap and perimeter outline buffers, avoiding per-frame
+/// clipping and ear-clipping triangulation during camera-only orbit, pan, and zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SectionCapCacheKey {
+    rte_origin_bits: [u64; 3],
+    theme: ThemeMode,
+    exclude_fasteners: bool,
+    show_caps: bool,
+    plane_count: usize,
+    body_count: usize,
+    fea_post_key: FeaPostCacheKey,
+    has_legend: bool,
+    legend_bits: (u32, u32),
+    fingerprint: u64,
+}
+
+struct Fnv1aHasher(u64);
+
+impl Fnv1aHasher {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    #[inline]
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 ^= v;
+        self.0 = self.0.wrapping_mul(Self::PRIME);
+    }
+
+    #[inline]
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+impl SectionCapCacheKey {
+    fn from_scene(
+        scene: &CadScene,
+        preview_bodies: Option<&BTreeMap<BodyId, SceneBody>>,
+        rte_origin: [f64; 3],
+        theme: ThemeMode,
+    ) -> Self {
+        let mut hasher = Fnv1aHasher::new();
+
+        let active_planes = scene.section.active_planes();
+        for plane in &active_planes {
+            for coord in plane.origin {
+                hasher.mix(coord.to_bits());
+            }
+            for coord in plane.normal {
+                hasher.mix(coord.to_bits());
+            }
+            if let Some(rgb) = plane.cap_color {
+                hasher.mix(1);
+                for c in rgb {
+                    hasher.mix(u64::from(c.to_bits()));
+                }
+            } else {
+                hasher.mix(0);
+            }
+        }
+
+        let mut body_count = 0usize;
+        for_each_effective_body(scene, preview_bodies, |bid, body| {
+            body_count += 1;
+            hasher.mix(bid.0);
+            hasher.mix(body.geometry_revision);
+            hasher.mix(u64::from(body.visible));
+            hasher.mix(u64::from(body.is_fastener));
+            hasher.mix(u64::from(body.vertex_scalars.is_some()));
+            hasher.mix(body.mesh.welded_triangles.len() as u64);
+            hasher.mix(body.mesh.welded_positions.len() as u64);
+        });
+
+        let (has_legend, legend_bits) = scene
+            .scalar_legend
+            .as_ref()
+            .map_or((false, (0_u32, 0_u32)), |l| {
+                (true, (l.min_val.to_bits(), l.max_val.to_bits()))
+            });
+
+        Self {
+            rte_origin_bits: rte_origin.map(f64::to_bits),
+            theme,
+            exclude_fasteners: scene.section.exclude_fasteners,
+            show_caps: scene.section.show_caps,
+            plane_count: active_planes.len(),
+            body_count,
+            fea_post_key: FeaPostCacheKey::from_config(&scene.fea_post),
+            has_legend,
+            legend_bits,
+            fingerprint: hasher.finish(),
+        }
+    }
+}
+
 /// Cache key for batched 3D overlay triangle meshes (`overlay_meshes`), avoiding per-frame
 /// CPU vertex packing and GPU buffer re-uploads during camera navigation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -570,56 +676,46 @@ struct OverlayMeshCacheKey {
 
 impl OverlayMeshCacheKey {
     fn from_scene(scene: &CadScene, rte_origin: [f64; 3]) -> Self {
-        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-        let mut hash = FNV_OFFSET;
-        let mut mix = |v: u64| {
-            hash ^= v;
-            hash = hash.wrapping_mul(FNV_PRIME);
-        };
+        let mut hasher = Fnv1aHasher::new();
         let mut total_vertices = 0usize;
         let mut total_indices = 0usize;
         for mesh in &scene.overlay_meshes {
             total_vertices = total_vertices.saturating_add(mesh.positions.len());
             total_indices = total_indices.saturating_add(mesh.indices.len());
-            mix(mesh.positions.len() as u64);
-            mix(mesh.normals.len() as u64);
-            mix(mesh.indices.len() as u64);
+            hasher.mix(mesh.positions.len() as u64);
+            hasher.mix(mesh.normals.len() as u64);
+            hasher.mix(mesh.indices.len() as u64);
             for c in mesh.color {
-                mix(u64::from(c.to_bits()));
+                hasher.mix(u64::from(c.to_bits()));
             }
             if let Some(&first) = mesh.positions.first() {
                 for coord in first {
-                    mix(coord.to_bits());
+                    hasher.mix(coord.to_bits());
                 }
             }
             if let Some(&last) = mesh.positions.last() {
                 for coord in last {
-                    mix(coord.to_bits());
+                    hasher.mix(coord.to_bits());
                 }
             }
             if let Some(&first_idx) = mesh.indices.first() {
                 for idx in first_idx {
-                    mix(u64::from(idx));
+                    hasher.mix(u64::from(idx));
                 }
             }
             if let Some(&last_idx) = mesh.indices.last() {
                 for idx in last_idx {
-                    mix(u64::from(idx));
+                    hasher.mix(u64::from(idx));
                 }
             }
         }
         Self {
             overlay_revision: scene.overlay_revision,
-            rte_origin_bits: [
-                rte_origin[0].to_bits(),
-                rte_origin[1].to_bits(),
-                rte_origin[2].to_bits(),
-            ],
+            rte_origin_bits: rte_origin.map(f64::to_bits),
             mesh_count: scene.overlay_meshes.len(),
             total_vertices,
             total_indices,
-            fingerprint: hash,
+            fingerprint: hasher.finish(),
         }
     }
 }
@@ -730,6 +826,9 @@ pub struct WgpuViewportPipeline {
     body_buffers: BTreeMap<BodyId, BodyGpuBuffers>,
     cap_tri_vbo: DynamicVertexBuffer,
     cap_outline_vbo: DynamicVertexBuffer,
+    section_cap_cache_key: Option<SectionCapCacheKey>,
+    cap_tri_count: u32,
+    cap_outline_count: u32,
     overlay_3d_vbo: DynamicVertexBuffer,
     overlay_mesh_opaque_vbo: DynamicVertexBuffer,
     overlay_mesh_opaque_ibo: DynamicVertexBuffer,
@@ -1265,6 +1364,9 @@ impl WgpuViewportPipeline {
             body_buffers: BTreeMap::new(),
             cap_tri_vbo: DynamicVertexBuffer::new(),
             cap_outline_vbo: DynamicVertexBuffer::new(),
+            section_cap_cache_key: None,
+            cap_tri_count: 0,
+            cap_outline_count: 0,
             overlay_3d_vbo: DynamicVertexBuffer::new(),
             overlay_mesh_opaque_vbo: DynamicVertexBuffer::new(),
             overlay_mesh_opaque_ibo: DynamicVertexBuffer::new(),
@@ -1478,6 +1580,9 @@ impl WgpuViewportPipeline {
     /// Drops all cached per-body GPU geometry buffers, forcing re-upload on the next frame.
     pub fn clear_body_buffers(&mut self) {
         self.body_buffers.clear();
+        self.section_cap_cache_key = None;
+        self.cap_tri_count = 0;
+        self.cap_outline_count = 0;
         self.overlay_mesh_cache_key = None;
         self.overlay_mesh_opaque_idx_count = 0;
         self.overlay_mesh_translucent_idx_count = 0;
@@ -1765,35 +1870,43 @@ impl WgpuViewportPipeline {
             bytemuck::bytes_of(&overlay_uniforms),
         );
 
-        // Upload per-frame analytical section cap buffers into persistent dynamic VBOs.
-        let (cap_tris, cap_outlines) = build_section_cap_geometry_with_preview(
-            scene,
-            overrides.preview_bodies,
-            self.rte_origin,
-            theme,
-        );
-        let cap_tri_count = if cap_tris.is_empty() {
-            0
-        } else {
-            self.cap_tri_vbo.upload(
-                device,
-                queue,
-                "calibr_section_cap_tris",
-                bytemuck::cast_slice(&cap_tris),
+        // Upload analytical section cap buffers only when section planes, body/preview geometry,
+        // RTE origin, theme, or FEA scalar config change (skipped on camera-only orbit frames).
+        let section_cap_key =
+            SectionCapCacheKey::from_scene(scene, overrides.preview_bodies, self.rte_origin, theme);
+        if self.section_cap_cache_key != Some(section_cap_key) {
+            let (cap_tris, cap_outlines) = build_section_cap_geometry_with_preview(
+                scene,
+                overrides.preview_bodies,
+                self.rte_origin,
+                theme,
             );
-            u32::try_from(cap_tris.len()).unwrap_or(0)
-        };
-        let cap_outline_count = if cap_outlines.is_empty() {
-            0
-        } else {
-            self.cap_outline_vbo.upload(
-                device,
-                queue,
-                "calibr_section_cap_outlines",
-                bytemuck::cast_slice(&cap_outlines),
-            );
-            u32::try_from(cap_outlines.len()).unwrap_or(0)
-        };
+            self.cap_tri_count = if cap_tris.is_empty() {
+                0
+            } else {
+                self.cap_tri_vbo.upload(
+                    device,
+                    queue,
+                    "calibr_section_cap_tris",
+                    bytemuck::cast_slice(&cap_tris),
+                );
+                u32::try_from(cap_tris.len()).unwrap_or(0)
+            };
+            self.cap_outline_count = if cap_outlines.is_empty() {
+                0
+            } else {
+                self.cap_outline_vbo.upload(
+                    device,
+                    queue,
+                    "calibr_section_cap_outlines",
+                    bytemuck::cast_slice(&cap_outlines),
+                );
+                u32::try_from(cap_outlines.len()).unwrap_or(0)
+            };
+            self.section_cap_cache_key = Some(section_cap_key);
+        }
+        let cap_tri_count = self.cap_tri_count;
+        let cap_outline_count = self.cap_outline_count;
 
         // Upload 3D overlay line buffer (scene.overlays + caller-supplied sketch/measure/load arrows).
         let total_3d_lines = scene.overlays.len() + overlay_3d_lines.len();
@@ -1922,9 +2035,11 @@ impl WgpuViewportPipeline {
         let translucent_mesh_idx_count = self.overlay_mesh_translucent_idx_count;
 
         // Upload 2D HUD scalar colorbar legend and overlay primitive buffers.
-        let (hud_quads, hud_lines) = build_overlay_2d_geometry_scaled_with_camera(
+        let viewcube_hovered = overrides.viewcube_hovered.unwrap_or(scene.viewcube_hovered);
+        let (hud_quads, hud_lines) = build_overlay_2d_geometry_scaled_with_overrides(
             scene,
             camera,
+            viewcube_hovered,
             overlay,
             width,
             height,

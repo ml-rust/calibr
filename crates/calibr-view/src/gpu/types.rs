@@ -125,6 +125,8 @@ pub struct LiveFrameOverrides<'a> {
     pub hovered_faces: Option<&'a BTreeSet<(BodyId, FaceId)>>,
     /// Optional preview/live-drag bodies overlaid on top of `scene.bodies` (replacing matching IDs).
     pub preview_bodies: Option<&'a BTreeMap<BodyId, SceneBody>>,
+    /// Optional ViewCube hover highlight state replacing `scene.viewcube_hovered` for this frame.
+    pub viewcube_hovered: Option<bool>,
 }
 
 pub(crate) const SURFACE_VERTEX_ATTRS: [wgpu::VertexAttribute; 6] = [
@@ -477,6 +479,30 @@ pub(crate) fn build_overlay_2d_geometry_scaled_with_camera(
     theme: ThemeMode,
     dpi_scale: f32,
 ) -> (Vec<GpuOverlayVertex2d>, Vec<GpuOverlayVertex2d>) {
+    build_overlay_2d_geometry_scaled_with_overrides(
+        scene,
+        camera,
+        scene.viewcube_hovered,
+        overlay,
+        width,
+        height,
+        theme,
+        dpi_scale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn build_overlay_2d_geometry_scaled_with_overrides(
+    scene: &CadScene,
+    camera: &OrbitCamera,
+    viewcube_hovered: bool,
+    overlay: Option<&OverlayScene>,
+    width: u32,
+    height: u32,
+    theme: ThemeMode,
+    dpi_scale: f32,
+) -> (Vec<GpuOverlayVertex2d>, Vec<GpuOverlayVertex2d>) {
     let scale = sanitize_dpi_scale(dpi_scale);
     let mut quads = Vec::new();
     let mut lines = Vec::new();
@@ -595,19 +621,50 @@ pub(crate) fn build_overlay_2d_geometry_scaled_with_camera(
                     y_tip,
                     z_tip,
                 } => {
-                    push_2d_line(&mut lines, *origin, *x_tip, [0.95, 0.25, 0.25, 1.0]);
-                    push_2d_line(&mut lines, *origin, *y_tip, [0.22, 0.85, 0.40, 1.0]);
-                    push_2d_line(&mut lines, *origin, *z_tip, [0.25, 0.58, 0.98, 1.0]);
-                }
-                OverlayPrimitive::Badge { pos, color, .. } => {
-                    let r = 6.0_f32 * scale;
+                    let hub_r = 2.2 * scale;
+                    let center_col = match theme {
+                        ThemeMode::Dark => [0.85_f32, 0.88, 0.92, 0.95],
+                        ThemeMode::Light => [0.20_f32, 0.25, 0.33, 0.95],
+                    };
                     push_2d_rect_quad(
                         &mut quads,
-                        pos[0] - r,
-                        pos[1] - r,
-                        pos[0] + r,
-                        pos[1] + r,
-                        [color[0], color[1], color[2], 0.85],
+                        origin[0] - hub_r,
+                        origin[1] - hub_r,
+                        origin[0] + hub_r,
+                        origin[1] + hub_r,
+                        center_col,
+                    );
+                    let font_px = crate::bitmap_font::legacy_scale_to_font_px(scale);
+                    for (tip, col, lbl) in [
+                        (*x_tip, [0.95_f32, 0.25, 0.25, 1.0], "X"),
+                        (*y_tip, [0.22_f32, 0.85, 0.40, 1.0], "Y"),
+                        (*z_tip, [0.25_f32, 0.58, 0.98, 1.0], "Z"),
+                    ] {
+                        push_2d_stroke_quad(&mut quads, *origin, tip, 2.0 * scale, col);
+                        push_2d_orlo_text(
+                            &mut quads,
+                            lbl,
+                            [tip[0] + 4.0 * scale, tip[1] - 4.0 * scale],
+                            col,
+                            font_px,
+                        );
+                    }
+                }
+                OverlayPrimitive::Badge {
+                    pos,
+                    color,
+                    compact,
+                    ..
+                } => {
+                    let r = (if *compact { 3.0_f32 } else { 4.2_f32 }) * scale;
+                    push_2d_ngon_disc_and_ring(
+                        &mut quads,
+                        *pos,
+                        r,
+                        8,
+                        [0.08_f32, 0.10, 0.14, 0.85],
+                        1.4 * scale,
+                        *color,
                     );
                 }
             }
@@ -615,7 +672,16 @@ pub(crate) fn build_overlay_2d_geometry_scaled_with_camera(
     }
 
     // 2. Corner triad, ViewCube wireframe badge, and FEA Scalar Colorbar Legend with 5x7 text.
-    append_scene_hud_2d(&mut quads, scene, camera, width, height, theme, scale);
+    append_scene_hud_2d(
+        &mut quads,
+        scene,
+        camera,
+        viewcube_hovered,
+        width,
+        height,
+        theme,
+        scale,
+    );
 
     (quads, lines)
 }
@@ -668,6 +734,7 @@ pub fn build_scene_overlays_gpu_with_rte(
             &mut verts_2d,
             scene,
             camera,
+            scene.viewcube_hovered,
             width,
             height,
             scene.theme,
@@ -678,10 +745,12 @@ pub fn build_scene_overlays_gpu_with_rte(
     (verts_3d, verts_2d)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_scene_hud_2d(
     quads: &mut Vec<GpuOverlayVertex2d>,
     scene: &CadScene,
     camera: &OrbitCamera,
+    viewcube_hovered: bool,
     width: u32,
     height: u32,
     theme: ThemeMode,
@@ -691,7 +760,15 @@ fn append_scene_hud_2d(
         append_corner_triad_2d(quads, camera, width, height, theme, dpi_scale);
     }
     if scene.show_viewcube {
-        append_viewcube_2d(quads, camera, width, height, theme, dpi_scale);
+        append_viewcube_2d(
+            quads,
+            camera,
+            viewcube_hovered,
+            width,
+            height,
+            theme,
+            dpi_scale,
+        );
     }
     if let Some(legend) = scene.scalar_legend.as_ref() {
         append_scalar_colorbar_2d(
@@ -745,7 +822,8 @@ fn append_corner_triad_2d(
     ];
 
     type TriadAxis<'a> = (f64, f32, f32, f32, [f32; 4], &'a str);
-    let mut axes: Vec<TriadAxis<'_>> = Vec::with_capacity(3);
+    let mut axes: [TriadAxis<'_>; 3] = [(0.0, 0.0, 0.0, 0.0, [0.0; 4], ""); 3];
+    let mut axis_count = 0usize;
     for (axis, col, lbl, is_z) in raw_axes {
         let sx = dot3(axis, s) as f32;
         let sy = dot3(axis, u) as f32;
@@ -756,9 +834,10 @@ fn append_corner_triad_2d(
             continue;
         }
         let depth = dot3(axis, scale3(f, -1.0));
-        axes.push((depth, dx, dy, proj_len, col, lbl));
+        axes[axis_count] = (depth, dx, dy, proj_len, col, lbl);
+        axis_count += 1;
     }
-    axes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    axes[..axis_count].sort_by(|a, b| a.0.total_cmp(&b.0));
 
     // Center hub quad.
     let hub_r = 2.2 * dpi_scale;
@@ -771,7 +850,7 @@ fn append_corner_triad_2d(
         center_col,
     );
 
-    for (_, dx, dy, proj_len, col, lbl) in axes {
+    for &(_, dx, dy, proj_len, col, lbl) in &axes[..axis_count] {
         let tip = [origin[0] + dx, origin[1] + dy];
         push_2d_stroke_quad(quads, origin, tip, 2.0 * dpi_scale, col);
         let (lx, ly) = if proj_len > 0.5 * dpi_scale {
@@ -791,6 +870,7 @@ fn append_corner_triad_2d(
 fn append_viewcube_2d(
     quads: &mut Vec<GpuOverlayVertex2d>,
     camera: &OrbitCamera,
+    hovered: bool,
     width: u32,
     height: u32,
     theme: ThemeMode,
@@ -806,6 +886,20 @@ fn append_viewcube_2d(
 
     let cx = logical_w - margin - size * 0.5;
     let cy = margin + size * 0.5;
+    if hovered {
+        let palette = ThemePalette::for_mode(theme);
+        let halo_r = 0.50 * size;
+        let halo_fill = [palette.hover[0], palette.hover[1], palette.hover[2], 0.16];
+        push_2d_ngon_disc_and_ring(
+            quads,
+            [cx, cy],
+            halo_r,
+            48,
+            halo_fill,
+            1.6 * dpi_scale,
+            palette.hover,
+        );
+    }
     let cube_half = 0.28 * size;
 
     let (s, u, f) = camera.basis();
@@ -1217,6 +1311,76 @@ fn push_2d_rect_quad(
         scalar_t: -1.0,
     };
     quads.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+}
+
+fn push_2d_ngon_disc_and_ring(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    center: [f32; 2],
+    radius: f32,
+    segments: usize,
+    fill_color: [f32; 4],
+    ring_width: f32,
+    ring_color: [f32; 4],
+) {
+    if segments < 3 || !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let r_in = (radius - 0.5 * ring_width).max(0.0);
+    let r_out = radius + 0.5 * ring_width;
+    let step = std::f32::consts::TAU / (segments as f32);
+    let (mut s0, mut c0) = (0.0_f32, 1.0_f32);
+    for k in 0..segments {
+        let a1 = ((k + 1) as f32) * step;
+        let (s1, c1) = a1.sin_cos();
+
+        if fill_color[3] > 0.0 {
+            let p0 = [center[0] + radius * c0, center[1] + radius * s0];
+            let p1 = [center[0] + radius * c1, center[1] + radius * s1];
+            quads.extend_from_slice(&[
+                GpuOverlayVertex2d {
+                    pos_px: center,
+                    color: fill_color,
+                    scalar_t: -1.0,
+                },
+                GpuOverlayVertex2d {
+                    pos_px: p0,
+                    color: fill_color,
+                    scalar_t: -1.0,
+                },
+                GpuOverlayVertex2d {
+                    pos_px: p1,
+                    color: fill_color,
+                    scalar_t: -1.0,
+                },
+            ]);
+        }
+
+        if ring_width > 0.0 && ring_color[3] > 0.0 {
+            let v_in0 = GpuOverlayVertex2d {
+                pos_px: [center[0] + r_in * c0, center[1] + r_in * s0],
+                color: ring_color,
+                scalar_t: -1.0,
+            };
+            let v_out0 = GpuOverlayVertex2d {
+                pos_px: [center[0] + r_out * c0, center[1] + r_out * s0],
+                color: ring_color,
+                scalar_t: -1.0,
+            };
+            let v_out1 = GpuOverlayVertex2d {
+                pos_px: [center[0] + r_out * c1, center[1] + r_out * s1],
+                color: ring_color,
+                scalar_t: -1.0,
+            };
+            let v_in1 = GpuOverlayVertex2d {
+                pos_px: [center[0] + r_in * c1, center[1] + r_in * s1],
+                color: ring_color,
+                scalar_t: -1.0,
+            };
+            quads.extend_from_slice(&[v_in0, v_out0, v_out1, v_in0, v_out1, v_in1]);
+        }
+        s0 = s1;
+        c0 = c1;
+    }
 }
 
 fn quantize_pt3(p: [f64; 3]) -> [i64; 3] {
@@ -1896,5 +2060,91 @@ mod tests {
             (total_area - 12_400.0).abs() < 1e-3,
             "expected net area 12400.0, got {total_area}"
         );
+    }
+
+    #[test]
+    fn gpu_viewcube_halo_triad_and_badge_match_cpu_primitives() {
+        let mut scene = CadScene::new();
+        scene.show_triad = false;
+        scene.show_viewcube = true;
+        scene.viewcube_hovered = false;
+        let (vc_base, _) =
+            build_overlay_2d_geometry_scaled(&scene, None, 640, 480, ThemeMode::Dark, 1.0);
+
+        scene.viewcube_hovered = true;
+        let (vc_hovered, _) =
+            build_overlay_2d_geometry_scaled(&scene, None, 640, 480, ThemeMode::Dark, 1.0);
+        // 48 segments * (1 disc tri + 2 ring tris) * 3 verts = 432 additional vertices.
+        assert_eq!(vc_hovered.len(), vc_base.len() + 432);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        assert!(vc_hovered.iter().any(|v| {
+            (v.color[0] - palette.hover[0]).abs() < 1e-6 && (v.color[3] - 0.16).abs() < 1e-6
+        }));
+        assert!(
+            vc_hovered
+                .iter()
+                .any(|v| v.color == palette.hover && v.pos_px[0] > 500.0)
+        );
+
+        // TriadGizmo emits quad strokes + center hub + Orlo text quads (no line list vertices).
+        scene.show_viewcube = false;
+        let mut triad_ov = OverlayScene::new();
+        triad_ov.push(OverlayPrimitive::TriadGizmo {
+            origin: [100.0, 100.0],
+            x_tip: [130.0, 100.0],
+            y_tip: [100.0, 70.0],
+            z_tip: [120.0, 120.0],
+        });
+        let (triad_quads, triad_lines) = build_overlay_2d_geometry_scaled(
+            &scene,
+            Some(&triad_ov),
+            640,
+            480,
+            ThemeMode::Dark,
+            1.0,
+        );
+        assert!(triad_lines.is_empty());
+        assert!(triad_quads.len() > 30);
+        assert_eq!(triad_quads.len() % 3, 0);
+
+        // Badge emits octagon disc + colored ring respecting compact vs full radii.
+        let mut compact_ov = OverlayScene::new();
+        compact_ov.push(OverlayPrimitive::Badge {
+            pos: [200.0, 200.0],
+            kind: crate::overlay::BadgeKind::Horizontal,
+            color: [0.3, 0.8, 0.9, 1.0],
+            compact: true,
+        });
+        let (compact_quads, _) = build_overlay_2d_geometry_scaled(
+            &scene,
+            Some(&compact_ov),
+            640,
+            480,
+            ThemeMode::Dark,
+            1.0,
+        );
+
+        let mut full_ov = OverlayScene::new();
+        full_ov.push(OverlayPrimitive::Badge {
+            pos: [200.0, 200.0],
+            kind: crate::overlay::BadgeKind::Horizontal,
+            color: [0.3, 0.8, 0.9, 1.0],
+            compact: false,
+        });
+        let (full_quads, _) = build_overlay_2d_geometry_scaled(
+            &scene,
+            Some(&full_ov),
+            640,
+            480,
+            ThemeMode::Dark,
+            1.0,
+        );
+
+        // 8 segments * (1 disc tri + 2 ring tris) * 3 verts = 72 vertices each.
+        assert_eq!(compact_quads.len(), 72);
+        assert_eq!(full_quads.len(), 72);
+        let (cw, ch) = quad_span(&compact_quads);
+        let (fw, fh) = quad_span(&full_quads);
+        assert!(fw > cw + 2.0 && fh > ch + 2.0);
     }
 }

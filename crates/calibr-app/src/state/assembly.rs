@@ -621,7 +621,7 @@ impl StudioState {
         let (solid, history) = self.body_solid_and_history(bid).ok_or_else(|| {
             AppError::Render(format!("missing B-Rep solid for assembly body {}", bid.0))
         })?;
-        let mut best_face: Option<(cadr::brep::FaceId, f64, [f64; 3], [f64; 3])> = None;
+        let mut best_face: Option<(cadr::brep::FaceId, f64, f64, [f64; 3], [f64; 3])> = None;
         for (fid, face) in solid.model.faces.iter() {
             let is_cyl = matches!(face.surface, Surface::Cylinder { .. });
             let is_planar = matches!(face.surface, Surface::Plane { .. });
@@ -637,6 +637,10 @@ impl StudioState {
             let align = world_axis[0] * prefer_dir_world[0]
                 + world_axis[1] * prefer_dir_world[1]
                 + world_axis[2] * prefer_dir_world[2];
+            let world_centroid = world_pose.apply_point(sig.centroid);
+            let extent = world_centroid[0] * prefer_dir_world[0]
+                + world_centroid[1] * prefer_dir_world[1]
+                + world_centroid[2] * prefer_dir_world[2];
             let score = if prefer_cylindrical {
                 if is_cyl { 10.0 + align.abs() } else { align }
             } else if is_planar {
@@ -644,11 +648,14 @@ impl StudioState {
             } else {
                 align
             };
-            if best_face.is_none_or(|(_, best_score, _, _)| score > best_score) {
-                best_face = Some((fid, score, sig.centroid, local_axis));
+            if best_face.is_none_or(|(_, best_score, best_ext, _, _)| {
+                score > best_score + 1e-4
+                    || ((score - best_score).abs() <= 1e-4 && extent > best_ext)
+            }) {
+                best_face = Some((fid, score, extent, sig.centroid, local_axis));
             }
         }
-        let (fid, _, fallback_origin, fallback_axis) = best_face.ok_or_else(|| {
+        let (fid, _, _, fallback_origin, fallback_axis) = best_face.ok_or_else(|| {
             AppError::Render(format!("no planar/cylindrical face on body {}", bid.0))
         })?;
         if let Some(anchor_str) = self.resolve_face_ptn_anchor(bid, fid)
@@ -886,7 +893,7 @@ impl StudioState {
             "perpendicular" => MateKind::Perpendicular,
             "distance" => MateKind::Distance {
                 distance_mm: val,
-                flipped: effective_flipped,
+                flipped,
             },
             "angle" => MateKind::Angle {
                 angle_rad: val.to_radians(),

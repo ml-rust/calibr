@@ -205,16 +205,45 @@ pub(super) fn state_render_digests(
     let _ = serde_json::to_writer(&mut w, &sim.loads);
     let _ = serde_json::to_writer(&mut w, &sim.mesh_controls);
     let _ = serde_json::to_writer(&mut w, &sim.selected_node);
-    dom_h.update(&[u8::from(
-        sim.active_tab == crate::state::SimSetupTab::Results,
-    )]);
+    let _ = serde_json::to_writer(&mut w, &sim.thermal_bcs);
+    let _ = serde_json::to_writer(&mut w, &sim.contacts);
+    let _ = serde_json::to_writer(&mut w, &sim.bolt_preloads);
+    dom_h.update(&[
+        u8::from(sim.active_tab == crate::state::SimSetupTab::Results),
+        u8::from(sim.load_glyphs_visible),
+        u8::from(sim.is_solving),
+    ]);
     dom_h.update(&(sim.active_support_idx as u64).to_le_bytes());
     dom_h.update(&(sim.active_load_idx as u64).to_le_bytes());
     hash_str(&mut dom_h, &sim.browser_filter);
-    dom_h.update(&[u8::from(sim.load_glyphs_visible)]);
-    dom_h.update(&(sim.thermal_bcs.len() as u64).to_le_bytes());
-    dom_h.update(&(sim.contacts.len() as u64).to_le_bytes());
-    dom_h.update(&(sim.bolt_preloads.len() as u64).to_le_bytes());
+    dom_h.update(&[u8::from(state.motion.playing)]);
+    dom_h.update(&(state.motion.playback_step as u64).to_le_bytes());
+    let motion_time_s = state
+        .motion
+        .result
+        .as_ref()
+        .and_then(|r| r.steps.get(state.motion.playback_step))
+        .map_or(0.0, |f| f.time_s);
+    dom_h.update(&motion_time_s.to_bits().to_le_bytes());
+    dom_h.update(
+        &state
+            .motion
+            .result
+            .as_ref()
+            .map_or(0_u64, |r| r.steps.len() as u64)
+            .to_le_bytes(),
+    );
+    dom_h.update(&(state.cam.gcode_text.len() as u64).to_le_bytes());
+    dom_h.update(&[
+        u8::from(state.cam.dexel_grid.is_some()),
+        u8::from(state.cam.program.is_some()),
+        u8::from(state.cam.show_backplot),
+        u8::from(state.cam.show_dexel_preview),
+    ]);
+    hash_str(&mut dom_h, &state.cam.tab);
+    dom_h.update(&(state.cam.operations.len() as u64).to_le_bytes());
+    dom_h.update(&(state.cam.tools.len() as u64).to_le_bytes());
+    dom_h.update(&(state.recent_files.len() as u64).to_le_bytes());
     hash_str(&mut dom_h, &sim.material_id);
     hash_str(&mut dom_h, &sim.material_name);
     hash_str(&mut dom_h, &sim.fixed_set);

@@ -629,6 +629,11 @@ fn path_trace_card(
                         onclick: move |_| {
                             let chosen = pick_png_export_path(&state.read());
                             if let Some(out_path) = chosen {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if !crate::document::has_native_file_dialog() {
+                                    state.write().toast =
+                                        Some((false, format!("Exporting PNG to {out_path}")));
+                                }
                                 dispatch_path_trace(state, bridge, Some(out_path));
                             } else {
                                 let mut app = state.write();
@@ -661,7 +666,12 @@ fn pick_png_export_path(app: &StudioState) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if !crate::document::has_native_file_dialog() {
-            return None;
+            return Some(
+                std::env::temp_dir()
+                    .join(&file_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         let mut dialog = rfd::FileDialog::new()
             .set_title("Export Render PNG")

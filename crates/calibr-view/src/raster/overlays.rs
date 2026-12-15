@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use cadr::brep::EdgeId;
 
 use crate::bitmap_font::{legacy_scale_to_font_px, measure_orlo_mono, rasterize_orlo_mono_pixels};
-use crate::camera::{ProjectionMode, add3, dot3, mul_mat4_vec4, norm3, scale3, sub3};
+use crate::camera::{
+    OrbitCamera, ProjectionMode, StandardView, add3, dot3, mul_mat4_vec4, norm3, scale3, sub3,
+};
 use crate::overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
 use crate::pbr::ground_plane_shadow_attenuation;
 use crate::scene::{
@@ -1568,4 +1570,137 @@ pub(super) fn draw_arrowhead(
     let p1 = [base[0] + px * half_w, base[1] + py * half_w];
     let p2 = [base[0] - px * half_w, base[1] - py * half_w];
     draw_overlay_polygon(&[tip, p1, p2], &[], color, fb);
+}
+
+#[inline]
+fn point_in_convex_quad_2d(pt: [f32; 2], quad: &[[f32; 2]; 4]) -> bool {
+    let mut has_pos = false;
+    let mut has_neg = false;
+    let eps = 1e-3_f32;
+    for k in 0..4 {
+        let a = quad[k];
+        let b = quad[(k + 1) % 4];
+        let cross = (b[0] - a[0]) * (pt[1] - a[1]) - (b[1] - a[1]) * (pt[0] - a[0]);
+        if cross > eps {
+            has_pos = true;
+        } else if cross < -eps {
+            has_neg = true;
+        }
+        if has_pos && has_neg {
+            return false;
+        }
+    }
+    has_pos || has_neg
+}
+
+/// Hit-tests the top-right ViewCube HUD widget at viewport coordinates `(px, py)` and returns the
+/// [`StandardView`] of the frontmost face under the cursor, or `None` if outside the cube.
+///
+/// `vp_w`, `vp_h`, `px`, and `py` share the same pixel space: pass logical viewport dimensions and
+/// logical pointer coordinates with `dpi_scale = 1.0`, or physical framebuffer dimensions and
+/// physical pointer coordinates with `dpi_scale = scale`.
+#[must_use]
+pub fn hit_test_viewcube(
+    camera: &OrbitCamera,
+    vp_w: u32,
+    vp_h: u32,
+    px: f32,
+    py: f32,
+    dpi_scale: f32,
+) -> Option<StandardView> {
+    if !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    let scale = sanitize_hud_scale(dpi_scale);
+    let size = 76.0_f32 * scale;
+    let margin = 12.0_f32 * scale;
+    let w = vp_w as f32;
+    let h = vp_h as f32;
+    if w < size + margin * 2.0 || h < size + margin * 2.0 {
+        return None;
+    }
+
+    let cx = w - margin - size * 0.5;
+    let cy = margin + size * 0.5;
+    if px < cx - size * 0.5 || px > cx + size * 0.5 || py < cy - size * 0.5 || py > cy + size * 0.5
+    {
+        return None;
+    }
+
+    let cube_half = 0.28 * size;
+    let (s, u, f) = camera.basis();
+    let corners_3d = [
+        [-1.0_f64, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+    let pts: [[f32; 2]; 8] = corners_3d.map(|c| {
+        let sx = dot3(c, s) as f32;
+        let sy = dot3(c, u) as f32;
+        [cx + sx * cube_half, cy - sy * cube_half]
+    });
+
+    let faces: [([usize; 4], [f64; 3], StandardView); 6] = [
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], StandardView::Front),
+        ([2, 3, 7, 6], [0.0, 1.0, 0.0], StandardView::Back),
+        ([3, 0, 4, 7], [-1.0, 0.0, 0.0], StandardView::Left),
+        ([1, 2, 6, 5], [1.0, 0.0, 0.0], StandardView::Right),
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0], StandardView::Top),
+        ([3, 2, 1, 0], [0.0, 0.0, -1.0], StandardView::Bottom),
+    ];
+
+    let mut visible_faces: Vec<(f64, [usize; 4], StandardView)> = faces
+        .into_iter()
+        .filter_map(|(idxs, normal, view)| {
+            let facing = dot3(normal, scale3(f, -1.0));
+            (facing > 0.05).then_some((facing, idxs, view))
+        })
+        .collect();
+    visible_faces.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let pt = [px, py];
+    for (_, idxs, view) in visible_faces {
+        let quad = [pts[idxs[0]], pts[idxs[1]], pts[idxs[2]], pts[idxs[3]]];
+        if point_in_convex_quad_2d(pt, &quad) {
+            return Some(view);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_viewcube_hits_center_in_isometric_and_misses_outside() {
+        let mut cam = OrbitCamera::default();
+        cam.snap_view(StandardView::Isometric, None);
+        let vp_w = 1280u32;
+        let vp_h = 720u32;
+        let cx = (vp_w as f32) - 12.0 - 76.0 * 0.5;
+        let cy = 12.0 + 76.0 * 0.5;
+
+        assert!(
+            hit_test_viewcube(&cam, vp_w, vp_h, cx, cy, 1.0).is_some(),
+            "clicking ViewCube center in isometric view must hit a front-facing face"
+        );
+        assert_eq!(
+            hit_test_viewcube(&cam, vp_w, vp_h, 10.0, 10.0, 1.0),
+            None,
+            "clicking (10, 10) outside ViewCube must return None"
+        );
+
+        cam.snap_view(StandardView::Front, None);
+        assert_eq!(
+            hit_test_viewcube(&cam, vp_w, vp_h, cx, cy, 1.0),
+            Some(StandardView::Front),
+            "clicking ViewCube center in Front view must hit StandardView::Front"
+        );
+    }
 }

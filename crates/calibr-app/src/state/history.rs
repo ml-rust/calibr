@@ -268,6 +268,10 @@ impl StudioState {
         }
         match self.history.undo()? {
             Some(label) => {
+                crate::document::strip_preview_ghost_bodies(&mut self.scene);
+                if let Some(ref mut pending) = self.copilot.pending_patch {
+                    pending.revision_conflict = true;
+                }
                 self.sync_configs_from_doc();
                 self.sync_params_from_history();
                 if !self.history.doc.features().is_empty() {
@@ -327,6 +331,10 @@ impl StudioState {
         }
         match self.history.redo()? {
             Some(label) => {
+                crate::document::strip_preview_ghost_bodies(&mut self.scene);
+                if let Some(ref mut pending) = self.copilot.pending_patch {
+                    pending.revision_conflict = true;
+                }
                 self.sync_configs_from_doc();
                 self.sync_params_from_history();
                 if !self.history.doc.features().is_empty() {

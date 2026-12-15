@@ -519,6 +519,23 @@ pub fn Viewport() -> Element {
                             app.set_viewport_size(w, h);
                         }
                         if btn == Some(PointerButtonKind::Primary)
+                            && app.scene.show_viewcube
+                            && app.workspace != WorkspaceMode::Drawing
+                            && let Some(std_view) = calibr::view::hit_test_viewcube(
+                                &app.scene.camera,
+                                app.viewport_size.0,
+                                app.viewport_size.1,
+                                coords.x as f32,
+                                coords.y as f32,
+                                1.0,
+                            )
+                        {
+                            app.snap_view(std_view);
+                            consumed = true;
+                            sync_bridge(&bridge.read(), &app);
+                            live_down.reset_from_state(&app);
+                            None
+                        } else if btn == Some(PointerButtonKind::Primary)
                             && app.pending_sketch_plane_pick
                             && app.pick_sketch_plane_or_face_at(coords.x, coords.y)
                         {
@@ -608,8 +625,35 @@ pub fn Viewport() -> Element {
                         }
                         sync_bridge_live(&bridge.read(), &live_move);
                     } else if cur.button.is_none() {
+                        // ViewCube hover detection (writes state only on transition to avoid VDOM churn).
+                        let (show_vc, cur_vc_hovered, fallback_vp_size, fallback_cam) = {
+                            let app = state.peek();
+                            (
+                                app.scene.show_viewcube && app.workspace != WorkspaceMode::Drawing,
+                                app.viewcube_hovered,
+                                app.viewport_size,
+                                app.scene.camera,
+                            )
+                        };
+                        let (vp_w, vp_h) = bridge_size(&bridge.read()).unwrap_or(fallback_vp_size);
+                        let cam = live_move.camera().unwrap_or(fallback_cam);
+                        let next_vc_hovered = show_vc
+                            && calibr::view::hit_test_viewcube(
+                                &cam,
+                                vp_w,
+                                vp_h,
+                                coords.x as f32,
+                                coords.y as f32,
+                                1.0,
+                            )
+                            .is_some();
+                        if next_vc_hovered != cur_vc_hovered {
+                            state.write().viewcube_hovered = next_vc_hovered;
+                        }
                         // Live cached-BVH hover picking (repaints only when hovered entity changes).
-                        if live_move.hover_at_live(&bridge.read(), coords.x, coords.y) {
+                        if !next_vc_hovered
+                            && live_move.hover_at_live(&bridge.read(), coords.x, coords.y)
+                        {
                             sync_bridge_live(&bridge.read(), &live_move);
                         }
                     } else {

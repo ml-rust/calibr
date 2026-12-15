@@ -342,7 +342,10 @@ pub fn TopBar() -> Element {
             _ => {
                 if let Some(entry) = choice.strip_prefix("recent:") {
                     let entry = entry.to_owned();
-                    let pending_file = {
+                    let p = Path::new(&entry);
+                    let pending_file = if p.is_file() {
+                        Some(PathBuf::from(p))
+                    } else {
                         let mut app = state.write();
                         let stem = entry.strip_suffix(".calibr").unwrap_or(&entry);
                         if app.open_sample(stem).is_ok() {
@@ -350,16 +353,10 @@ pub fn TopBar() -> Element {
                             if let Some(ref slice) = live {
                                 slice.reset_from_state(&app);
                             }
-                            None
                         } else {
-                            let p = Path::new(&entry);
-                            if p.is_file() {
-                                Some(PathBuf::from(p))
-                            } else {
-                                app.toast = Some((true, format!("Recent file not found: {entry}")));
-                                None
-                            }
+                            app.toast = Some((true, format!("Recent file not found: {entry}")));
                         }
+                        None
                     };
                     if let Some(path) = pending_file {
                         dispatch_open_file(state, bridge, path, false, "");

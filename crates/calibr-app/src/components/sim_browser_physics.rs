@@ -61,6 +61,7 @@ pub(super) fn add_thermal_bc(
     app.sim_setup.active_tab = SimSetupTab::Setup;
     app.active_sim_collector = Some(SimCollectorTarget::ThermalBc);
     app.inspector = InspectorPanel::SimSetup;
+    app.update_sim_overlay_arrows();
     app.bump_sketch_revision();
     sync_bridge(&bridge.read(), &app);
 }
@@ -82,6 +83,7 @@ pub(super) fn add_contact_pair(
     app.sim_setup.active_tab = SimSetupTab::Setup;
     app.active_sim_collector = Some(SimCollectorTarget::ContactMaster);
     app.inspector = InspectorPanel::SimSetup;
+    app.update_sim_overlay_arrows();
     app.bump_sketch_revision();
     sync_bridge(&bridge.read(), &app);
 }
@@ -103,6 +105,7 @@ pub(super) fn add_bolt_preload(
     app.sim_setup.active_tab = SimSetupTab::Setup;
     app.active_sim_collector = Some(SimCollectorTarget::BoltPreload);
     app.inspector = InspectorPanel::SimSetup;
+    app.update_sim_overlay_arrows();
     app.bump_sketch_revision();
     sync_bridge(&bridge.read(), &app);
 }
@@ -131,6 +134,7 @@ impl PhysicsCallbacks {
                     if let Some(tbc) = app.sim_setup.thermal_bcs.get_mut(idx) {
                         tbc.enabled = !tbc.enabled;
                     }
+                    app.update_sim_overlay_arrows();
                     app.bump_sketch_revision();
                 }
                 "remove" => {
@@ -143,6 +147,7 @@ impl PhysicsCallbacks {
                         app.sim_setup.active_thermal_bc_idx = next;
                         app.sim_setup.selected_node = SimBrowserSelection::ThermalBc(next);
                     }
+                    app.update_sim_overlay_arrows();
                     app.bump_sketch_revision();
                 }
                 _ => {}
@@ -169,6 +174,7 @@ impl PhysicsCallbacks {
                     if let Some(c) = app.sim_setup.contacts.get_mut(idx) {
                         c.enabled = !c.enabled;
                     }
+                    app.update_sim_overlay_arrows();
                     app.bump_sketch_revision();
                 }
                 "remove" => {
@@ -181,6 +187,7 @@ impl PhysicsCallbacks {
                         app.sim_setup.active_contact_idx = next;
                         app.sim_setup.selected_node = SimBrowserSelection::Contact(next);
                     }
+                    app.update_sim_overlay_arrows();
                     app.bump_sketch_revision();
                 }
                 _ => {}
@@ -207,6 +214,7 @@ impl PhysicsCallbacks {
                     if let Some(b) = app.sim_setup.bolt_preloads.get_mut(idx) {
                         b.enabled = !b.enabled;
                     }
+                    app.update_sim_overlay_arrows();
                     app.bump_sketch_revision();
                 }
                 "remove" => {
@@ -219,6 +227,7 @@ impl PhysicsCallbacks {
                         app.sim_setup.active_bolt_idx = next;
                         app.sim_setup.selected_node = SimBrowserSelection::BoltPreload(next);
                     }
+                    app.update_sim_overlay_arrows();
                     app.bump_sketch_revision();
                 }
                 _ => {}
@@ -582,6 +591,7 @@ pub(super) fn render_thermal_bcs(
                                         if let Some(tbc) = app.sim_setup.thermal_bcs.get_mut(tbc_idx) {
                                             tbc.enabled = !tbc.enabled;
                                         }
+                                        app.update_sim_overlay_arrows();
                                         app.bump_sketch_revision();
                                         sync_bridge(&bridge.read(), &app);
                                     },
@@ -779,6 +789,7 @@ pub(super) fn render_contacts(
                                         if let Some(c) = app.sim_setup.contacts.get_mut(c_idx) {
                                             c.enabled = !c.enabled;
                                         }
+                                        app.update_sim_overlay_arrows();
                                         app.bump_sketch_revision();
                                         sync_bridge(&bridge.read(), &app);
                                     },
@@ -976,6 +987,7 @@ pub(super) fn render_bolt_preloads(
                                         if let Some(b) = app.sim_setup.bolt_preloads.get_mut(b_idx) {
                                             b.enabled = !b.enabled;
                                         }
+                                        app.update_sim_overlay_arrows();
                                         app.bump_sketch_revision();
                                         sync_bridge(&bridge.read(), &app);
                                     },

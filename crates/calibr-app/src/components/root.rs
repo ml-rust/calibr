@@ -426,6 +426,53 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             }
         }
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let motion_playing = use_memo(move || state.read().motion.playing);
+        let live_for_motion = viewport_live.clone();
+        use_effect(move || {
+            if !motion_playing() {
+                return;
+            }
+            let Ok(rt) = crate::state::shared_axp_tokio_rt() else {
+                return;
+            };
+            let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            rt.spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(33));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if tick_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let live_motion_tick = live_for_motion.clone();
+            dioxus_native::prelude::spawn(async move {
+                while tick_rx.recv().await.is_some() {
+                    let Ok(mut app) = state.try_write() else {
+                        continue;
+                    };
+                    if !app.motion.playing || app.workspace != WorkspaceMode::Motion {
+                        app.motion.playing = false;
+                        break;
+                    }
+                    if let Some(ref res) = app.motion.result
+                        && !res.steps.is_empty()
+                    {
+                        let next_step = (app.motion.playback_step + 1) % res.steps.len();
+                        let _ = app.scrub_motion_step(next_step);
+                        sync_bridge(&bridge.read(), &app);
+                        live_motion_tick.reset_from_state(&app);
+                    } else {
+                        app.motion.playing = false;
+                        break;
+                    }
+                }
+            });
+        });
+    }
     let mut body_width = use_signal(|| 0.0_f64);
     let mut drag_window_w = use_signal(|| 0.0_f64);
     type SpotlightCacheKey = (
@@ -856,6 +903,12 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let live_right_dbl = viewport_live.clone();
     let win_right_key = window_ctx.clone();
     let live_right_key = viewport_live.clone();
+    let live_timeline_play = viewport_live.clone();
+    let live_timeline_prev = viewport_live.clone();
+    let live_timeline_next = viewport_live.clone();
+    let live_timeline_reset = viewport_live.clone();
+    let live_timeline_preview = viewport_live.clone();
+    let live_timeline_commit = viewport_live.clone();
 
     rsx! {
         style { "{TOKENS_CSS}" }
@@ -1207,6 +1260,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 &calibr_axp::StudioAction::MotionTogglePlay,
                                                             );
                                                             sync_bridge(&bridge.read(), &app);
+                                                            live_timeline_play.reset_from_state(&app);
                                                         },
                                                         if lp_snap.motion_playing { "Pause" } else { "Play" }
                                                     }
@@ -1224,6 +1278,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 },
                                                             );
                                                             sync_bridge(&bridge.read(), &app);
+                                                            live_timeline_prev.reset_from_state(&app);
                                                         },
                                                         "Prev"
                                                     }
@@ -1241,6 +1296,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 },
                                                             );
                                                             sync_bridge(&bridge.read(), &app);
+                                                            live_timeline_next.reset_from_state(&app);
                                                         },
                                                         "Next"
                                                     }
@@ -1253,6 +1309,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 &calibr_axp::StudioAction::MotionReset,
                                                             );
                                                             sync_bridge(&bridge.read(), &app);
+                                                            live_timeline_reset.reset_from_state(&app);
                                                         },
                                                         "Reset"
                                                     }
@@ -1279,6 +1336,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 v.round().max(0.0) as usize,
                                                             );
                                                             sync_bridge(&bridge.read(), &app);
+                                                            live_timeline_preview.reset_from_state(&app);
                                                         }
                                                     },
                                                     on_commit: move |v: f64| {
@@ -1290,6 +1348,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 },
                                                             );
                                                             sync_bridge(&bridge.read(), &app);
+                                                            live_timeline_commit.reset_from_state(&app);
                                                         }
                                                     },
                                                 }

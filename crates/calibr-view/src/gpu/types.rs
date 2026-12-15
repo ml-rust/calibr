@@ -844,6 +844,10 @@ fn append_viewcube_2d(
     visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let (base_fill, border_col, text_col) = crate::theme::viewcube_colors(theme);
+    let vc_x0 = logical_w - margin - size;
+    let vc_x1 = logical_w - margin;
+    let vc_y0 = margin;
+    let vc_y1 = margin + size;
 
     for (facing, idxs, lbl) in visible_faces {
         let q = [pts[idxs[0]], pts[idxs[1]], pts[idxs[2]], pts[idxs[3]]];
@@ -868,13 +872,42 @@ fn append_viewcube_2d(
         if facing > 0.25 {
             let q_cx = 0.25 * (q[0][0] + q[1][0] + q[2][0] + q[3][0]);
             let q_cy = 0.25 * (q[0][1] + q[1][1] + q[2][1] + q[3][1]);
-            push_2d_bitmap_text(
-                quads,
-                lbl,
-                [q_cx - 2.5 * dpi_scale, q_cy - 3.5 * dpi_scale],
-                text_col,
-                dpi_scale,
-            );
+            let f_min_x = q.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let f_max_x = q.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+            let f_min_y = q.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let f_max_y = q.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+
+            let font_px = 14.0_f32 * dpi_scale;
+            let (glyph_w, line_h) = crate::bitmap_font::measure_orlo_mono(lbl, font_px);
+            let glyph_h = (font_px * 0.72).max(7.0 * dpi_scale);
+            let face_margin = 1.5_f32 * dpi_scale;
+            let pad = 1.0_f32 * dpi_scale;
+            let min_gx = f_min_x + face_margin;
+            let max_gx = f_max_x - glyph_w - face_margin;
+            let min_gy = f_min_y + face_margin;
+            let max_gy = f_max_y - glyph_h - face_margin;
+            if min_gx <= max_gx && min_gy <= max_gy {
+                let gx = (q_cx - 0.5 * glyph_w)
+                    .clamp(min_gx, max_gx)
+                    .clamp(vc_x0 + pad, vc_x1 - glyph_w - pad);
+                let gy = (q_cy - 0.5 * glyph_h)
+                    .clamp(min_gy, max_gy)
+                    .clamp(vc_y0 + pad, vc_y1 - glyph_h - pad);
+                let quad_f64 = q.map(|p| [f64::from(p[0]), f64::from(p[1])]);
+                let padded_corners = [
+                    [f64::from(gx - pad), f64::from(gy - pad)],
+                    [f64::from(gx + glyph_w + pad), f64::from(gy - pad)],
+                    [f64::from(gx + glyph_w + pad), f64::from(gy + glyph_h + pad)],
+                    [f64::from(gx - pad), f64::from(gy + glyph_h + pad)],
+                ];
+                if padded_corners
+                    .iter()
+                    .all(|&pt| point_in_ring_2d(pt, &quad_f64))
+                {
+                    let draw_y = gy - (line_h - glyph_h) * 0.35;
+                    push_2d_orlo_text(quads, lbl, [gx.round(), draw_y.round()], text_col, font_px);
+                }
+            }
         }
     }
 }
@@ -1429,14 +1462,26 @@ fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
     inside
 }
 
-fn is_in_ccw_cone(prev: [f64; 2], curr: [f64; 2], next: [f64; 2], target: [f64; 2]) -> bool {
+fn is_in_ccw_cone(
+    prev: [f64; 2],
+    curr: [f64; 2],
+    next: [f64; 2],
+    target: [f64; 2],
+    strict: bool,
+) -> bool {
     let e_in = [prev[0] - curr[0], prev[1] - curr[1]];
     let e_out = [next[0] - curr[0], next[1] - curr[1]];
     let d = [target[0] - curr[0], target[1] - curr[1]];
     let c_corner = e_out[0] * e_in[1] - e_out[1] * e_in[0];
     let c_out = e_out[0] * d[1] - e_out[1] * d[0];
     let c_in = d[0] * e_in[1] - d[1] * e_in[0];
-    if c_corner >= -1e-12 {
+    if strict {
+        if c_corner >= -1e-12 {
+            c_out > 1e-12 && c_in > 1e-12
+        } else {
+            c_out > 1e-12 || c_in > 1e-12
+        }
+    } else if c_corner >= -1e-12 {
         c_out >= -1e-12 && c_in >= -1e-12
     } else {
         c_out >= -1e-12 || c_in >= -1e-12
@@ -1448,15 +1493,17 @@ fn resolve_cone_vertex(poly: &[[f64; 2]], candidate: usize, m: [f64; 2]) -> usiz
     let pt = poly[candidate];
     let prev = poly[(candidate + n - 1) % n];
     let next = poly[(candidate + 1) % n];
-    if is_in_ccw_cone(prev, pt, next, m) {
-        return candidate;
-    }
-    for (idx, &v) in poly.iter().enumerate() {
-        if (v[0] - pt[0]).abs() <= 1e-12 && (v[1] - pt[1]).abs() <= 1e-12 {
-            let p = poly[(idx + n - 1) % n];
-            let nx = poly[(idx + 1) % n];
-            if is_in_ccw_cone(p, v, nx, m) {
-                return idx;
+    for strict in [true, false] {
+        if is_in_ccw_cone(prev, pt, next, m, strict) {
+            return candidate;
+        }
+        for (idx, &v) in poly.iter().enumerate() {
+            if idx != candidate && (v[0] - pt[0]).abs() <= 1e-12 && (v[1] - pt[1]).abs() <= 1e-12 {
+                let p = poly[(idx + n - 1) % n];
+                let nx = poly[(idx + 1) % n];
+                if is_in_ccw_cone(p, v, nx, m, strict) {
+                    return idx;
+                }
             }
         }
     }
@@ -1607,7 +1654,14 @@ fn triangulate_polygon_with_holes_2d(
 
     for (_, m_idx, hole) in prepared_holes {
         let m = hole[m_idx];
-        if !point_in_ring_2d(m, &poly) {
+        let in_poly = point_in_ring_2d(m, &poly) || {
+            let inv = 1.0 / (hole.len() as f64);
+            let centroid = hole.iter().fold([0.0_f64, 0.0_f64], |acc, p| {
+                [acc[0] + p[0] * inv, acc[1] + p[1] * inv]
+            });
+            point_in_ring_2d(centroid, &poly)
+        };
+        if !in_poly {
             continue;
         }
         let Some(bridge_idx) = find_hole_bridge_vertex(&poly, m) else {

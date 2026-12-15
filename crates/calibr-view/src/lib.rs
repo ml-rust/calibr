@@ -56,7 +56,7 @@ pub use pbr::{
     ground_plane_shadow_attenuation, sample_hdri_irradiance, sample_hdri_specular,
     smith_geometry_ggx,
 };
-pub use raster::{RenderConfig, RenderedFrame, render_scene};
+pub use raster::{RenderConfig, RenderedFrame, hit_test_viewcube, render_scene};
 pub use scene::{
     CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingBalloon, DrawingBomTable,
     DrawingDatumTag, DrawingDetailMarker, DrawingDim2d, DrawingGdtFrame, DrawingSectionMarker,

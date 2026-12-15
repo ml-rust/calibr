@@ -1789,17 +1789,21 @@ pub(super) fn SimLoadDraftBar(load_idx: usize, current: Option<SimLoadItem>) -> 
 
     let current_id = current.as_ref().map(|l| l.id);
     let mut baseline = use_signal(|| (load_idx, current_id, current.clone()));
-    {
-        let snap = baseline.read();
-        let switched = snap.0 != load_idx
-            || (snap.1.is_some() && current_id.is_some() && snap.1 != current_id);
-        drop(snap);
+    use_effect(use_reactive((&load_idx, &current_id), move |(idx, id)| {
+        let switched = {
+            let snap = baseline.peek();
+            snap.0 != idx || snap.1 != id
+        };
         if switched {
-            baseline.set((load_idx, current_id, current.clone()));
+            let next = state.peek().sim_setup.loads.get(idx).cloned();
+            baseline.set((idx, id, next));
         }
-    }
+    }));
 
-    let is_dirty = baseline.read().2 != current;
+    let is_dirty = {
+        let snap = baseline.read();
+        snap.0 == load_idx && snap.1 == current_id && snap.2 != current
+    };
     if !is_dirty {
         return rsx! {};
     }
@@ -1830,22 +1834,14 @@ pub(super) fn SimLoadDraftBar(load_idx: usize, current: Option<SimLoadItem>) -> 
                     onclick: move |_| {
                         let saved = baseline.read().2.clone();
                         let mut app = state.write();
-                        match saved {
-                            Some(prev) => {
-                                if load_idx < app.sim_setup.loads.len() {
-                                    app.sim_setup.loads[load_idx] = prev;
-                                } else {
-                                    app.sim_setup.loads.push(prev);
-                                }
-                            }
-                            None => {
-                                if load_idx < app.sim_setup.loads.len() {
-                                    app.sim_setup.loads.remove(load_idx);
-                                }
-                            }
+                        if let Some(orig) = saved
+                            && let Some(slot) = app.sim_setup.loads.get_mut(load_idx)
+                            && slot.id == orig.id
+                        {
+                            *slot = orig;
+                            app.toast = Some((false, "Reverted load edits".to_owned()));
+                            commit_sim_item_edit(&mut app, &bridge);
                         }
-                        app.toast = Some((false, "Reverted load edits".to_owned()));
-                        commit_sim_item_edit(&mut app, &bridge);
                     },
                     "Cancel"
                 }
@@ -1881,17 +1877,21 @@ pub(super) fn SimSupportDraftBar(sup_idx: usize, current: Option<SimSupportItem>
 
     let current_id = current.as_ref().map(|s| s.id);
     let mut baseline = use_signal(|| (sup_idx, current_id, current.clone()));
-    {
-        let snap = baseline.read();
-        let switched =
-            snap.0 != sup_idx || (snap.1.is_some() && current_id.is_some() && snap.1 != current_id);
-        drop(snap);
+    use_effect(use_reactive((&sup_idx, &current_id), move |(idx, id)| {
+        let switched = {
+            let snap = baseline.peek();
+            snap.0 != idx || snap.1 != id
+        };
         if switched {
-            baseline.set((sup_idx, current_id, current.clone()));
+            let next = state.peek().sim_setup.supports.get(idx).cloned();
+            baseline.set((idx, id, next));
         }
-    }
+    }));
 
-    let is_dirty = baseline.read().2 != current;
+    let is_dirty = {
+        let snap = baseline.read();
+        snap.0 == sup_idx && snap.1 == current_id && snap.2 != current
+    };
     if !is_dirty {
         return rsx! {};
     }
@@ -1922,22 +1922,14 @@ pub(super) fn SimSupportDraftBar(sup_idx: usize, current: Option<SimSupportItem>
                     onclick: move |_| {
                         let saved = baseline.read().2.clone();
                         let mut app = state.write();
-                        match saved {
-                            Some(prev) => {
-                                if sup_idx < app.sim_setup.supports.len() {
-                                    app.sim_setup.supports[sup_idx] = prev;
-                                } else {
-                                    app.sim_setup.supports.push(prev);
-                                }
-                            }
-                            None => {
-                                if sup_idx < app.sim_setup.supports.len() {
-                                    app.sim_setup.supports.remove(sup_idx);
-                                }
-                            }
+                        if let Some(orig) = saved
+                            && let Some(slot) = app.sim_setup.supports.get_mut(sup_idx)
+                            && slot.id == orig.id
+                        {
+                            *slot = orig;
+                            app.toast = Some((false, "Reverted support edits".to_owned()));
+                            commit_sim_item_edit(&mut app, &bridge);
                         }
-                        app.toast = Some((false, "Reverted support edits".to_owned()));
-                        commit_sim_item_edit(&mut app, &bridge);
                     },
                     "Cancel"
                 }

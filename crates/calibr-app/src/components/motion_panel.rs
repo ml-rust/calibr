@@ -9,7 +9,7 @@ use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::root::{LOWER_PANEL_TAB_TIMELINE, LowerPanelOpenSignal};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::motion::{MotionJointKind, MotionWorkbenchState};
-use crate::state::{StudioState, WorkspaceMode};
+use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 fn flat_section_head(title: &str) -> Element {
@@ -39,51 +39,9 @@ const AXIS_PRESETS: [(&str, [f64; 3]); 3] = [
 /// Renders the `InspectorPanel::MotionSetup` body inside the right docked inspector.
 #[component]
 pub fn MotionPanel() -> Element {
-    let mut state = use_context::<Signal<StudioState>>();
+    let state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let lower_panel = try_consume_context::<LowerPanelOpenSignal>();
-    let playing = use_memo(move || state.read().motion.playing);
-
-    use_effect(move || {
-        if !playing() {
-            return;
-        }
-        let Ok(rt) = crate::state::shared_axp_tokio_rt() else {
-            return;
-        };
-        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        rt.spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(33));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                if tick_tx.send(()).is_err() {
-                    break;
-                }
-            }
-        });
-        dioxus_native::prelude::spawn(async move {
-            while tick_rx.recv().await.is_some() {
-                let Ok(mut app) = state.try_write() else {
-                    break;
-                };
-                if !app.motion.playing || app.workspace != WorkspaceMode::Motion {
-                    app.motion.playing = false;
-                    break;
-                }
-                if let Some(ref res) = app.motion.result
-                    && !res.steps.is_empty()
-                {
-                    let next_step = (app.motion.playback_step + 1) % res.steps.len();
-                    let _ = app.scrub_motion_step(next_step);
-                    sync_bridge(&bridge.read(), &app);
-                } else {
-                    app.motion.playing = false;
-                    break;
-                }
-            }
-        });
-    });
 
     let (motion, body_list) = {
         let app = state.read();

@@ -100,6 +100,8 @@ pub struct ViewportSnapshot {
     pub in_sim_workspace: bool,
     /// Active progressive path-traced RGBA8 preview `(width, height, rgba_blob)` in Render workspace.
     pub render_frame_rgba: Option<(u32, u32, Blob<u8>)>,
+    /// Number of progressive path-traced samples completed in Render workspace.
+    pub render_samples_completed: u32,
     /// Document lifecycle state (controls ViewCube visibility in read-only released mode).
     pub lifecycle: LifecycleState,
     /// Optional live `Sketch2d` projected onto the viewport.
@@ -263,6 +265,7 @@ impl ViewportSnapshot {
             in_render_workspace,
             in_sim_workspace,
             render_frame_rgba,
+            render_samples_completed: state.render_studio.samples_completed,
             lifecycle: state.lifecycle,
             active_sketch,
             pending_sketch_plane_pick: if in_drawing_workspace {
@@ -511,9 +514,12 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
             || guard.latest.lifecycle != state.lifecycle
             || guard.latest.in_drawing_workspace != (state.workspace == WorkspaceMode::Drawing)
             || guard.latest.in_render_workspace != (state.workspace == WorkspaceMode::Render)
+            || guard.latest.in_sim_workspace
+                != (state.workspace == WorkspaceMode::Sim || state.active_sim_collector.is_some())
             || guard.latest.render_frame_rgba.is_some()
                 != (state.workspace == WorkspaceMode::Render
                     && state.render_studio.last_frame_rgba.is_some())
+            || guard.latest.render_samples_completed != state.render_studio.samples_completed
             || guard.latest.pending_sketch_plane_pick != state.pending_sketch_plane_pick
             || (guard.latest.sketch_plane_offset_mm - state.sketch_plane_offset_mm).abs() > 1e-6)
     {

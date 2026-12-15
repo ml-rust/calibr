@@ -480,7 +480,13 @@ impl StudioState {
         }
 
         if idx_counter == 0 && !self.scene.bodies.is_empty() {
-            let bids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
+            let bids: Vec<BodyId> = self
+                .scene
+                .bodies
+                .iter()
+                .filter(|(_, body)| !crate::document::is_preview_ghost_body(&body.name))
+                .map(|(&bid, _)| bid)
+                .collect();
             for (idx, bid) in bids.into_iter().enumerate() {
                 let local_bbox = self.assembled_body_aabb(bid);
                 let Some(body) = self.scene.bodies.get(&bid) else {
@@ -525,8 +531,10 @@ impl StudioState {
                     grounded: idx == 0,
                     suppressed: false,
                 });
+                idx_counter += 1;
             }
-        } else if idx_counter == 0 {
+        }
+        if idx_counter == 0 {
             return Err(AppError::Render(
                 "no evaluated bodies for assembly".to_string(),
             ));

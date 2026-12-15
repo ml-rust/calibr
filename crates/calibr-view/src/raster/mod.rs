@@ -7,6 +7,7 @@ mod overlays;
 
 pub use framebuffer::{RenderConfig, RenderedFrame};
 pub use mesh::render_scene;
+pub use overlays::hit_test_viewcube;
 
 #[cfg(test)]
 use framebuffer::rgba_to_luminance;

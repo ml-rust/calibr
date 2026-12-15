@@ -125,6 +125,19 @@ pub struct CamWorkbenchState {
     pub error: Option<String>,
 }
 
+/// Warning message shown when posting CNC G-code is requested before dexel gouge/collision verification passes.
+pub const CAM_POST_VERIFY_GATE_MSG: &str = "Run Simulate & Verify (0 gouges) before posting G-Code";
+
+impl CamWorkbenchState {
+    /// Returns `true` when dexel stock simulation has run with zero gouges and zero collisions.
+    #[must_use]
+    pub fn is_verified_for_post(&self) -> bool {
+        self.dexel_grid.is_some()
+            && self.gouge_report.as_ref().is_some_and(|g| g.passed)
+            && self.collision_report.as_ref().is_none_or(|c| c.passed)
+    }
+}
+
 impl Default for CamWorkbenchState {
     fn default() -> Self {
         Self {
@@ -1001,13 +1014,26 @@ impl StudioState {
     }
 
     /// Re-runs CNC G-code post-processing for `dialect` on the current CAM program.
+    ///
+    /// Always updates `self.cam.dialect`. Emits post-processed G-code only when dexel stock
+    /// verification has passed with zero gouges and zero collisions; otherwise clears any stale
+    /// G-code output and sets a warning toast.
     pub fn post_process_cam_dialect(&mut self, dialect: PostDialect) -> Result<(), AppError> {
         self.cam.dialect = dialect;
-        if self.cam.program.is_none() {
-            self.generate_cam_workbench_program()?;
+        if !self.cam.is_verified_for_post() {
+            self.cam.gcode_text.clear();
+            self.cam.gcode_summary = None;
+            self.cam.gcode_lint = None;
+            self.cam.status = Some(CAM_POST_VERIFY_GATE_MSG.to_owned());
+            self.toast = Some((true, CAM_POST_VERIFY_GATE_MSG.to_owned()));
             return Ok(());
         }
         let Some(ref prog) = self.cam.program else {
+            self.cam.gcode_text.clear();
+            self.cam.gcode_summary = None;
+            self.cam.gcode_lint = None;
+            self.cam.status = Some(CAM_POST_VERIFY_GATE_MSG.to_owned());
+            self.toast = Some((true, CAM_POST_VERIFY_GATE_MSG.to_owned()));
             return Ok(());
         };
         let gcode =

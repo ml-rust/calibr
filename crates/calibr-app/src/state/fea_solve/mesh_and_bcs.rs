@@ -633,41 +633,51 @@ pub(crate) fn build_bcs_and_loads_for_candidate(
         (nodes, geom)
     };
 
-    if setup.load_kind == SimLoadKind::DistributedForce
-        && !load_tris.is_empty()
-        && let Some(ref geom) = load_geom
-        && geom.area_mm2 > 1e-9
-        && !load_tris
+    if setup.load_kind == SimLoadKind::DistributedForce && !load_tris.is_empty() {
+        let mut active_tris: Vec<[usize; 3]> = load_tris
+            .into_iter()
+            .filter(|tri| !tri.iter().all(|ni| fixed_nodes.contains(ni)))
+            .collect();
+        let strictly_free: Vec<[usize; 3]> = active_tris
             .iter()
-            .all(|tri| tri.iter().all(|ni| fixed_nodes.contains(ni)))
-    {
-        let resolved_force_n = match setup.load_direction {
-            SimLoadDirection::NormalToFace => {
-                let f = setup.load_force_n;
-                let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
-                [
-                    -geom.normal[0] * mag,
-                    -geom.normal[1] * mag,
-                    -geom.normal[2] * mag,
-                ]
-            }
-            _ => setup.load_force_n,
-        };
-        let bc = DirichletBc {
-            nodes: fixed_nodes,
-            fix_xyz: [true, true, true],
-            prescribed_mm: [0.0, 0.0, 0.0],
-        };
-        let inv_area = geom.area_mm2.recip();
-        let traction = SurfaceTraction {
-            triangles: load_tris,
-            traction_mpa: [
-                resolved_force_n[0] * inv_area,
-                resolved_force_n[1] * inv_area,
-                resolved_force_n[2] * inv_area,
-            ],
-        };
-        return Ok((vec![bc], Vec::new(), vec![traction]));
+            .copied()
+            .filter(|tri| tri.iter().all(|ni| !fixed_nodes.contains(ni)))
+            .collect();
+        if !strictly_free.is_empty() {
+            active_tris = strictly_free;
+        }
+        if !active_tris.is_empty()
+            && let Some(geom) = face_load_geometry_from_mesh_tris(&mesh.nodes, &active_tris)
+            && geom.area_mm2 > 1e-9
+        {
+            let resolved_force_n = match setup.load_direction {
+                SimLoadDirection::NormalToFace => {
+                    let f = setup.load_force_n;
+                    let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+                    [
+                        -geom.normal[0] * mag,
+                        -geom.normal[1] * mag,
+                        -geom.normal[2] * mag,
+                    ]
+                }
+                _ => setup.load_force_n,
+            };
+            let bc = DirichletBc {
+                nodes: fixed_nodes,
+                fix_xyz: [true, true, true],
+                prescribed_mm: [0.0, 0.0, 0.0],
+            };
+            let inv_area = geom.area_mm2.recip();
+            let traction = SurfaceTraction {
+                triangles: active_tris,
+                traction_mpa: [
+                    resolved_force_n[0] * inv_area,
+                    resolved_force_n[1] * inv_area,
+                    resolved_force_n[2] * inv_area,
+                ],
+            };
+            return Ok((vec![bc], Vec::new(), vec![traction]));
+        }
     }
 
     let (_, _, bc, loads) = assemble_bc_and_nodal_loads(

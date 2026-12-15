@@ -2222,3 +2222,99 @@ fn sample_face_grid_adaptive_rejects_points_inside_hole_cutout() {
         );
     }
 }
+
+#[test]
+fn build_bcs_and_loads_for_candidate_excludes_tris_touching_fixed_nodes() -> Result<(), AppError> {
+    use calibr::sim::{ElementOrder, generate_tet_mesh_from_solid};
+
+    use crate::state::{
+        SimLoadDirection, SimLoadKind, SimSetupState, build_bcs_and_loads_for_candidate,
+    };
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let eval = state
+        .last_eval
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing last_eval".to_owned()))?;
+    let (&bid, body) = eval
+        .bodies
+        .iter()
+        .next()
+        .ok_or_else(|| AppError::Render("missing solid body in last_eval".to_owned()))?;
+
+    let mesh =
+        generate_tet_mesh_from_solid(&body.solid.model, body.solid.solid, 8.0, ElementOrder::Tet4)
+            .map_err(|err| AppError::Render(err.to_string()))?;
+
+    let zmax_fid = body
+        .solid
+        .face_ids()
+        .into_iter()
+        .find(|&fid| {
+            let (nodes, tris) = calibr_study::collect_face_nodes_and_tris_on_mesh(&mesh, fid);
+            !tris.is_empty()
+                && nodes
+                    .iter()
+                    .filter_map(|&ni| mesh.nodes.get(ni))
+                    .all(|p| (p[2] - 16.0).abs() < 1e-3)
+        })
+        .ok_or_else(|| AppError::Render("missing Z-max top face on tet mesh".to_owned()))?;
+    let (_, raw_load_tris) = calibr_study::collect_face_nodes_and_tris_on_mesh(&mesh, zmax_fid);
+
+    let setup = SimSetupState {
+        fixed_set: "X-min".to_owned(),
+        load_set: format!("Face {} (Body {})", zmax_fid.index(), bid.0),
+        load_kind: SimLoadKind::DistributedForce,
+        load_direction: SimLoadDirection::GlobalNegZ,
+        load_force_n: [0.0, 0.0, -1000.0],
+        ..SimSetupState::default()
+    };
+
+    let (bcs, nodal_loads, tractions) =
+        build_bcs_and_loads_for_candidate(body, &mesh, &setup, None, None, None, None)
+            .map_err(|err| AppError::Render(err.to_string()))?;
+
+    assert!(nodal_loads.is_empty());
+    assert_eq!(bcs.len(), 1);
+    assert_eq!(tractions.len(), 1);
+
+    let fixed_nodes = &bcs[0].nodes;
+    assert!(
+        raw_load_tris
+            .iter()
+            .any(|tri| tri.iter().any(|ni| fixed_nodes.contains(ni))),
+        "expected raw Z-max load face triangles along X-min edge to touch fixed_nodes"
+    );
+
+    let active_tris = &tractions[0].triangles;
+    assert!(!active_tris.is_empty());
+    assert!(active_tris.len() < raw_load_tris.len());
+    assert!(
+        active_tris
+            .iter()
+            .all(|tri| tri.iter().all(|ni| !fixed_nodes.contains(ni))),
+        "filtered traction triangles must not touch fixed_nodes when strictly-free triangles exist"
+    );
+
+    let mut active_area = 0.0_f64;
+    for &[a, b, c] in active_tris {
+        let (Some(&p0), Some(&p1), Some(&p2)) =
+            (mesh.nodes.get(a), mesh.nodes.get(b), mesh.nodes.get(c))
+        else {
+            continue;
+        };
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cx = e1[1] * e2[2] - e1[2] * e2[1];
+        let cy = e1[2] * e2[0] - e1[0] * e2[2];
+        let cz = e1[0] * e2[1] - e1[1] * e2[0];
+        active_area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+    }
+    let total_fz = active_area * tractions[0].traction_mpa[2];
+    assert!(
+        (total_fz + 1000.0).abs() < 1e-6,
+        "expected integrated Z force -1000 N on free triangles, got {total_fz}"
+    );
+    Ok(())
+}

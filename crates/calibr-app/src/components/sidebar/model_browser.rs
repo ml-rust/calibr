@@ -738,28 +738,17 @@ fn render_parameters_section(
                             },
                             GridColumnSpec {
                                 key: "expr".to_owned(),
-                                title: "Expr".to_owned(),
-                                width_px: 104.0,
+                                title: "Value".to_owned(),
+                                width_px: 112.0,
                                 editable: true,
                                 numeric: false,
-                            },
-                            GridColumnSpec {
-                                key: "value".to_owned(),
-                                title: "Value".to_owned(),
-                                width_px: 84.0,
-                                editable: false,
-                                numeric: true,
                             },
                         ];
                         let rows: Vec<GridRowData> = filtered_params
                             .iter()
                             .map(|param| GridRowData {
                                 id: param.name.clone(),
-                                cells: vec![
-                                    param.name.clone(),
-                                    param.expr.clone(),
-                                    param.value.clone(),
-                                ],
+                                cells: vec![param.name.clone(), param.expr.clone()],
                             })
                             .collect();
                         let grid_height = ((rows.len().min(8) as f32) * 24.0 + 26.0).max(52.0);
@@ -1992,27 +1981,40 @@ fn read_model_snapshot(app: &StudioState) -> ModelBrowserSnapshot {
         })
         .collect();
 
-    let assembly_components: Vec<AssemblyComponentRow> = if app.assembly_components.is_empty() {
+    let mut seen_comp_ids = BTreeSet::new();
+    let mut assembly_components: Vec<AssemblyComponentRow> = Vec::with_capacity(
         app.bodies
-            .iter()
-            .map(|b| AssemblyComponentRow {
-                body_id: b.id,
-                name: b.label.clone(),
-                part_number: format!("PART-{:03}", b.id),
-                is_fastener: false,
-            })
-            .collect()
-    } else {
-        app.assembly_components
-            .values()
-            .map(|c| AssemblyComponentRow {
+            .len()
+            .saturating_add(app.assembly_components.len()),
+    );
+    for b in &app.bodies {
+        seen_comp_ids.insert(b.id);
+        if let Some(c) = app.assembly_components.get(&BodyId(b.id)) {
+            assembly_components.push(AssemblyComponentRow {
                 body_id: c.body_id.0,
                 name: c.name.clone(),
                 part_number: c.part_number.clone(),
                 is_fastener: c.is_fastener,
-            })
-            .collect()
-    };
+            });
+        } else {
+            assembly_components.push(AssemblyComponentRow {
+                body_id: b.id,
+                name: b.label.clone(),
+                part_number: format!("PART-{:03}", b.id),
+                is_fastener: false,
+            });
+        }
+    }
+    for c in app.assembly_components.values() {
+        if seen_comp_ids.insert(c.body_id.0) {
+            assembly_components.push(AssemblyComponentRow {
+                body_id: c.body_id.0,
+                name: c.name.clone(),
+                part_number: c.part_number.clone(),
+                is_fastener: c.is_fastener,
+            });
+        }
+    }
 
     let assembly_mates: Vec<AssemblyMateRow> = app
         .assembly_mates
@@ -2642,6 +2644,33 @@ mod tests {
 
         let (_feature_badges, body_badges) = collect_pending_patch_tree_badges(&state);
         assert_eq!(body_badges.get(&bid.0), Some(&("Δ", "warn")));
+        Ok(())
+    }
+
+    #[test]
+    fn read_model_snapshot_preserves_all_components_after_assembly_insert_on_mounting_bracket()
+    -> Result<(), AppError> {
+        let mut state = StudioState::blank();
+        state.dispatch_action(&calibr_axp::StudioAction::DocOpenSample {
+            sample_id: "mounting-bracket".to_owned(),
+        })?;
+        assert_eq!(state.bodies.len(), 4);
+
+        state.dispatch_action(&calibr_axp::StudioAction::WorkspaceSet {
+            workspace: "assembly".to_owned(),
+        })?;
+        state.dispatch_action(&calibr_axp::StudioAction::AssemblyInsert)?;
+
+        let snap = super::read_model_snapshot(&state);
+        assert_eq!(
+            snap.assembly_components.len(),
+            5,
+            "expected 4 base sample bodies + 1 inserted fastener in Components (5)"
+        );
+        let ids: Vec<u64> = snap.assembly_components.iter().map(|c| c.body_id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        assert!(!snap.assembly_components[0].is_fastener);
+        assert!(snap.assembly_components[4].is_fastener);
         Ok(())
     }
 }

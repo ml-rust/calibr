@@ -182,22 +182,7 @@ pub(crate) fn face_geometry_metrics(scene: &CadScene, set_name: &str) -> Option<
         });
     }
 
-    let lower = set_name.trim().to_ascii_lowercase();
-    let (axis, want_max) = if lower.contains("y-max") {
-        (1_usize, true)
-    } else if lower.contains("y-min") {
-        (1_usize, false)
-    } else if lower.contains("z-max") {
-        (2_usize, true)
-    } else if lower.contains("z-min") {
-        (2_usize, false)
-    } else if lower.contains("x-max") {
-        (0_usize, true)
-    } else if lower.contains("x-min") {
-        (0_usize, false)
-    } else {
-        return None;
-    };
+    let (axis, want_max) = parse_extremal_axis(set_name)?;
 
     #[derive(Clone)]
     struct FaceAccum {
@@ -430,19 +415,13 @@ fn infer_load_geom_from_nodes(
     } else {
         [0.0; 3]
     };
-    let lower = set_name.trim().to_ascii_lowercase();
-    let normal = if lower.contains("y-max") {
-        [0.0, 1.0, 0.0]
-    } else if lower.contains("y-min") {
-        [0.0, -1.0, 0.0]
-    } else if lower.contains("z-max") {
-        [0.0, 0.0, 1.0]
-    } else if lower.contains("z-min") {
-        [0.0, 0.0, -1.0]
-    } else if lower.contains("x-min") {
-        [-1.0, 0.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
+    let normal = match parse_extremal_axis(set_name) {
+        Some((1, true)) => [0.0, 1.0, 0.0],
+        Some((1, false)) => [0.0, -1.0, 0.0],
+        Some((2, true)) => [0.0, 0.0, 1.0],
+        Some((2, false)) => [0.0, 0.0, -1.0],
+        Some((0, false)) => [-1.0, 0.0, 0.0],
+        _ => [1.0, 0.0, 0.0],
     };
     let (eff_min, eff_max) = load_face_box.unwrap_or((bmin, bmax));
     let mut spans = [
@@ -1093,22 +1072,7 @@ pub(in crate::state) fn select_boundary_nodes_with_box(
         }
     }
 
-    let lower = set_name.trim().to_ascii_lowercase();
-    let (axis, want_max) = if lower.contains("y-max") {
-        (1_usize, true)
-    } else if lower.contains("y-min") {
-        (1_usize, false)
-    } else if lower.contains("z-max") {
-        (2_usize, true)
-    } else if lower.contains("z-min") {
-        (2_usize, false)
-    } else if lower.contains("x-max") {
-        (0_usize, true)
-    } else if lower.contains("x-min") {
-        (0_usize, false)
-    } else {
-        (0_usize, !is_fixed)
-    };
+    let (axis, want_max) = parse_extremal_axis(set_name).unwrap_or((0_usize, !is_fixed));
 
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
@@ -1163,17 +1127,17 @@ pub(in crate::state) fn mesh_aabb(positions: &[[f64; 3]]) -> Option<([f64; 3], [
 
 pub(super) fn parse_extremal_axis(label: &str) -> Option<(usize, bool)> {
     let lower = label.trim().to_ascii_lowercase();
-    if lower.contains("y-max") {
+    if lower.contains("y-max") || lower.contains("y_max") {
         Some((1, true))
-    } else if lower.contains("y-min") {
+    } else if lower.contains("y-min") || lower.contains("y_min") {
         Some((1, false))
-    } else if lower.contains("z-max") {
+    } else if lower.contains("z-max") || lower.contains("z_max") {
         Some((2, true))
-    } else if lower.contains("z-min") {
+    } else if lower.contains("z-min") || lower.contains("z_min") {
         Some((2, false))
-    } else if lower.contains("x-max") {
+    } else if lower.contains("x-max") || lower.contains("x_max") {
         Some((0, true))
-    } else if lower.contains("x-min") {
+    } else if lower.contains("x-min") || lower.contains("x_min") {
         Some((0, false))
     } else {
         None

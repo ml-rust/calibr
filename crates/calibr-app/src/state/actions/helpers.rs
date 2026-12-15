@@ -248,7 +248,7 @@ pub(super) fn parse_copilot_tab(raw: &str) -> Result<CopilotTab, AppError> {
     }
 }
 
-pub(super) fn parse_copilot_playbook(raw: &str) -> Result<CopilotPlaybookKind, AppError> {
+pub(in crate::state) fn parse_copilot_playbook(raw: &str) -> Result<CopilotPlaybookKind, AppError> {
     let norm = raw.trim().to_ascii_lowercase();
     for kind in CopilotPlaybookKind::ALL {
         if kind.title().to_ascii_lowercase() == norm {

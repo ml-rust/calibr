@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 #[cfg(not(target_arch = "wasm32"))]
+use calibr::ai::OptimizeGoal;
+#[cfg(not(target_arch = "wasm32"))]
 use calibr::features::PartEvaluation;
 use calibr::model::ContentHash;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,7 +22,9 @@ use serde_json::json;
 use super::StudioState;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{
-    FeaSolveInput, FeaSolveOutput, SimMeshInput, SimMeshOutput, execute_fea_solve, execute_sim_mesh,
+    ClosedLoopOutcome, CopilotPlaybookKind, FeaSolveInput, FeaSolveOutput, OptimizeSimOverrides,
+    PreparedOptimizeJob, SimMeshInput, SimMeshOutput, build_optimize_goal,
+    execute_design_optimize_job, execute_fea_solve, execute_sim_mesh, optimize_run_summary_to_json,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::automation::build_studio_automation_state;
@@ -54,6 +58,7 @@ pub(crate) enum ComputeJobKind {
     CamGenerate,
     SimRunCfd,
     SimRunMbd,
+    AssistantOptimizeDesign,
 }
 
 /// Self-contained `Send + 'static` heavy compute job prepared on the UI thread
@@ -99,6 +104,12 @@ pub(crate) enum PreparedComputeJob {
         gravity_m_s2: Option<f64>,
         stamp: ComputeRevisionStamp,
     },
+    AssistantOptimizeDesign {
+        job: Box<PreparedOptimizeJob>,
+        stamp: ComputeRevisionStamp,
+        is_playbook: bool,
+        post_chat_message: bool,
+    },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,6 +124,9 @@ impl PreparedComputeJob {
             Self::CamGenerate { stamp, .. } => (ComputeJobKind::CamGenerate, *stamp),
             Self::SimRunCfd { stamp, .. } => (ComputeJobKind::SimRunCfd, *stamp),
             Self::SimRunMbd { stamp, .. } => (ComputeJobKind::SimRunMbd, *stamp),
+            Self::AssistantOptimizeDesign { stamp, .. } => {
+                (ComputeJobKind::AssistantOptimizeDesign, *stamp)
+            }
         }
     }
 }
@@ -148,6 +162,13 @@ pub(crate) enum ComputeJobOutcome {
     SimRunMbd {
         stamp: ComputeRevisionStamp,
         result: Result<serde_json::Value, AppError>,
+    },
+    AssistantOptimizeDesign {
+        stamp: ComputeRevisionStamp,
+        goal: OptimizeGoal,
+        is_playbook: bool,
+        post_chat_message: bool,
+        result: Result<ClosedLoopOutcome, String>,
     },
 }
 
@@ -251,6 +272,21 @@ pub(crate) fn execute_compute_job(job: PreparedComputeJob) -> ComputeJobOutcome 
                     .map_err(|err| AppError::Render(err.to_string()))
                 });
             ComputeJobOutcome::SimRunMbd { stamp, result }
+        }
+        PreparedComputeJob::AssistantOptimizeDesign {
+            job,
+            stamp,
+            is_playbook,
+            post_chat_message,
+        } => {
+            let goal = job.goal.clone();
+            ComputeJobOutcome::AssistantOptimizeDesign {
+                stamp,
+                goal,
+                is_playbook,
+                post_chat_message,
+                result: execute_design_optimize_job(*job),
+            }
         }
     }
 }
@@ -425,6 +461,71 @@ impl StudioState {
                     stamp,
                 }))
             }
+            StudioAction::AssistantOptimizeDesign {
+                min_fos,
+                max_disp_mm,
+                max_mass_g,
+                target_param,
+                max_iters,
+                material,
+                load_newtons,
+                fixed_set,
+                load_set,
+                target_edge_mm,
+            } => {
+                let goal = build_optimize_goal(
+                    *min_fos,
+                    *max_disp_mm,
+                    *max_mass_g,
+                    target_param.as_deref(),
+                    *max_iters,
+                );
+                let overrides = OptimizeSimOverrides {
+                    material: material.clone(),
+                    load_newtons: *load_newtons,
+                    fixed_set: fixed_set.clone(),
+                    load_set: load_set.clone(),
+                    target_edge_mm: *target_edge_mm,
+                };
+                match self.prepare_design_optimize_job_stamped(goal, overrides) {
+                    Ok(job) => {
+                        let stamp = job.stamp;
+                        PreparedLiveAction::Offloaded(Box::new(
+                            PreparedComputeJob::AssistantOptimizeDesign {
+                                job: Box::new(job),
+                                stamp,
+                                is_playbook: false,
+                                post_chat_message: false,
+                            },
+                        ))
+                    }
+                    Err(err) => PreparedLiveAction::Immediate(Box::new(Err(err))),
+                }
+            }
+            StudioAction::AssistantRunPlaybook { playbook }
+                if matches!(
+                    super::actions::parse_copilot_playbook(playbook),
+                    Ok(CopilotPlaybookKind::RunFeaAndReinforce)
+                ) =>
+            {
+                match self.prepare_design_optimize_job_stamped(
+                    OptimizeGoal::default(),
+                    OptimizeSimOverrides::default(),
+                ) {
+                    Ok(job) => {
+                        let stamp = job.stamp;
+                        PreparedLiveAction::Offloaded(Box::new(
+                            PreparedComputeJob::AssistantOptimizeDesign {
+                                job: Box::new(job),
+                                stamp,
+                                is_playbook: true,
+                                post_chat_message: true,
+                            },
+                        ))
+                    }
+                    Err(err) => PreparedLiveAction::Immediate(Box::new(Err(err))),
+                }
+            }
             _ => PreparedLiveAction::Immediate(Box::new(
                 self.dispatch_action(action).map_err(|err| err.to_string()),
             )),
@@ -444,9 +545,10 @@ impl StudioState {
             }
             ComputeJobKind::DesignStudyRun => self.fail_design_study_if_active(stamp, err),
             ComputeJobKind::RenderStudioRun => self.fail_render_job_if_active(stamp, err),
-            ComputeJobKind::CamGenerate | ComputeJobKind::SimRunCfd | ComputeJobKind::SimRunMbd => {
-                false
-            }
+            ComputeJobKind::CamGenerate
+            | ComputeJobKind::SimRunCfd
+            | ComputeJobKind::SimRunMbd
+            | ComputeJobKind::AssistantOptimizeDesign => false,
         }
     }
 
@@ -620,6 +722,46 @@ impl StudioState {
                 let summary = format!("MBD simulation complete ({steps} steps)");
                 self.toast = Some((false, summary.clone()));
                 ("sim_run_mbd", summary, data)
+            }
+            ComputeJobOutcome::AssistantOptimizeDesign {
+                stamp,
+                goal,
+                is_playbook,
+                post_chat_message,
+                result,
+            } => {
+                let closed_loop = match result {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.toast = Some((true, err.clone()));
+                        self.sync_automation();
+                        self.sync_live_axp_engine();
+                        return Err(AppError::Render(err));
+                    }
+                };
+                if !self.is_compute_stamp_current(stamp) {
+                    return self.reject_non_committed_compute(true);
+                }
+                let run = self
+                    .apply_design_optimize_outcome(goal, closed_loop, post_chat_message)
+                    .map_err(AppError::Render)?;
+                if is_playbook {
+                    let title = CopilotPlaybookKind::RunFeaAndReinforce.title();
+                    (
+                        "assistant_run_playbook",
+                        format!("Ran playbook '{title}'"),
+                        json!({
+                            "playbook": title,
+                            "playbook_report": run.message,
+                        }),
+                    )
+                } else {
+                    (
+                        "assistant_optimize_design",
+                        run.message.clone(),
+                        optimize_run_summary_to_json(&run, self.copilot.pending_patch.is_some()),
+                    )
+                }
             }
         };
 

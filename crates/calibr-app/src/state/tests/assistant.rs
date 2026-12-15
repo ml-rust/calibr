@@ -576,3 +576,146 @@ fn assistant_optimize_cantilever_benchmark_discard_approve_and_undo() -> Result<
     assert_eq!(state.history.doc.content_hash(), baseline_doc_hash);
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prepare_live_action_offloads_assistant_optimize_and_playbook_and_rejects_stale_commit()
+-> Result<(), AppError> {
+    use crate::state::compute::{PreparedComputeJob, PreparedLiveAction, execute_compute_job};
+
+    let cantilever_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param length = 100 mm\n",
+        "param width = 10 mm\n",
+        "param height = 10 mm\n",
+        "body 1 \"Cantilever Bracket\"\n",
+        "feature 1 box \"Beam\" body=1 {\n",
+        "    dx = length\n",
+        "    dy = width\n",
+        "    dz = height\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(cantilever_src)?;
+    let mut state = StudioState::blank();
+    state.history = CommandHistory::new(doc, DEFAULT_UNDO_CAPACITY);
+    state.sync_params_from_history();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -2000.0]), Some("X-max"), None)?;
+
+    let baseline_doc_hash = state.history.doc.content_hash();
+    let baseline_scene_bodies = state.scene.bodies.clone();
+    let msg_count_initial = state.copilot.messages.len();
+
+    // 1. Live AssistantOptimizeDesign must offload off-thread rather than running Immediate.
+    let opt_action = StudioAction::AssistantOptimizeDesign {
+        min_fos: Some(2.5),
+        max_disp_mm: None,
+        max_mass_g: None,
+        target_param: Some("height".to_owned()),
+        max_iters: Some(10),
+        material: None,
+        load_newtons: None,
+        fixed_set: None,
+        load_set: None,
+        target_edge_mm: None,
+    };
+    let opt_job = match state.prepare_live_action(&opt_action) {
+        PreparedLiveAction::Offloaded(job) => job,
+        PreparedLiveAction::Immediate(_) => {
+            return Err(AppError::Render(
+                "expected AssistantOptimizeDesign to return PreparedLiveAction::Offloaded"
+                    .to_owned(),
+            ));
+        }
+    };
+    match &*opt_job {
+        PreparedComputeJob::AssistantOptimizeDesign {
+            job,
+            is_playbook: false,
+            post_chat_message: false,
+            ..
+        } => {
+            assert!(
+                job.target_edge_mm <= 5.0,
+                "expected bounded target_edge_mm <= 5.0 mm on 10 mm thick cantilever, got {}",
+                job.target_edge_mm
+            );
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "unexpected PreparedComputeJob variant: {other:?}"
+            )));
+        }
+    }
+
+    let opt_outcome = execute_compute_job(*opt_job);
+    let opt_res = state.apply_compute_result(opt_outcome)?;
+    assert!(opt_res.ok);
+    assert_eq!(opt_res.data["converged"].as_bool(), Some(true));
+    assert_eq!(opt_res.data["dry_run"].as_bool(), Some(true));
+    assert!(
+        state
+            .copilot
+            .pending_patch
+            .as_ref()
+            .is_some_and(|p| p.fea_comparison.is_some())
+    );
+    assert!(!state.copilot.preview_ghost_bodies.is_empty());
+    assert_eq!(state.history.doc.content_hash(), baseline_doc_hash);
+    assert_eq!(state.scene.bodies, baseline_scene_bodies);
+    assert_eq!(state.copilot.messages.len(), msg_count_initial);
+
+    state.copilot_discard_pending_patch();
+    let msg_count_after_discard = state.copilot.messages.len();
+
+    // 2. Live Run FEA & Reinforce playbook also offloads and posts one transcript reply.
+    let pb_action = StudioAction::AssistantRunPlaybook {
+        playbook: "Run FEA & Reinforce".to_owned(),
+    };
+    let pb_job = match state.prepare_live_action(&pb_action) {
+        PreparedLiveAction::Offloaded(job) => job,
+        PreparedLiveAction::Immediate(_) => {
+            return Err(AppError::Render(
+                "expected Run FEA & Reinforce playbook to offload".to_owned(),
+            ));
+        }
+    };
+    assert!(matches!(
+        &*pb_job,
+        PreparedComputeJob::AssistantOptimizeDesign {
+            is_playbook: true,
+            post_chat_message: true,
+            ..
+        }
+    ));
+
+    let pb_outcome = execute_compute_job(*pb_job);
+    let pb_res = state.apply_compute_result(pb_outcome)?;
+    assert!(pb_res.ok);
+    assert_eq!(
+        pb_res.data["playbook"].as_str(),
+        Some("Run FEA & Reinforce")
+    );
+    assert!(state.copilot.pending_patch.is_some());
+    assert_eq!(state.copilot.messages.len(), msg_count_after_discard + 1);
+
+    // 3. Concurrent CST mutation between prepare and apply must reject stale commit.
+    let stale_job = match state.prepare_live_action(&opt_action) {
+        PreparedLiveAction::Offloaded(job) => job,
+        PreparedLiveAction::Immediate(_) => {
+            return Err(AppError::Render(
+                "expected stale-test AssistantOptimizeDesign to offload".to_owned(),
+            ));
+        }
+    };
+    state.apply_cst_patch(
+        upsert_param_patch("width", "12 mm"),
+        "Concurrent width edit",
+    )?;
+    let stale_outcome = execute_compute_job(*stale_job);
+    assert!(state.apply_compute_result(stale_outcome).is_err());
+    Ok(())
+}

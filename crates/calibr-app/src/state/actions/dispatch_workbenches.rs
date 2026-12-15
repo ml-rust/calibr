@@ -1,9 +1,5 @@
 //! Domain and workbench [`StudioAction`] handlers on [`StudioState`].
 
-use calibr::ai::{
-    DEFAULT_OPTIMIZE_MAX_ITERATIONS, DEFAULT_OPTIMIZE_MIN_FOS, MAX_OPTIMIZE_ITERATIONS,
-    MIN_OPTIMIZE_ITERATIONS, OptimizeGoal,
-};
 use calibr::assembly::JointId;
 use calibr::draw::{export_sheet_dxf, export_sheet_pdfa2b, export_sheet_svg};
 use calibr::model::BodyId;
@@ -13,7 +9,8 @@ use calibr_axp::ActorKind;
 use serde_json::{Value, json};
 
 use super::super::{
-    InspectorPanel, OptimizeSimOverrides, SimBodyMaterial, SimStudyKind, StudioState, WorkspaceMode,
+    InspectorPanel, OptimizeSimOverrides, SimBodyMaterial, SimStudyKind, StudioState,
+    WorkspaceMode, build_optimize_goal, execute_design_optimize_job, optimize_run_summary_to_json,
 };
 use super::helpers::{parse_ergo_posture, parse_render_quality_preset};
 use crate::document::build_hlr_drawing_sheet_from_eval;
@@ -1481,6 +1478,7 @@ impl StudioState {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn action_assistant_optimize_design(
         &mut self,
         min_fos: Option<f64>,
@@ -1489,58 +1487,18 @@ impl StudioState {
         target_param: Option<&str>,
         max_iters: Option<usize>,
         overrides: OptimizeSimOverrides,
+        actor: ActorKind,
     ) -> Result<(String, Value), AppError> {
-        let resolved_min_fos = if min_fos.is_none() && max_disp_mm.is_none() && max_mass_g.is_none()
-        {
-            Some(DEFAULT_OPTIMIZE_MIN_FOS)
-        } else {
-            min_fos
-        };
-        let target_params: Vec<String> = target_param
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
-        let goal = OptimizeGoal {
-            min_fos: resolved_min_fos,
-            max_disp_mm,
-            max_mass_g,
-            target_params,
-            max_iterations: max_iters
-                .unwrap_or(DEFAULT_OPTIMIZE_MAX_ITERATIONS)
-                .clamp(MIN_OPTIMIZE_ITERATIONS, MAX_OPTIMIZE_ITERATIONS),
-        };
-        let run = self
-            .copilot_run_design_optimize_with_overrides(goal, &overrides)
+        let goal = build_optimize_goal(min_fos, max_disp_mm, max_mass_g, target_param, max_iters);
+        let job = self
+            .prepare_design_optimize_job_stamped(goal.clone(), overrides)
             .map_err(AppError::Render)?;
-        let status = if run.outcome.already_satisfied {
-            "already_satisfied"
-        } else if run.outcome.converged {
-            "converged"
-        } else {
-            "max_iterations_reached"
-        };
-        Ok((
-            run.message.clone(),
-            json!({
-                "status": status,
-                "converged": run.outcome.converged,
-                "already_satisfied": run.outcome.already_satisfied,
-                "iterations": run.outcome.iterations,
-                "target_param": run.outcome.target_param,
-                "param_before": run.outcome.param_before,
-                "param_after": run.outcome.param_after,
-                "param_unit": run.outcome.param_unit,
-                "before": run.outcome.before,
-                "after": run.outcome.after,
-                "patch": run.outcome.patch,
-                "history": run.outcome.history,
-                "patch_staged": run.patch_staged,
-                "has_pending_patch": self.copilot.pending_patch.is_some(),
-                "goal_summary": run.goal_summary,
-                "dry_run": true,
-            }),
-        ))
+        let closed_loop = execute_design_optimize_job(job).map_err(AppError::Render)?;
+        let post_chat_message = actor != ActorKind::ExternalController;
+        let run = self
+            .apply_design_optimize_outcome(goal, closed_loop, post_chat_message)
+            .map_err(AppError::Render)?;
+        let data = optimize_run_summary_to_json(&run, self.copilot.pending_patch.is_some());
+        Ok((run.message, data))
     }
 }

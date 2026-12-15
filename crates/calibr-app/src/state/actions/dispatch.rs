@@ -1944,6 +1944,7 @@ impl StudioState {
                     load_set: load_set.clone(),
                     target_edge_mm: *target_edge_mm,
                 },
+                actor,
             )?,
         };
 

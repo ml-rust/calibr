@@ -41,7 +41,11 @@ pub use compute::ComputeRevisionStamp;
 pub(crate) use compute::{PreparedLiveAction, execute_compute_job};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use copilot::shared_axp_tokio_rt;
-pub use copilot_optimize::{OptimizeRunSummary, OptimizeSimOverrides};
+pub use copilot_optimize::{
+    ClosedLoopOutcome, OptimizeRunSummary, OptimizeSimOverrides, PreparedOptimizeJob,
+    execute_design_optimize_job,
+};
+pub(crate) use copilot_optimize::{build_optimize_goal, optimize_run_summary_to_json};
 #[cfg(not(target_arch = "wasm32"))]
 pub use copilot_types::PersistentAssistantRuntime;
 pub use copilot_types::{

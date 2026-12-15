@@ -440,7 +440,7 @@ pub fn build_overlay_2d_geometry(
 #[inline]
 pub(crate) fn sanitize_dpi_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
-        scale
+        scale.clamp(0.5, 4.0)
     } else {
         1.0
     }
@@ -515,41 +515,67 @@ pub(crate) fn build_overlay_2d_geometry_scaled_with_overrides(
         for prim in &ov.primitives {
             match prim {
                 OverlayPrimitive::Line {
-                    start, end, color, ..
+                    start,
+                    end,
+                    color,
+                    width,
+                    dashed,
                 } => {
-                    push_2d_line(&mut lines, *start, *end, *color);
+                    push_2d_styled_segment(
+                        &mut quads, &mut lines, *start, *end, *color, *width, *dashed, 0.0,
+                    );
                 }
                 OverlayPrimitive::Polyline {
                     points,
                     closed,
                     color,
-                    ..
+                    width,
+                    dashed,
                 } => {
+                    let mut dash_offset_px = 0.0_f32;
                     for pair in points.windows(2) {
-                        push_2d_line(&mut lines, pair[0], pair[1], *color);
+                        dash_offset_px += push_2d_styled_segment(
+                            &mut quads,
+                            &mut lines,
+                            pair[0],
+                            pair[1],
+                            *color,
+                            *width,
+                            *dashed,
+                            dash_offset_px,
+                        );
                     }
                     if *closed
                         && points.len() >= 2
                         && let (Some(&first), Some(&last)) = (points.first(), points.last())
                     {
-                        push_2d_line(&mut lines, last, first, *color);
+                        push_2d_styled_segment(
+                            &mut quads,
+                            &mut lines,
+                            last,
+                            first,
+                            *color,
+                            *width,
+                            *dashed,
+                            dash_offset_px,
+                        );
                     }
                 }
                 OverlayPrimitive::Circle {
                     center,
                     radius,
                     color,
+                    width,
                     filled,
-                    ..
                 } => {
                     let segs = 24usize;
                     let r = radius.max(1.0);
-                    for k in 0..segs {
-                        let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
-                        let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
-                        let p0 = [center[0] + r * a0.cos(), center[1] + r * a0.sin()];
-                        let p1 = [center[0] + r * a1.cos(), center[1] + r * a1.sin()];
-                        if *filled {
+                    if *filled {
+                        for k in 0..segs {
+                            let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
+                            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+                            let p0 = [center[0] + r * a0.cos(), center[1] + r * a0.sin()];
+                            let p1 = [center[0] + r * a1.cos(), center[1] + r * a1.sin()];
                             quads.push(GpuOverlayVertex2d {
                                 pos_px: *center,
                                 color: *color,
@@ -565,7 +591,17 @@ pub(crate) fn build_overlay_2d_geometry_scaled_with_overrides(
                                 color: *color,
                                 scalar_t: -1.0,
                             });
-                        } else {
+                        }
+                    } else if *width > 1.0 {
+                        push_2d_ngon_disc_and_ring(
+                            &mut quads, *center, r, segs, [0.0; 4], *width, *color,
+                        );
+                    } else {
+                        for k in 0..segs {
+                            let a0 = (k as f32) * std::f32::consts::TAU / (segs as f32);
+                            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+                            let p0 = [center[0] + r * a0.cos(), center[1] + r * a0.sin()];
+                            let p1 = [center[0] + r * a1.cos(), center[1] + r * a1.sin()];
                             push_2d_line(&mut lines, p0, p1, *color);
                         }
                     }
@@ -626,13 +662,8 @@ pub(crate) fn build_overlay_2d_geometry_scaled_with_overrides(
                         ThemeMode::Dark => [0.85_f32, 0.88, 0.92, 0.95],
                         ThemeMode::Light => [0.20_f32, 0.25, 0.33, 0.95],
                     };
-                    push_2d_rect_quad(
-                        &mut quads,
-                        origin[0] - hub_r,
-                        origin[1] - hub_r,
-                        origin[0] + hub_r,
-                        origin[1] + hub_r,
-                        center_col,
+                    push_2d_ngon_disc_and_ring(
+                        &mut quads, *origin, hub_r, 16, center_col, 0.0, [0.0; 4],
                     );
                     let font_px = crate::bitmap_font::legacy_scale_to_font_px(scale);
                     for (tip, col, lbl) in [
@@ -1267,6 +1298,55 @@ fn push_2d_quad_outline(
     push_2d_stroke_quad(quads, [x1, y0], [x1, y1], width_px, color);
     push_2d_stroke_quad(quads, [x1, y1], [x0, y1], width_px, color);
     push_2d_stroke_quad(quads, [x0, y1], [x0, y0], width_px, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_2d_styled_segment(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    lines: &mut Vec<GpuOverlayVertex2d>,
+    a: [f32; 2],
+    b: [f32; 2],
+    color: [f32; 4],
+    width: f32,
+    dashed: bool,
+    dash_offset_px: f32,
+) -> f32 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 1e-4 {
+        return 0.0;
+    }
+    let stroke_w = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        1.0
+    };
+    if !dashed && stroke_w <= 1.0 {
+        push_2d_line(lines, a, b, color);
+        return len;
+    }
+    if !dashed || len > 32_768.0 {
+        push_2d_stroke_quad(quads, a, b, stroke_w, color);
+        return len;
+    }
+    const DASH_ON_PX: f32 = 4.0;
+    const DASH_PERIOD_PX: f32 = 8.0;
+    let ux = dx / len;
+    let uy = dy / len;
+    let phase = dash_offset_px.rem_euclid(DASH_PERIOD_PX);
+    let mut cycle_start = -phase;
+    while cycle_start < len {
+        let on_start = cycle_start.max(0.0);
+        let on_end = (cycle_start + DASH_ON_PX).min(len);
+        if on_end - on_start > 1e-3 {
+            let p0 = [a[0] + ux * on_start, a[1] + uy * on_start];
+            let p1 = [a[0] + ux * on_end, a[1] + uy * on_end];
+            push_2d_stroke_quad(quads, p0, p1, stroke_w, color);
+        }
+        cycle_start += DASH_PERIOD_PX;
+    }
+    len
 }
 
 fn push_2d_line(lines: &mut Vec<GpuOverlayVertex2d>, a: [f32; 2], b: [f32; 2], color: [f32; 4]) {

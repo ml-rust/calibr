@@ -585,3 +585,146 @@ fn section_cap_cache_key_invariant_on_camera_and_invalidates_on_section_or_body_
     assert_ne!(key0, key_preview);
     Ok(())
 }
+
+#[test]
+fn section_cap_cache_key_invalidates_on_direct_vertex_scalars_updates() -> Result<(), ViewError> {
+    let mut model = BrepModel::new();
+    let solid = model.make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0])?;
+    let mut scene = CadScene::new();
+    scene.add_solid(
+        BodyId(1),
+        "Block",
+        &model,
+        solid,
+        TessellationLod::Drag,
+        DisplayMaterial::aluminum(),
+    )?;
+    scene
+        .section
+        .planes
+        .push(SectionPlane::new([0.0, 0.0, 10.0], [0.0, 0.0, 1.0])?);
+
+    let vcount = scene
+        .bodies
+        .get(&BodyId(1))
+        .ok_or(ViewError::EmptyScene)?
+        .mesh
+        .welded_positions
+        .len();
+    assert!(vcount >= 3);
+
+    if let Some(body) = scene.bodies.get_mut(&BodyId(1)) {
+        body.vertex_scalars = Some(vec![1.0_f32; vcount]);
+    }
+    let key_base = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Dark);
+
+    // Mutate first scalar directly without bumping geometry_revision.
+    if let Some(scalars) = scene
+        .bodies
+        .get_mut(&BodyId(1))
+        .and_then(|b| b.vertex_scalars.as_mut())
+    {
+        scalars[0] = 25.0;
+    }
+    let key_first = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Dark);
+    assert_ne!(key_base, key_first);
+
+    // Mutate midpoint scalar directly.
+    if let Some(scalars) = scene
+        .bodies
+        .get_mut(&BodyId(1))
+        .and_then(|b| b.vertex_scalars.as_mut())
+    {
+        scalars[0] = 1.0;
+        scalars[vcount / 2] = 50.0;
+    }
+    let key_mid = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Dark);
+    assert_ne!(key_base, key_mid);
+
+    // Mutate last scalar directly.
+    if let Some(scalars) = scene
+        .bodies
+        .get_mut(&BodyId(1))
+        .and_then(|b| b.vertex_scalars.as_mut())
+    {
+        scalars[vcount / 2] = 1.0;
+        scalars[vcount - 1] = 100.0;
+    }
+    let key_last = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Dark);
+    assert_ne!(key_base, key_last);
+
+    if let Some(body) = scene.bodies.get_mut(&BodyId(1)) {
+        body.vertex_scalars = None;
+    }
+    let key_none = SectionCapCacheKey::from_scene(&scene, None, [0.0; 3], ThemeMode::Dark);
+    assert_ne!(key_base, key_none);
+    Ok(())
+}
+
+#[test]
+fn gpu_thick_and_dashed_2d_overlay_tessellation_emits_quad_geometry() {
+    use super::super::types::build_overlay_2d_geometry_scaled;
+    use crate::overlay::{OverlayPrimitive, OverlayScene};
+
+    assert!((sanitize_dpi_scale(10.0) - 4.0).abs() < 1e-6);
+    assert!((sanitize_dpi_scale(0.1) - 0.5).abs() < 1e-6);
+
+    let mut scene = CadScene::new();
+    scene.show_triad = false;
+    scene.show_viewcube = false;
+
+    let mut thin_ov = OverlayScene::new();
+    thin_ov.push(OverlayPrimitive::Line {
+        start: [10.0, 20.0],
+        end: [50.0, 20.0],
+        color: [1.0, 1.0, 1.0, 1.0],
+        width: 1.0,
+        dashed: false,
+    });
+    let (thin_quads, thin_lines) =
+        build_overlay_2d_geometry_scaled(&scene, Some(&thin_ov), 320, 240, ThemeMode::Dark, 1.0);
+    assert!(thin_quads.is_empty());
+    assert_eq!(thin_lines.len(), 2);
+
+    let mut thick_ov = OverlayScene::new();
+    thick_ov.push(OverlayPrimitive::Line {
+        start: [10.0, 20.0],
+        end: [50.0, 20.0],
+        color: [1.0, 0.5, 0.2, 1.0],
+        width: 2.5,
+        dashed: false,
+    });
+    let (thick_quads, thick_lines) =
+        build_overlay_2d_geometry_scaled(&scene, Some(&thick_ov), 320, 240, ThemeMode::Dark, 1.0);
+    assert_eq!(thick_quads.len(), 6);
+    assert!(thick_lines.is_empty());
+
+    let mut dashed_ov = OverlayScene::new();
+    dashed_ov.push(OverlayPrimitive::Line {
+        start: [10.0, 20.0],
+        end: [42.0, 20.0],
+        color: [0.4, 0.8, 1.0, 1.0],
+        width: 1.0,
+        dashed: true,
+    });
+    dashed_ov.push(OverlayPrimitive::Polyline {
+        points: vec![[60.0, 20.0], [90.0, 20.0], [90.0, 50.0]],
+        closed: true,
+        color: [0.4, 0.8, 1.0, 1.0],
+        width: 2.0,
+        dashed: true,
+    });
+    dashed_ov.push(OverlayPrimitive::Circle {
+        center: [160.0, 120.0],
+        radius: 18.0,
+        color: [0.9, 0.8, 0.2, 1.0],
+        width: 2.2,
+        filled: false,
+    });
+    let (quads, lines) =
+        build_overlay_2d_geometry_scaled(&scene, Some(&dashed_ov), 320, 240, ThemeMode::Dark, 1.0);
+    assert!(lines.is_empty());
+    assert_eq!(quads.len() % 3, 0);
+    // 4 dashes * 6 verts (Line) + Polyline dashes + 24*6 verts (Circle ring) > 168 vertices.
+    assert!(quads.len() > 168);
+}

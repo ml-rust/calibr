@@ -635,7 +635,21 @@ impl SectionCapCacheKey {
             hasher.mix(body.geometry_revision);
             hasher.mix(u64::from(body.visible));
             hasher.mix(u64::from(body.is_fastener));
-            hasher.mix(u64::from(body.vertex_scalars.is_some()));
+            if let Some(scalars) = body.vertex_scalars.as_ref() {
+                hasher.mix(1);
+                hasher.mix(scalars.len() as u64);
+                if let Some(&first) = scalars.first() {
+                    hasher.mix(u64::from(first.to_bits()));
+                }
+                if let Some(&mid) = scalars.get(scalars.len() / 2) {
+                    hasher.mix(u64::from(mid.to_bits()));
+                }
+                if let Some(&last) = scalars.last() {
+                    hasher.mix(u64::from(last.to_bits()));
+                }
+            } else {
+                hasher.mix(0);
+            }
             hasher.mix(body.mesh.welded_triangles.len() as u64);
             hasher.mix(body.mesh.welded_positions.len() as u64);
         });

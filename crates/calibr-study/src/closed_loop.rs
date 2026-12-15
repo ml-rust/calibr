@@ -5,11 +5,13 @@
 //! log-secant/bisection refinement to synthesize a minimal-mass valid [`CstPatch`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use calibr_ai::{FeaMetricSnapshot, OptimizeGoal, OptimizeIteration, OptimizeOutcome};
 use calibr_features::EvaluatorConfig;
 use calibr_model::{
-    ConfigId, CstDocument, CstPatch, Dimension, FeatureId, ParameterTable, PatchOp, Unit,
+    ConfigId, CstDocument, CstPatch, Dimension, Expr, FeatureId, ParameterTable, PatchOp, Unit,
     parse_unit, to_unit,
 };
 use calibr_sketch::Sketch2d;
@@ -34,6 +36,8 @@ pub struct ClosedLoopConfig<'a> {
     pub config_id: Option<ConfigId>,
     /// Linear static FP64 FEA solver, material, mesh, and BC configuration.
     pub fea_config: FeaEvalConfig<'a>,
+    /// Optional cooperative cancellation flag polled between iterations and forwarded to FEA solves.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Backing target modified by a [`DiscoveredDesignVar`].
@@ -102,8 +106,9 @@ impl DiscoveredDesignVar {
 ///
 /// Prioritizes explicit structural sizing names (`height`, `thickness`, `wall`,
 /// `rib_height`, `rib_thickness`, `width`, `radius`, `depth`) from `doc.params()`
-/// and falls back to unsuppressed `Extrude`/`Pad`/`Box` feature dimensions via
-/// [`PatchOp::UpdateFeatureParam`] when no sizing parameter exists in `doc.params()`.
+/// and falls back to unsuppressed `Extrude`/`Pad`/`Box` feature dimensions (resolving
+/// referenced `doc.params()` names before synthesizing a staging parameter) when no
+/// sizing parameter exists in `doc.params()`.
 ///
 /// # Errors
 ///
@@ -137,7 +142,7 @@ pub fn discover_design_variables(
     }
 
     if !target_params.is_empty() {
-        let mut selected = Vec::new();
+        let mut selected: Vec<DiscoveredDesignVar> = Vec::new();
         for requested in target_params {
             let req_trim = requested.trim();
             if req_trim.is_empty() {
@@ -147,19 +152,23 @@ pub fn discover_design_variables(
                 .iter()
                 .find(|(_, name, _, _)| name.eq_ignore_ascii_case(req_trim))
             {
-                if !selected
-                    .iter()
-                    .any(|v: &DiscoveredDesignVar| v.display_name == *name)
-                {
+                if !selected.iter().any(|v| v.eval_name == *name) {
                     selected.push(make_doc_param_var(name.clone(), *val, unit.clone()));
                 }
                 continue;
             }
-            if let Some(feat_var) =
-                discover_feature_fallback_vars(doc, table.as_ref(), Some(req_trim))
-                    .into_iter()
-                    .next()
-            {
+            if let Some(feat_var) = discover_feature_fallback_vars(
+                doc,
+                table.as_ref(),
+                &parsed_doc_params,
+                Some(req_trim),
+            )
+            .into_iter()
+            .find(|v| {
+                !selected
+                    .iter()
+                    .any(|existing| existing.eval_name == v.eval_name)
+            }) {
                 selected.push(feat_var);
             }
         }
@@ -173,9 +182,9 @@ pub fn discover_design_variables(
     }
 
     let mut ranked_doc_params: Vec<(u8, usize, String, f64, String)> = parsed_doc_params
-        .into_iter()
+        .iter()
         .filter_map(|(idx, name, val, unit)| {
-            sizing_param_priority(&name).map(|rank| (rank, idx, name, val, unit))
+            sizing_param_priority(name).map(|rank| (rank, *idx, name.clone(), *val, unit.clone()))
         })
         .collect();
     ranked_doc_params.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -187,7 +196,8 @@ pub fn discover_design_variables(
             .collect());
     }
 
-    let feature_vars = discover_feature_fallback_vars(doc, table.as_ref(), None);
+    let feature_vars =
+        discover_feature_fallback_vars(doc, table.as_ref(), &parsed_doc_params, None);
     if !feature_vars.is_empty() {
         return Ok(feature_vars);
     }
@@ -211,14 +221,44 @@ fn make_doc_param_var(name: String, val: f64, unit: String) -> DiscoveredDesignV
     }
 }
 
+fn resolve_referenced_doc_param(
+    cleaned_expr: &str,
+    parsed_doc_params: &[(usize, String, f64, String)],
+) -> Option<DiscoveredDesignVar> {
+    let expr = Expr::parse(cleaned_expr).ok()?;
+    let refs = expr.referenced_params();
+    if refs.is_empty() {
+        return None;
+    }
+    let mut matches: Vec<(u8, usize, &str, f64, &str)> = parsed_doc_params
+        .iter()
+        .filter(|(_, name, _, _)| refs.contains(name))
+        .map(|(idx, name, val, unit)| {
+            (
+                sizing_param_priority(name).unwrap_or(u8::MAX),
+                *idx,
+                name.as_str(),
+                *val,
+                unit.as_str(),
+            )
+        })
+        .collect();
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches
+        .into_iter()
+        .next()
+        .map(|(_, _, name, val, unit)| make_doc_param_var(name.to_owned(), val, unit.to_owned()))
+}
+
 fn discover_feature_fallback_vars(
     doc: &CstDocument,
     table: Option<&ParameterTable>,
+    parsed_doc_params: &[(usize, String, f64, String)],
     requested_key: Option<&str>,
 ) -> Vec<DiscoveredDesignVar> {
     let preferred_extrude_keys = ["distance", "depth", "thickness", "height"];
-    let preferred_box_keys = ["height", "thickness", "depth", "width"];
-    let mut out = Vec::new();
+    let preferred_box_keys = ["height", "thickness", "depth", "width", "dz", "dy", "dx"];
+    let mut out: Vec<DiscoveredDesignVar> = Vec::new();
     let mut seq = 0usize;
 
     for decl in doc.features() {
@@ -241,6 +281,15 @@ fn discover_feature_fallback_vars(
                 continue;
             };
             let cleaned = raw.trim().trim_matches('"');
+            if let Some(doc_var) = resolve_referenced_doc_param(cleaned, parsed_doc_params) {
+                if !out
+                    .iter()
+                    .any(|existing| existing.eval_name == doc_var.eval_name)
+                {
+                    out.push(doc_var);
+                }
+                break;
+            }
             let resolved = table
                 .and_then(|tbl| tbl.eval_expr(cleaned).ok())
                 .and_then(|qty| quantity_to_value_and_unit(qty, cleaned, doc.header().units))
@@ -288,9 +337,42 @@ fn unique_synthetic_param_name(doc: &CstDocument, seq: usize) -> String {
 }
 
 fn default_opt_bounds(v0: f64) -> (f64, f64) {
-    let lower = (0.5 * v0).max(1e-3);
-    let upper = (3.0 * v0).max(lower + 1e-3);
+    let lower = (0.5 * v0).max(v0 * 1e-4).max(1e-9);
+    let min_span = (v0 * 1e-4).max(1e-9);
+    let upper = (3.0 * v0).max(lower + min_span);
     (lower, upper)
+}
+
+fn var_step_eps(reference_v0: f64) -> f64 {
+    if reference_v0.abs() >= 1.0 {
+        1e-6
+    } else {
+        (reference_v0.abs() * 1e-6).max(1e-12)
+    }
+}
+
+fn check_cancel(flag: Option<&AtomicBool>, solver_flag: Option<&AtomicBool>) -> Result<(), String> {
+    if flag.is_some_and(|f| f.load(Ordering::Relaxed))
+        || solver_flag.is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        Err("optimization cancelled".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn update_best_feasible(
+    best: &mut Option<(BTreeMap<String, f64>, FeaMetricSnapshot)>,
+    assign: &BTreeMap<String, f64>,
+    metrics: FeaMetricSnapshot,
+) {
+    let should_replace = match best {
+        None => true,
+        Some((_, prev)) => metrics.mass_g < prev.mass_g,
+    };
+    if should_replace {
+        *best = Some((assign.clone(), metrics));
+    }
 }
 
 fn sizing_param_priority(name: &str) -> Option<u8> {
@@ -344,16 +426,24 @@ fn sizing_param_priority(name: &str) -> Option<u8> {
 /// # Errors
 ///
 /// Returns an error string when `goal` is invalid, no design variable can be found,
-/// baseline CAD/FEA evaluation fails, or patch validation fails.
+/// baseline CAD/FEA evaluation fails, optimization is cancelled, or patch validation fails.
 pub fn run_closed_loop_optimize(
     doc: &CstDocument,
     sketches: &BTreeMap<String, Sketch2d>,
     goal: &OptimizeGoal,
-    config: ClosedLoopConfig<'_>,
+    mut config: ClosedLoopConfig<'_>,
 ) -> Result<OptimizeOutcome, String> {
+    let cancel_flag = config.cancel.clone();
+    if let Some(ref flag) = cancel_flag {
+        config.fea_config.solver_config.cancel = Some(Arc::clone(flag));
+    }
+    let solver_cancel = config.fea_config.solver_config.cancel.clone();
+    check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+
     goal.validate()?;
     let vars = discover_design_variables(doc, &goal.target_params)?;
     let primary = &vars[0];
+    let primary_eps = var_step_eps(primary.initial);
     let max_iters = goal.clamped_iterations();
 
     let (working_doc, study_vars) = prepare_working_doc(doc, &vars)?;
@@ -362,7 +452,19 @@ pub fn run_closed_loop_optimize(
             .with_config_id(config.config_id)
             .with_fea(config.fea_config);
 
-    let baseline_metrics = evaluate_snapshot(&mut evaluator, &BTreeMap::new())?;
+    let mut current_assign: BTreeMap<String, f64> = vars
+        .iter()
+        .map(|v| (v.eval_name.clone(), v.initial))
+        .collect();
+
+    check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+    let baseline_metrics = match evaluate_snapshot(&mut evaluator, &current_assign) {
+        Ok(m) => m,
+        Err(e) => {
+            check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+            return Err(e);
+        }
+    };
     let baseline_check = goal.check(&baseline_metrics);
     let mut history = vec![OptimizeIteration {
         iteration: 0,
@@ -390,76 +492,121 @@ pub fn run_closed_loop_optimize(
 
     let mut evals_used = 0usize;
     let mut best_feasible_assign: Option<(BTreeMap<String, f64>, FeaMetricSnapshot)> = None;
-    let mut current_assign: BTreeMap<String, f64> = vars
-        .iter()
-        .map(|v| (v.eval_name.clone(), v.initial))
-        .collect();
 
     // Case 1: only mass constraint failed while stiffness/strength already satisfy goal -> shrink sizing.
     if baseline_check.fos_ok && baseline_check.disp_ok && !baseline_check.mass_ok {
         let mut x_feasible: Option<(f64, FeaMetricSnapshot)> = None;
-        let mut x_too_heavy = (primary.initial, baseline_metrics);
+        let mut x_too_weak: Option<f64> = None;
+        let mut x_too_heavy = primary.initial;
         let max_mass = goal.max_mass_g.unwrap_or(baseline_metrics.mass_g);
+        let has_structural_bound = goal.min_fos.is_some() || goal.max_disp_mm.is_some();
         let ratio = (max_mass / baseline_metrics.mass_g.max(1e-6)).clamp(0.5, 0.95);
         let mut trial = snap_design_val(
             safe_clamp(
                 primary.initial * ratio * 0.95,
                 primary.lower,
-                primary.initial * 0.98,
+                (primary.initial * 0.98).max(primary.lower),
             ),
             primary.initial,
         );
 
         while evals_used < max_iters {
+            check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+            if let Some(xw) = x_too_weak
+                && ((x_too_heavy - xw) / x_too_heavy.max(1e-9) <= BRACKET_REL_TOL
+                    || x_too_heavy <= xw + primary_eps)
+            {
+                break;
+            }
+            if let Some((xf, _)) = x_feasible
+                && trial >= xf - primary_eps
+                && trial >= x_too_heavy - primary_eps
+            {
+                break;
+            }
+
             evals_used += 1;
             current_assign.insert(primary.eval_name.clone(), trial);
-            if let Ok(m) = evaluate_snapshot(&mut evaluator, &current_assign) {
-                let chk = goal.check(&m);
-                history.push(OptimizeIteration {
-                    iteration: evals_used,
-                    param_name: primary.display_name.clone(),
-                    param_value: trial,
-                    metrics: m,
-                    feasible: chk.feasible,
-                });
-                if chk.feasible {
-                    x_feasible = Some((trial, m));
-                    best_feasible_assign = Some((current_assign.clone(), m));
-                    if m.mass_g >= max_mass * 0.90
-                        || (x_too_heavy.0 - trial).abs() / x_too_heavy.0.max(1e-9)
-                            <= BRACKET_REL_TOL
-                    {
-                        break;
+            let eval_res = evaluate_snapshot(&mut evaluator, &current_assign);
+            match eval_res {
+                Err(_) => {
+                    check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+                    x_too_weak = Some(x_too_weak.map_or(trial, |xw| xw.max(trial)));
+                }
+                Ok(m) => {
+                    let chk = goal.check(&m);
+                    history.push(OptimizeIteration {
+                        iteration: evals_used,
+                        param_name: primary.display_name.clone(),
+                        param_value: trial,
+                        metrics: m,
+                        feasible: chk.feasible,
+                    });
+                    if chk.feasible {
+                        update_best_feasible(&mut best_feasible_assign, &current_assign, m);
+                        if x_feasible.is_none_or(|(_, prev_m)| m.mass_g < prev_m.mass_g) {
+                            x_feasible = Some((trial, m));
+                        }
+                        let lo_bound = x_too_weak.unwrap_or(primary.lower);
+                        if (!has_structural_bound && m.mass_g >= max_mass * 0.90)
+                            || should_stop_bracket(goal, lo_bound, trial, &m)
+                        {
+                            break;
+                        }
+                    } else if !chk.fos_ok || !chk.disp_ok {
+                        x_too_weak = Some(x_too_weak.map_or(trial, |xw| xw.max(trial)));
+                        if !chk.mass_ok {
+                            break;
+                        }
+                    } else {
+                        x_too_heavy = x_too_heavy.min(trial);
                     }
-                } else if !chk.fos_ok || !chk.disp_ok {
-                    // Shrinking went too far; raise toward heavy boundary.
-                    let upper_x = x_feasible.as_ref().map_or(x_too_heavy.0, |(x, _)| *x);
-                    let next = snap_design_val(0.5 * (trial + upper_x), primary.initial);
-                    if (next - trial).abs() <= 1e-6 {
-                        break;
-                    }
-                    trial = next;
-                    continue;
-                } else {
-                    x_too_heavy = (trial, m);
                 }
             }
 
-            if let Some((xf, _)) = x_feasible {
-                let next = snap_design_val(0.5 * (xf + x_too_heavy.0), primary.initial);
-                if (x_too_heavy.0 - xf) / x_too_heavy.0.max(1e-9) <= BRACKET_REL_TOL
-                    || (next - trial).abs() <= 1e-6
+            if let Some(xw) = x_too_weak
+                && (x_too_heavy - xw) / x_too_heavy.max(1e-9) <= BRACKET_REL_TOL
+            {
+                break;
+            }
+
+            let next = if let Some((xf, _)) = x_feasible {
+                let lo_bound = x_too_weak.unwrap_or(primary.lower);
+                if xf <= lo_bound + primary_eps || (xf - lo_bound) / xf.max(1e-9) <= BRACKET_REL_TOL
                 {
                     break;
                 }
-                trial = next;
+                let mid = snap_design_val(0.5 * (lo_bound + xf), primary.initial);
+                clamp_case1_trial(mid, lo_bound, xf, primary_eps)
+            } else if let Some(xw) = x_too_weak {
+                let mid = snap_design_val(0.5 * (xw + x_too_heavy), primary.initial);
+                clamp_case1_trial(mid, xw, x_too_heavy, primary_eps)
             } else {
-                let next = snap_design_val((trial * 0.85).max(primary.lower), primary.initial);
-                if (next - trial).abs() <= 1e-6 {
-                    break;
+                let raw_step = if trial <= primary.lower + primary_eps {
+                    None
+                } else {
+                    Some(snap_design_val(
+                        (trial * 0.85).max(primary.lower),
+                        primary.initial,
+                    ))
+                };
+                match raw_step {
+                    None => None,
+                    Some(step) if step >= x_too_heavy - primary_eps => Some(snap_design_val(
+                        0.5 * (primary.lower + x_too_heavy),
+                        primary.initial,
+                    )),
+                    Some(step) => Some(step),
                 }
-                trial = next;
+            };
+
+            let Some(next_val) = next else {
+                break;
+            };
+            if (next_val - trial).abs() <= primary_eps {
+                break;
             }
+            trial = next_val;
         }
 
         return finalize_outcome(
@@ -475,31 +622,37 @@ pub fn run_closed_loop_optimize(
 
     // Case 2: strength (min_fos) and/or stiffness (max_disp_mm) violated -> increase primary sizing var.
     let mut hi_limit = primary.upper;
+    let mut hit_hard_cap = false;
     let mut x_lo = (primary.initial, baseline_metrics);
     let mut x_hi: Option<(f64, FeaMetricSnapshot)> = None;
     let mut prev_val = primary.initial;
-    let mut prev_metrics = baseline_metrics;
 
-    let first_mult = compute_warm_start_multiplier(goal, &prev_metrics);
+    let first_mult = compute_warm_start_multiplier(goal, &baseline_metrics);
     let mut trial = snap_design_val((prev_val * first_mult).min(hi_limit), primary.initial);
-    if trial <= primary.initial + 1e-6 {
+    if trial <= primary.initial + primary_eps {
         trial = snap_design_val((primary.initial * 1.15).min(hi_limit), primary.initial);
     }
 
     while evals_used < max_iters {
+        check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
         evals_used += 1;
         current_assign.insert(primary.eval_name.clone(), trial);
         let eval_res = evaluate_snapshot(&mut evaluator, &current_assign);
         match eval_res {
             Err(_) => {
-                // Non-fatal CAD regeneration or mesh error: bisect back toward last known feasible/valid point.
-                let fallback = x_lo.0;
-                let next = snap_design_val(0.5 * (fallback + trial), primary.initial);
-                if (next - trial).abs() <= 1e-6 {
+                check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+                // Non-fatal CAD regeneration or mesh error: lower cap and bisect back toward x_lo.
+                hit_hard_cap = true;
+                let new_hi = (trial * 0.99).max(x_lo.0);
+                hi_limit = hi_limit.min(new_hi);
+                if hi_limit <= x_lo.0 + primary_eps {
                     break;
                 }
-                hi_limit = trial;
-                trial = next;
+                let next = snap_design_val(0.5 * (x_lo.0 + hi_limit), primary.initial);
+                if (next - trial).abs() <= primary_eps || next <= x_lo.0 + primary_eps {
+                    break;
+                }
+                trial = next.min(hi_limit);
                 continue;
             }
             Ok(metrics) => {
@@ -514,54 +667,59 @@ pub fn run_closed_loop_optimize(
 
                 if chk.feasible {
                     x_hi = Some((trial, metrics));
-                    best_feasible_assign = Some((current_assign.clone(), metrics));
+                    hi_limit = hi_limit.min(trial);
+                    update_best_feasible(&mut best_feasible_assign, &current_assign, metrics);
                     if should_stop_bracket(goal, x_lo.0, trial, &metrics) {
                         break;
                     }
                     let next = choose_interior_trial(goal, x_lo, (trial, metrics), primary.initial);
-                    if (next - trial).abs() <= 1e-6 {
+                    if (next - trial).abs() <= primary_eps {
                         break;
                     }
                     trial = next;
-                } else if chk.fos_ok && chk.disp_ok && !chk.mass_ok {
+                } else if !chk.mass_ok {
                     // Overshot into mass violation: shrink upper limit toward x_lo.
-                    hi_limit = trial;
-                    let next = if let Some((xh, _)) = x_hi {
-                        snap_design_val(0.5 * (x_lo.0 + xh), primary.initial)
-                    } else {
-                        snap_design_val(0.5 * (x_lo.0 + trial), primary.initial)
-                    };
-                    if (next - trial).abs() <= 1e-6 {
+                    hit_hard_cap = true;
+                    let new_hi = (trial * 0.99).max(x_lo.0);
+                    hi_limit = hi_limit.min(new_hi);
+                    let upper_ref = x_hi
+                        .as_ref()
+                        .map_or(hi_limit, |(xh, _)| (*xh).min(hi_limit));
+                    let next = snap_design_val(0.5 * (x_lo.0 + upper_ref), primary.initial);
+                    if (next - trial).abs() <= primary_eps
+                        || next <= x_lo.0 + primary_eps
+                        || hi_limit <= x_lo.0 + primary_eps
+                    {
                         break;
                     }
-                    trial = next;
+                    trial = next.min(hi_limit);
                 } else {
                     if trial > x_lo.0 {
                         x_lo = (trial, metrics);
                     }
                     prev_val = trial;
-                    prev_metrics = metrics;
 
                     if let Some((xh, mh)) = x_hi {
                         if should_stop_bracket(goal, x_lo.0, xh, &mh) {
                             break;
                         }
                         let next = choose_interior_trial(goal, x_lo, (xh, mh), primary.initial);
-                        if (next - trial).abs() <= 1e-6 {
+                        if (next - trial).abs() <= primary_eps {
                             break;
                         }
                         trial = next;
-                    } else if trial >= hi_limit - 1e-6 {
+                    } else if trial >= hi_limit - primary_eps {
                         if vars.len() >= 2 {
-                            // Step 4: primary variable hit upper bound while secondary sizing variable exists.
+                            // Step 4: primary variable reached upper limit while secondary sizing variable exists.
                             break;
                         }
-                        // Single-variable fallback: if strictly improving and within budget, extend cap up to 5x.
+                        // Single-variable fallback: if strictly improving and uncapped, extend cap up to 5x.
                         let extended_cap = snap_design_val(
                             primary.initial * SOLE_VAR_EXTENSION_FACTOR,
                             primary.initial,
                         );
-                        if hi_limit < extended_cap - 1e-6
+                        if !hit_hard_cap
+                            && hi_limit < extended_cap - primary_eps
                             && metrics.min_fos > baseline_metrics.min_fos
                             && chk.mass_ok
                         {
@@ -569,7 +727,7 @@ pub fn run_closed_loop_optimize(
                             let step_mult = compute_warm_start_multiplier(goal, &metrics);
                             let next =
                                 snap_design_val((trial * step_mult).min(hi_limit), primary.initial);
-                            if next <= trial + 1e-6 {
+                            if next <= trial + primary_eps {
                                 break;
                             }
                             trial = next;
@@ -580,81 +738,175 @@ pub fn run_closed_loop_optimize(
                         let step_mult = compute_warm_start_multiplier(goal, &metrics);
                         let candidate =
                             snap_design_val((trial * step_mult).min(hi_limit), primary.initial);
-                        trial = if candidate <= prev_val + 1e-6 {
+                        let next = if candidate <= prev_val + primary_eps {
                             hi_limit
                         } else {
                             candidate
                         };
+                        if next <= trial + primary_eps {
+                            break;
+                        }
+                        trial = next;
                     }
                 }
             }
         }
     }
 
-    // Step 4: If still infeasible and secondary sizing variable exists, hold primary at upper and step secondary.
+    // Step 4: If still infeasible and secondary sizing variable exists, hold primary at `hi_limit` and step secondary.
     if best_feasible_assign.is_none() && vars.len() >= 2 && evals_used < max_iters {
         let secondary = &vars[1];
-        current_assign.insert(primary.eval_name.clone(), primary.upper);
-        let mut sec_lo = (secondary.initial, prev_metrics);
-        let mut sec_hi: Option<(f64, FeaMetricSnapshot)> = None;
-        let sec_mult = compute_secondary_multiplier(goal, &prev_metrics);
-        let mut sec_trial = snap_design_val(
-            (secondary.initial * sec_mult).min(secondary.upper),
-            secondary.initial,
-        );
+        let sec_eps = var_step_eps(secondary.initial);
+        check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+        current_assign.insert(primary.eval_name.clone(), hi_limit);
+        current_assign.insert(secondary.eval_name.clone(), secondary.initial);
 
-        while evals_used < max_iters {
+        let misses_before = evaluator.cache_misses();
+        let seed_res = evaluate_snapshot(&mut evaluator, &current_assign);
+        let misses_after = evaluator.cache_misses();
+        if seed_res.is_err() {
+            check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+        } else if misses_after > misses_before {
             evals_used += 1;
-            current_assign.insert(secondary.eval_name.clone(), sec_trial);
-            let Ok(metrics) = evaluate_snapshot(&mut evaluator, &current_assign) else {
-                break;
-            };
-            let chk = goal.check(&metrics);
-            history.push(OptimizeIteration {
-                iteration: evals_used,
-                param_name: secondary.display_name.clone(),
-                param_value: sec_trial,
-                metrics,
-                feasible: chk.feasible,
-            });
-            if chk.feasible {
-                sec_hi = Some((sec_trial, metrics));
-                best_feasible_assign = Some((current_assign.clone(), metrics));
-                if should_stop_bracket(goal, sec_lo.0, sec_trial, &metrics) {
-                    break;
-                }
-                let next =
-                    choose_interior_trial(goal, sec_lo, (sec_trial, metrics), secondary.initial);
-                if (next - sec_trial).abs() <= 1e-6 {
-                    break;
-                }
-                sec_trial = next;
-            } else {
-                if sec_trial > sec_lo.0 {
-                    sec_lo = (sec_trial, metrics);
-                }
-                if let Some((xh, mh)) = sec_hi {
-                    if should_stop_bracket(goal, sec_lo.0, xh, &mh) {
-                        break;
-                    }
-                    let next = choose_interior_trial(goal, sec_lo, (xh, mh), secondary.initial);
-                    if (next - sec_trial).abs() <= 1e-6 {
-                        break;
-                    }
-                    sec_trial = next;
-                } else if sec_trial >= secondary.upper - 1e-6 {
-                    break;
-                } else {
-                    let next_mult = compute_secondary_multiplier(goal, &metrics);
-                    let candidate = snap_design_val(
-                        (sec_trial * next_mult).min(secondary.upper),
+            if let Ok(seed_m) = seed_res {
+                let seed_chk = goal.check(&seed_m);
+                history.push(OptimizeIteration {
+                    iteration: evals_used,
+                    param_name: primary.display_name.clone(),
+                    param_value: hi_limit,
+                    metrics: seed_m,
+                    feasible: seed_chk.feasible,
+                });
+            }
+        }
+
+        if let Ok(seed_metrics) = seed_res {
+            let seed_chk = goal.check(&seed_metrics);
+            if seed_chk.feasible {
+                update_best_feasible(&mut best_feasible_assign, &current_assign, seed_metrics);
+            } else if seed_chk.mass_ok {
+                let mut sec_hi_limit = secondary.upper;
+                let mut sec_lo = (secondary.initial, seed_metrics);
+                let mut sec_hi: Option<(f64, FeaMetricSnapshot)> = None;
+                let sec_mult = compute_secondary_multiplier(goal, &seed_metrics);
+                let mut sec_trial = snap_design_val(
+                    (secondary.initial * sec_mult).min(sec_hi_limit),
+                    secondary.initial,
+                );
+                if sec_trial <= secondary.initial + sec_eps {
+                    sec_trial = snap_design_val(
+                        (secondary.initial * 1.15).min(sec_hi_limit),
                         secondary.initial,
                     );
-                    sec_trial = if candidate <= sec_trial + 1e-6 {
-                        secondary.upper
-                    } else {
-                        candidate
-                    };
+                }
+
+                while evals_used < max_iters && sec_trial > secondary.initial + sec_eps {
+                    check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+                    evals_used += 1;
+                    current_assign.insert(secondary.eval_name.clone(), sec_trial);
+                    let eval_res = evaluate_snapshot(&mut evaluator, &current_assign);
+                    match eval_res {
+                        Err(_) => {
+                            check_cancel(cancel_flag.as_deref(), solver_cancel.as_deref())?;
+                            let new_hi = (sec_trial * 0.99).max(sec_lo.0);
+                            sec_hi_limit = sec_hi_limit.min(new_hi);
+                            if sec_hi_limit <= sec_lo.0 + sec_eps {
+                                break;
+                            }
+                            let next =
+                                snap_design_val(0.5 * (sec_lo.0 + sec_hi_limit), secondary.initial);
+                            if (next - sec_trial).abs() <= sec_eps || next <= sec_lo.0 + sec_eps {
+                                break;
+                            }
+                            sec_trial = next.min(sec_hi_limit);
+                            continue;
+                        }
+                        Ok(metrics) => {
+                            let chk = goal.check(&metrics);
+                            history.push(OptimizeIteration {
+                                iteration: evals_used,
+                                param_name: secondary.display_name.clone(),
+                                param_value: sec_trial,
+                                metrics,
+                                feasible: chk.feasible,
+                            });
+                            if chk.feasible {
+                                sec_hi = Some((sec_trial, metrics));
+                                sec_hi_limit = sec_hi_limit.min(sec_trial);
+                                update_best_feasible(
+                                    &mut best_feasible_assign,
+                                    &current_assign,
+                                    metrics,
+                                );
+                                if should_stop_bracket(goal, sec_lo.0, sec_trial, &metrics) {
+                                    break;
+                                }
+                                let next = choose_interior_trial(
+                                    goal,
+                                    sec_lo,
+                                    (sec_trial, metrics),
+                                    secondary.initial,
+                                );
+                                if (next - sec_trial).abs() <= sec_eps {
+                                    break;
+                                }
+                                sec_trial = next;
+                            } else if !chk.mass_ok {
+                                let new_hi = (sec_trial * 0.99).max(sec_lo.0);
+                                sec_hi_limit = sec_hi_limit.min(new_hi);
+                                let upper_ref = sec_hi
+                                    .as_ref()
+                                    .map_or(sec_hi_limit, |(xh, _)| (*xh).min(sec_hi_limit));
+                                let next = snap_design_val(
+                                    0.5 * (sec_lo.0 + upper_ref),
+                                    secondary.initial,
+                                );
+                                if (next - sec_trial).abs() <= sec_eps
+                                    || next <= sec_lo.0 + sec_eps
+                                    || sec_hi_limit <= sec_lo.0 + sec_eps
+                                {
+                                    break;
+                                }
+                                sec_trial = next.min(sec_hi_limit);
+                            } else {
+                                if sec_trial > sec_lo.0 {
+                                    sec_lo = (sec_trial, metrics);
+                                }
+                                if let Some((xh, mh)) = sec_hi {
+                                    if should_stop_bracket(goal, sec_lo.0, xh, &mh) {
+                                        break;
+                                    }
+                                    let next = choose_interior_trial(
+                                        goal,
+                                        sec_lo,
+                                        (xh, mh),
+                                        secondary.initial,
+                                    );
+                                    if (next - sec_trial).abs() <= sec_eps {
+                                        break;
+                                    }
+                                    sec_trial = next;
+                                } else if sec_trial >= sec_hi_limit - sec_eps {
+                                    break;
+                                } else {
+                                    let next_mult = compute_secondary_multiplier(goal, &metrics);
+                                    let candidate = snap_design_val(
+                                        (sec_trial * next_mult).min(sec_hi_limit),
+                                        secondary.initial,
+                                    );
+                                    let next = if candidate <= sec_trial + sec_eps {
+                                        sec_hi_limit
+                                    } else {
+                                        candidate
+                                    };
+                                    if next <= sec_trial + sec_eps {
+                                        break;
+                                    }
+                                    sec_trial = next;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -669,6 +921,18 @@ pub fn run_closed_loop_optimize(
         history,
         best_feasible_assign,
     )
+}
+
+fn clamp_case1_trial(candidate: f64, lo: f64, hi: f64, eps: f64) -> Option<f64> {
+    if hi <= lo + eps {
+        return None;
+    }
+    if candidate > lo + eps && candidate < hi - eps {
+        Some(candidate)
+    } else {
+        let mid = 0.5 * (lo + hi);
+        (mid > lo + eps && mid < hi - eps).then_some(mid)
+    }
 }
 
 fn prepare_working_doc(
@@ -769,8 +1033,10 @@ fn choose_interior_trial(
 ) -> f64 {
     let (lo, m_lo) = x_lo;
     let (hi, m_hi) = x_hi;
-    if hi <= lo + 1e-9 || lo <= 0.0 {
-        return snap_design_val(0.5 * (lo + hi), reference_v0);
+    let eps = var_step_eps(reference_v0);
+    let mid_raw = 0.5 * (lo + hi);
+    if hi <= lo + eps || lo <= 0.0 {
+        return snap_design_val(mid_raw, reference_v0);
     }
 
     // Log-secant interpolation using target FOS or displacement when bracketed monotonically.
@@ -795,18 +1061,24 @@ fn choose_interior_trial(
         None
     };
 
+    let pad = ((hi - lo) * 0.05).min(1e-4).max(eps);
     let raw = match t_secant {
         Some(t) if t.is_finite() => {
             let clamped = t.clamp(0.20, 0.80);
             (lo.ln() + clamped * (hi.ln() - lo.ln())).exp()
         }
-        _ => 0.5 * (lo + hi),
+        _ => mid_raw,
     };
-    let snapped = snap_design_val(safe_clamp(raw, lo + 1e-4, hi - 1e-4), reference_v0);
-    if snapped > lo + 1e-6 && snapped < hi - 1e-6 {
+    let snapped = snap_design_val(safe_clamp(raw, lo + pad, hi - pad), reference_v0);
+    if snapped > lo + eps && snapped < hi - eps {
         snapped
     } else {
-        0.5 * (lo + hi)
+        let mid_snapped = snap_design_val(mid_raw, reference_v0);
+        if mid_snapped > lo + eps && mid_snapped < hi - eps {
+            mid_snapped
+        } else {
+            mid_raw
+        }
     }
 }
 
@@ -875,7 +1147,7 @@ fn finalize_outcome(
     let mut ops = Vec::new();
     for var in vars {
         if let Some(&val) = best_assign.get(&var.eval_name)
-            && (val - var.initial).abs() > 1e-6
+            && (val - var.initial).abs() > var_step_eps(var.initial)
         {
             ops.push(var.to_patch_op(val));
         }
@@ -919,7 +1191,15 @@ fn finalize_outcome(
 }
 
 fn snap_design_val(val: f64, reference_v0: f64) -> f64 {
-    let scale = if reference_v0.abs() < 1.0 { 1e4 } else { 1e3 };
+    let r = reference_v0.abs();
+    let scale = if r >= 1.0 {
+        1e3
+    } else if r >= 0.05 {
+        1e4
+    } else {
+        let exp = (-r.max(1e-12).log10().ceil() as i32) + 4;
+        10.0_f64.powi(exp).clamp(1e4, 1e12)
+    };
     let rounded = (val * scale).round() / scale;
     if rounded.is_finite() && rounded > 0.0 {
         rounded
@@ -929,7 +1209,14 @@ fn snap_design_val(val: f64, reference_v0: f64) -> f64 {
 }
 
 fn format_var_expr(value: f64, unit: &str) -> String {
-    let mut num = format!("{value:.4}");
+    let abs = value.abs();
+    let mut num = if abs == 0.0 || abs >= 0.05 {
+        format!("{value:.4}")
+    } else if abs >= 1e-4 {
+        format!("{value:.8}")
+    } else {
+        format!("{value:.12}")
+    };
     if num.contains('.') {
         while num.ends_with('0') {
             num.pop();
@@ -1079,6 +1366,7 @@ mod tests {
                 solver_config: StaticSolverConfig::default(),
                 build_bcs_and_loads: cantilever_steel_load_builder(),
             },
+            cancel: None,
         };
 
         let outcome = run_closed_loop_optimize(&doc, &sketches, &goal, cfg)?;
@@ -1154,6 +1442,7 @@ mod tests {
                 solver_config: StaticSolverConfig::default(),
                 build_bcs_and_loads: cantilever_steel_load_builder(),
             },
+            cancel: None,
         };
         let outcome = run_closed_loop_optimize(&doc, &sketches, &goal, cfg)?;
         assert!(outcome.converged);
@@ -1166,6 +1455,325 @@ mod tests {
             patch.ops.as_slice(),
             [PatchOp::UpdateFeatureParam { key, .. }] if key == "distance"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_cancellation_token_stops_early() -> Result<(), String> {
+        use std::sync::atomic::AtomicUsize;
+
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param length = 100 mm\n",
+            "param width = 10 mm\n",
+            "param height = 10 mm\n",
+            "body 1 \"Cantilever\"\n",
+            "feature 1 box \"Beam\" body=1 {\n",
+            "    dx = length\n",
+            "    dy = width\n",
+            "    dz = height\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src).map_err(|e| e.to_string())?;
+        let sketches = BTreeMap::new();
+        let goal = OptimizeGoal {
+            min_fos: Some(2.5),
+            max_disp_mm: None,
+            max_mass_g: None,
+            target_params: vec!["height".to_owned()],
+            max_iterations: 10,
+        };
+
+        // 1. Pre-cancelled token aborts before baseline evaluation.
+        let pre_cancel = Arc::new(AtomicBool::new(true));
+        let pre_eval_count = Arc::new(AtomicUsize::new(0));
+        let pre_eval_count_ref = Arc::clone(&pre_eval_count);
+        let base_builder = cantilever_steel_load_builder();
+        let pre_cfg = ClosedLoopConfig {
+            eval_config: EvaluatorConfig {
+                density_kg_m3: 7_850.0,
+                ..EvaluatorConfig::default()
+            },
+            config_id: None,
+            fea_config: FeaEvalConfig {
+                material: IsotropicMaterial::steel(),
+                target_edge_mm: 5.0,
+                element_order: ElementOrder::Tet4,
+                yield_strength_mpa: 530.0,
+                solver_config: StaticSolverConfig::default(),
+                build_bcs_and_loads: Box::new(move |body, mesh| {
+                    pre_eval_count_ref.fetch_add(1, Ordering::Relaxed);
+                    base_builder(body, mesh)
+                }),
+            },
+            cancel: Some(pre_cancel),
+        };
+        let pre_err = run_closed_loop_optimize(&doc, &sketches, &goal, pre_cfg)
+            .err()
+            .ok_or_else(|| "expected pre-cancelled run to fail".to_owned())?;
+        assert!(
+            pre_err.to_ascii_lowercase().contains("cancel"),
+            "unexpected pre-cancel error: {pre_err}"
+        );
+        assert_eq!(pre_eval_count.load(Ordering::Relaxed), 0);
+
+        // 2. Cancelling after baseline stops before completing all iterations.
+        let mid_cancel = Arc::new(AtomicBool::new(false));
+        let mid_cancel_ref = Arc::clone(&mid_cancel);
+        let mid_eval_count = Arc::new(AtomicUsize::new(0));
+        let mid_eval_count_ref = Arc::clone(&mid_eval_count);
+        let mid_base_builder = cantilever_steel_load_builder();
+        let mid_cfg = ClosedLoopConfig {
+            eval_config: EvaluatorConfig {
+                density_kg_m3: 7_850.0,
+                ..EvaluatorConfig::default()
+            },
+            config_id: None,
+            fea_config: FeaEvalConfig {
+                material: IsotropicMaterial::steel(),
+                target_edge_mm: 5.0,
+                element_order: ElementOrder::Tet4,
+                yield_strength_mpa: 530.0,
+                solver_config: StaticSolverConfig::default(),
+                build_bcs_and_loads: Box::new(move |body, mesh| {
+                    let count = mid_eval_count_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count >= 2 {
+                        mid_cancel_ref.store(true, Ordering::Relaxed);
+                    }
+                    mid_base_builder(body, mesh)
+                }),
+            },
+            cancel: Some(mid_cancel),
+        };
+        let mid_err = run_closed_loop_optimize(&doc, &sketches, &goal, mid_cfg)
+            .err()
+            .ok_or_else(|| "expected mid-run cancelled optimization to stop".to_owned())?;
+        assert!(
+            mid_err.to_ascii_lowercase().contains("cancel"),
+            "unexpected mid-cancel error: {mid_err}"
+        );
+        assert!(
+            mid_eval_count.load(Ordering::Relaxed) <= 2,
+            "expected early stop within 2 evals, ran {}",
+            mid_eval_count.load(Ordering::Relaxed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_case1_conflict_terminates_cleanly_and_solvable_retains_min_mass()
+    -> Result<(), String> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param length = 100 mm\n",
+            "param width = 10 mm\n",
+            "param height = 24 mm\n",
+            "body 1 \"Cantilever\"\n",
+            "feature 1 box \"Beam\" body=1 {\n",
+            "    dx = length\n",
+            "    dy = width\n",
+            "    dz = height\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src).map_err(|e| e.to_string())?;
+        let sketches = BTreeMap::new();
+
+        // At height=24mm (mass=188.4g), 800N tip load gives nominal bending stress 83.3 MPa (FOS >= 2.5).
+        // At mass <= 100g (height <= 12.74mm), nominal bending stress >= 295 MPa (FOS <= 1.8 < 2.5),
+        // making (min_fos=2.5, max_mass_g=100) cleanly conflicting within Case 1.
+        let make_800n_builder = || -> Box<crate::evaluator::FeaLoadBuilder<'static>> {
+            Box::new(|_body, mesh| {
+                let mut x_min = f64::INFINITY;
+                let mut x_max = f64::NEG_INFINITY;
+                for p in &mesh.nodes {
+                    x_min = x_min.min(p[0]);
+                    x_max = x_max.max(p[0]);
+                }
+                let tol = ((x_max - x_min) * 1e-3).max(1e-3);
+                let mut fixed_nodes = BTreeSet::new();
+                let mut load_nodes = Vec::new();
+                for (idx, p) in mesh.nodes.iter().enumerate() {
+                    if (p[0] - x_min).abs() <= tol {
+                        fixed_nodes.insert(idx);
+                    } else if (p[0] - x_max).abs() <= tol {
+                        load_nodes.push(idx);
+                    }
+                }
+                let bcs = vec![DirichletBc {
+                    nodes: fixed_nodes,
+                    fix_xyz: [true, true, true],
+                    prescribed_mm: [0.0, 0.0, 0.0],
+                }];
+                let per_node = -800.0 / (load_nodes.len().max(1) as f64);
+                let loads = load_nodes
+                    .into_iter()
+                    .map(|node| NodalLoad {
+                        node,
+                        force_n: [0.0, 0.0, per_node],
+                    })
+                    .collect();
+                Ok((bcs, loads, Vec::new()))
+            })
+        };
+
+        let conflict_goal = OptimizeGoal {
+            min_fos: Some(2.5),
+            max_disp_mm: None,
+            max_mass_g: Some(100.0),
+            target_params: vec!["height".to_owned()],
+            max_iterations: 12,
+        };
+        let conflict_cfg = ClosedLoopConfig {
+            eval_config: EvaluatorConfig {
+                density_kg_m3: 7_850.0,
+                ..EvaluatorConfig::default()
+            },
+            config_id: None,
+            fea_config: FeaEvalConfig {
+                material: IsotropicMaterial::steel(),
+                target_edge_mm: 7.0,
+                element_order: ElementOrder::Tet10Straight,
+                yield_strength_mpa: 530.0,
+                solver_config: StaticSolverConfig::default(),
+                build_bcs_and_loads: make_800n_builder(),
+            },
+            cancel: None,
+        };
+        let conflict_out = run_closed_loop_optimize(&doc, &sketches, &conflict_goal, conflict_cfg)?;
+        assert!(!conflict_out.converged);
+        assert!(conflict_out.patch.is_none());
+        assert!(conflict_out.before.min_fos >= 2.5);
+        assert!(conflict_out.before.mass_g > 100.0);
+        // Check no step moved backwards past previously established bounds.
+        let mut lo_seen = 0.0_f64;
+        let mut hi_seen = f64::INFINITY;
+        for it in &conflict_out.history {
+            assert!(
+                it.param_value >= lo_seen - 1e-6 && it.param_value <= hi_seen + 1e-6,
+                "oscillation detected at iter {}: val={} outside [{lo_seen}, {hi_seen}]",
+                it.iteration,
+                it.param_value
+            );
+            let chk = conflict_goal.check(&it.metrics);
+            if !chk.fos_ok || !chk.disp_ok {
+                lo_seen = lo_seen.max(it.param_value);
+            }
+            if !chk.mass_ok {
+                hi_seen = hi_seen.min(it.param_value);
+            }
+        }
+
+        // Solvable Case 1 retains the minimum-mass feasible candidate across all feasible points.
+        let solvable_goal = OptimizeGoal {
+            min_fos: Some(2.5),
+            max_disp_mm: None,
+            max_mass_g: Some(165.0),
+            target_params: vec!["height".to_owned()],
+            max_iterations: 12,
+        };
+        let solvable_cfg = ClosedLoopConfig {
+            eval_config: EvaluatorConfig {
+                density_kg_m3: 7_850.0,
+                ..EvaluatorConfig::default()
+            },
+            config_id: None,
+            fea_config: FeaEvalConfig {
+                material: IsotropicMaterial::steel(),
+                target_edge_mm: 7.0,
+                element_order: ElementOrder::Tet10Straight,
+                yield_strength_mpa: 530.0,
+                solver_config: StaticSolverConfig::default(),
+                build_bcs_and_loads: make_800n_builder(),
+            },
+            cancel: None,
+        };
+        let solvable_out = run_closed_loop_optimize(&doc, &sketches, &solvable_goal, solvable_cfg)?;
+        assert!(solvable_out.converged);
+        assert!(solvable_out.patch.is_some());
+        assert!(solvable_out.after.min_fos >= 2.5);
+        assert!(solvable_out.after.mass_g <= 165.0);
+        let min_feasible_mass = solvable_out
+            .history
+            .iter()
+            .filter(|it| it.feasible)
+            .map(|it| it.metrics.mass_g)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            solvable_out.after.mass_g <= min_feasible_mass + 1e-9,
+            "expected min-mass feasible ({min_feasible_mass}), got {}",
+            solvable_out.after.mass_g
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn discover_vars_handles_box_dz_referenced_params_and_meter_units() -> Result<(), String> {
+        let dz_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Beam\"\n",
+            "feature 1 box \"Beam\" body=1 {\n",
+            "    dx = 100 mm\n",
+            "    dy = 10 mm\n",
+            "    dz = 12 mm\n",
+            "}\n",
+        );
+        let dz_doc = CstDocument::parse(dz_src).map_err(|e| e.to_string())?;
+        let dz_vars = discover_design_variables(&dz_doc, &[])?;
+        assert_eq!(dz_vars.len(), 1);
+        assert!(matches!(
+            &dz_vars[0].kind,
+            DesignVariableKind::FeatureParam {
+                feature_id: FeatureId(1),
+                key,
+            } if key == "dz"
+        ));
+
+        let ref_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param beam_member = 12 mm\n",
+            "body 1 \"Beam\"\n",
+            "feature 1 box \"Beam\" body=1 {\n",
+            "    dx = 100 mm\n",
+            "    dy = 10 mm\n",
+            "    dz = beam_member\n",
+            "}\n",
+        );
+        let ref_doc = CstDocument::parse(ref_src).map_err(|e| e.to_string())?;
+        let ref_vars = discover_design_variables(&ref_doc, &[])?;
+        assert_eq!(ref_vars.len(), 1);
+        assert_eq!(
+            ref_vars[0].kind,
+            DesignVariableKind::DocParam {
+                name: "beam_member".to_owned()
+            }
+        );
+
+        let meter_src = concat!(
+            "calibr 1\n",
+            "units m\n",
+            "lifecycle in_work\n",
+            "param thickness = 0.0005 m\n",
+            "body 1 \"Shim\"\n",
+            "feature 1 box \"Shim\" body=1 {\n",
+            "    dx = 0.02 m\n",
+            "    dy = 0.01 m\n",
+            "    dz = thickness\n",
+            "}\n",
+        );
+        let meter_doc = CstDocument::parse(meter_src).map_err(|e| e.to_string())?;
+        let meter_vars = discover_design_variables(&meter_doc, &[])?;
+        assert_eq!(meter_vars.len(), 1);
+        assert!((meter_vars[0].initial - 0.0005).abs() < 1e-12);
+        assert!(meter_vars[0].lower < meter_vars[0].initial);
+        assert!(meter_vars[0].upper > meter_vars[0].initial);
         Ok(())
     }
 }

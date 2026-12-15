@@ -2318,3 +2318,30 @@ fn build_bcs_and_loads_for_candidate_excludes_tris_touching_fixed_nodes() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn apply_cst_patch_clears_stale_scalar_legend_after_live_fea() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
+
+    let _ = state.run_live_fea()?;
+    assert!(state.scene.scalar_legend.is_some());
+
+    let patch = crate::document::upsert_param_patch("width", "90 mm");
+    state.apply_cst_patch(patch, "Edit width")?;
+    assert!(
+        state.scene.scalar_legend.is_none(),
+        "geometry edit must clear stale FEA scalar_legend from viewport"
+    );
+    assert!(
+        state
+            .scene
+            .bodies
+            .values()
+            .all(|b| b.vertex_scalars.is_none()),
+        "re-evaluated grey geometry must not retain stale vertex_scalars"
+    );
+    Ok(())
+}

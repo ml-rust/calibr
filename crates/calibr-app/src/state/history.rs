@@ -95,6 +95,9 @@ impl StudioState {
         if !self.history.doc.features().is_empty() {
             let _ = self.evaluate_and_sync_scene()?;
         } else {
+            if had_ops {
+                self.scene.scalar_legend = None;
+            }
             self.bump_geometry_revision();
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -288,6 +291,7 @@ impl StudioState {
                         self.features.clear();
                         self.bodies.clear();
                         self.scene.bodies.clear();
+                        self.scene.scalar_legend = None;
                         self.last_eval = None;
                         self.last_eval_digest = None;
                     }
@@ -351,6 +355,7 @@ impl StudioState {
                         self.features.clear();
                         self.bodies.clear();
                         self.scene.bodies.clear();
+                        self.scene.scalar_legend = None;
                         self.last_eval = None;
                         self.last_eval_digest = None;
                     }

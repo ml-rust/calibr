@@ -107,6 +107,7 @@ impl StudioState {
         let prev_selected_feature = self.features.iter().find(|f| f.is_selected).map(|f| f.id);
 
         self.scene.bodies.clear();
+        self.scene.scalar_legend = None;
         self.exploded_offsets.clear();
         self.exploded_base_positions.clear();
         self.kinematic_base_meshes.clear();

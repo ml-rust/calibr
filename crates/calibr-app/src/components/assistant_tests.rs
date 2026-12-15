@@ -46,6 +46,10 @@ fn friendly_tool_label_maps_capabilities_and_workers_cleanly() {
         "Running strength check"
     );
     assert_eq!(
+        friendly_tool_label("calibr.sim.optimize"),
+        "Optimizing design"
+    );
+    assert_eq!(
         friendly_tool_label("calibr.drawing.generate"),
         "Generating 2D drawing"
     );
@@ -115,6 +119,7 @@ fn inline_review_snapshot_extracts_feature_diff_legend_and_conflict() -> Result<
         mass_delta_g: -1.13,
         dfm_delta: String::new(),
         sf_delta: String::new(),
+        fea_comparison: None,
         doc_revision: state.scene_revision,
         expected_doc_hash: expected_hash,
         revision_conflict: false,
@@ -151,6 +156,7 @@ fn inline_review_snapshot_extracts_feature_diff_legend_and_conflict() -> Result<
         mass_delta_g: 0.0,
         dfm_delta: String::new(),
         sf_delta: String::new(),
+        fea_comparison: None,
         doc_revision: state.scene_revision,
         expected_doc_hash: state.pending_patch_revision_key(),
         revision_conflict: false,
@@ -181,6 +187,7 @@ fn inline_review_snapshot_extracts_feature_diff_legend_and_conflict() -> Result<
         mass_delta_g: 0.0,
         dfm_delta: String::new(),
         sf_delta: String::new(),
+        fea_comparison: None,
         doc_revision: state.scene_revision,
         expected_doc_hash: state.pending_patch_revision_key(),
         revision_conflict: false,
@@ -239,6 +246,7 @@ fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(
         mass_delta_g: 0.0,
         dfm_delta: String::new(),
         sf_delta: String::new(),
+        fea_comparison: None,
         doc_revision: state.scene_revision,
         expected_doc_hash: String::new(),
         revision_conflict: false,
@@ -429,5 +437,58 @@ fn staged_ghost_body_leaves_mass_props_io_meshes_and_face_count_unchanged() -> R
     assert_eq!(compute_scene_mass_props(&state.scene), mass_before);
     assert_eq!(scene_to_io_meshes(&state.scene), meshes_before);
     assert_eq!(count_scene_faces(&state.scene), faces_before);
+    Ok(())
+}
+
+#[test]
+fn inline_review_snapshot_includes_before_after_fea_comparison() -> Result<(), AppError> {
+    use crate::state::CopilotFeaComparison;
+    use calibr::ai::FeaMetricSnapshot;
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let pending = CopilotPendingPatch {
+        title: "Optimize height".to_owned(),
+        summary: "Min FOS >= 2.50 met in 4 FEA eval(s)".to_owned(),
+        patch: upsert_param_patch("height", "24 mm"),
+        volume_delta_mm3: 1000.0,
+        mass_delta_g: 2.7,
+        dfm_delta: String::new(),
+        sf_delta: "Min FOS 1.20 -> 2.65".to_owned(),
+        fea_comparison: Some(CopilotFeaComparison {
+            before: FeaMetricSnapshot {
+                min_fos: 1.20,
+                peak_vm_mpa: 230.0,
+                max_disp_mm: 0.450,
+                mass_g: 27.0,
+                volume_mm3: 10_000.0,
+            },
+            after: FeaMetricSnapshot {
+                min_fos: 2.65,
+                peak_vm_mpa: 104.2,
+                max_disp_mm: 0.120,
+                mass_g: 64.8,
+                volume_mm3: 24_000.0,
+            },
+            iterations: 4,
+            converged: true,
+            goal_summary: "Min FOS >= 2.50".to_owned(),
+        }),
+        doc_revision: state.scene_revision,
+        expected_doc_hash: state.pending_patch_revision_key(),
+        revision_conflict: false,
+    };
+
+    let snap = build_inline_review_snapshot(&state, &pending);
+    let fea_cmp = snap
+        .fea_comparison
+        .ok_or_else(|| AppError::Render("expected inline fea_comparison".to_owned()))?;
+    assert_eq!(fea_cmp.status_label, "Min FOS >= 2.50 (4 evals)");
+    assert_eq!(fea_cmp.rows.len(), 4);
+    assert_eq!(fea_cmp.rows[0].label, "Min FOS");
+    assert_eq!(fea_cmp.rows[0].transition, "1.20 → 2.65");
+    assert_eq!(fea_cmp.rows[1].label, "Peak VM");
+    assert_eq!(fea_cmp.rows[2].label, "Max Disp");
+    assert_eq!(fea_cmp.rows[3].label, "Mass");
     Ok(())
 }

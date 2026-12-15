@@ -1,5 +1,9 @@
 //! Domain and workbench [`StudioAction`] handlers on [`StudioState`].
 
+use calibr::ai::{
+    DEFAULT_OPTIMIZE_MAX_ITERATIONS, DEFAULT_OPTIMIZE_MIN_FOS, MAX_OPTIMIZE_ITERATIONS,
+    MIN_OPTIMIZE_ITERATIONS, OptimizeGoal,
+};
 use calibr::assembly::JointId;
 use calibr::draw::{export_sheet_dxf, export_sheet_pdfa2b, export_sheet_svg};
 use calibr::model::BodyId;
@@ -1473,5 +1477,56 @@ impl StudioState {
             )
         };
         Ok(out)
+    }
+
+    pub(super) fn action_assistant_optimize_design(
+        &mut self,
+        min_fos: Option<f64>,
+        max_disp_mm: Option<f64>,
+        max_mass_g: Option<f64>,
+        target_param: Option<&str>,
+        max_iters: Option<usize>,
+    ) -> Result<(String, Value), AppError> {
+        let resolved_min_fos = if min_fos.is_none() && max_disp_mm.is_none() && max_mass_g.is_none()
+        {
+            Some(DEFAULT_OPTIMIZE_MIN_FOS)
+        } else {
+            min_fos
+        };
+        let target_params: Vec<String> = target_param
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let goal = OptimizeGoal {
+            min_fos: resolved_min_fos,
+            max_disp_mm,
+            max_mass_g,
+            target_params,
+            max_iterations: max_iters
+                .unwrap_or(DEFAULT_OPTIMIZE_MAX_ITERATIONS)
+                .clamp(MIN_OPTIMIZE_ITERATIONS, MAX_OPTIMIZE_ITERATIONS),
+        };
+        let run = self
+            .copilot_run_design_optimize(goal)
+            .map_err(AppError::Render)?;
+        Ok((
+            run.message.clone(),
+            json!({
+                "converged": run.outcome.converged,
+                "already_satisfied": run.outcome.already_satisfied,
+                "iterations": run.outcome.iterations,
+                "target_param": run.outcome.target_param,
+                "param_before": run.outcome.param_before,
+                "param_after": run.outcome.param_after,
+                "param_unit": run.outcome.param_unit,
+                "before": run.outcome.before,
+                "after": run.outcome.after,
+                "patch_staged": run.patch_staged,
+                "has_pending_patch": self.copilot.pending_patch.is_some(),
+                "goal_summary": run.goal_summary,
+            }),
+        ))
     }
 }

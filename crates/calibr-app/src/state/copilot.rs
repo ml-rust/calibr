@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 use axp_proto::EnforcementTier;
 use cadr::brep::TessellationLod;
 use calibr::ai::{
-    BodyDiff, CadCommand, DiffStatus, ModelDiff, all_command_metadata, preview_patch_diff,
+    BodyDiff, CadCommand, DiffStatus, ModelDiff, OptimizeGoal, all_command_metadata,
+    parse_optimize_goal_from_prompt, preview_patch_diff,
 };
 use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::model::{BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
@@ -350,6 +351,7 @@ impl StudioState {
             mass_delta_g: diff.summary.mass_delta_kg * 1000.0,
             dfm_delta: dfm_delta.into(),
             sf_delta: sf_delta.into(),
+            fea_comparison: None,
             doc_revision: self.scene_revision,
             expected_doc_hash: revision_key,
             revision_conflict: false,
@@ -471,6 +473,7 @@ impl StudioState {
         self.copilot.prompt_input.clear();
 
         let lower = prompt.to_ascii_lowercase();
+        let mut already_logged = false;
         let reply = if lower.contains("drawing") || lower.contains("@drawing") {
             self.copilot_run_playbook(CopilotPlaybookKind::PreReleaseDrawingReview)?
         } else if lower.contains("sketch") || lower.contains("@sketch") || lower.contains("dof") {
@@ -486,7 +489,13 @@ impl StudioState {
             self.copilot_run_playbook(CopilotPlaybookKind::ToolingReview)?
         } else if lower.contains("dfm") || lower.contains("@dfm") {
             self.copilot_run_playbook(CopilotPlaybookKind::DfmCheckAndFix)?
+        } else if let Some(goal) = parse_optimize_goal_from_prompt(prompt) {
+            already_logged = true;
+            self.copilot_run_design_optimize(goal)
+                .map_err(AppError::Render)?
+                .message
         } else if lower.contains("fea") || lower.contains("@fea") || lower.contains("stress") {
+            already_logged = true;
             self.copilot_run_playbook(CopilotPlaybookKind::RunFeaAndReinforce)?
         } else if lower.contains("knit") || lower.contains("surface") {
             self.copilot_run_playbook(CopilotPlaybookKind::KnitSurfaceToSolid)?
@@ -522,13 +531,15 @@ impl StudioState {
             }
         };
 
-        self.copilot.messages.push(CopilotMessage {
-            is_user: false,
-            text: reply.clone(),
-            tool_traces: Vec::new(),
-            traces_expanded: false,
-            turn_elapsed_ms: None,
-        });
+        if !already_logged {
+            self.copilot.messages.push(CopilotMessage {
+                is_user: false,
+                text: reply.clone(),
+                tool_traces: Vec::new(),
+                traces_expanded: false,
+                turn_elapsed_ms: None,
+            });
+        }
         Ok(reply)
     }
 
@@ -788,33 +799,10 @@ impl StudioState {
                 )
             }
             CopilotPlaybookKind::RunFeaAndReinforce => {
-                let peak_mpa = self.run_live_fea()?;
-                let sf = (self.sim_setup.yield_mpa as f32 / peak_mpa.max(1e-3)).clamp(0.1, 99.9);
-                if let Some(p) = self
-                    .history
-                    .doc
-                    .params()
-                    .into_iter()
-                    .find(|p| p.name.eq_ignore_ascii_case("height"))
-                    && let Some(cur) = p
-                        .expr
-                        .split_whitespace()
-                        .next()
-                        .and_then(|t| t.parse::<f64>().ok())
-                {
-                    let reinforced = cur * 1.25;
-                    let patch = upsert_param_patch("height", format!("{reinforced:.2} mm"));
-                    let _ = self.copilot_stage_dry_run_patch(
-                        "Reinforce Height (+25%)",
-                        format!("Increase height {cur:.1} → {reinforced:.1} mm"),
-                        patch,
-                        "DFM PASS",
-                        format!("SF {sf:.2} → ~{:.2}", sf * 1.35),
-                    );
-                }
-                format!(
-                    "FEA & Reinforce: Peak VM {peak_mpa:.2} MPa (SF {sf:.2}). Dry-run patch staged."
-                )
+                let summary = self
+                    .copilot_run_design_optimize(OptimizeGoal::default())
+                    .map_err(AppError::Render)?;
+                return Ok(summary.message);
             }
             CopilotPlaybookKind::CleanScanStlToBrep => {
                 if self.mesh_bodies.is_empty() {
@@ -1022,6 +1010,7 @@ fn is_read_only_axp_tool(tool_name: &str) -> bool {
             | "calibr.assembly.interference"
             | "calibr.fs.list_files"
             | "calibr.sim.fea"
+            | "calibr.sim.optimize"
             | "calibr.sim.cfd"
             | "calibr.sim.mbd"
             | "calibr.cam.generate"

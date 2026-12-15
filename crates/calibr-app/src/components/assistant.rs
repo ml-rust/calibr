@@ -62,6 +62,7 @@ pub(crate) fn friendly_tool_label(tool: &str) -> &'static str {
         | "calibr.param.set" => "Updating 3D model",
         "calibr.material.assign" => "Assigning material",
         "calibr.sim.fea" | "calibr.sim.cfd" | "calibr.sim.mbd" => "Running strength check",
+        "calibr.sim.optimize" => "Optimizing design",
         "calibr.drawing.generate" => "Generating 2D drawing",
         "calibr.cam.generate" => "Generating CNC toolpath",
         "calibr.io.export" => "Exporting 3D files",
@@ -1026,6 +1027,22 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                                             "assistant-diff-value"
                                                         },
                                                         "{row.value}"
+                                                    }
+                                                }
+                                            }
+                                            if let Some(ref fea_cmp) = review.fea_comparison {
+                                                div { class: "assistant-fea-comparison",
+                                                    div { class: "assistant-fea-header",
+                                                        span { class: "assistant-diff-label", "Before / After FEA" }
+                                                        span { class: "assistant-diff-delta", "{fea_cmp.status_label}" }
+                                                    }
+                                                    for (m_idx, frow) in fea_cmp.rows.iter().enumerate() {
+                                                        div {
+                                                            key: "fea-cmp-{m_idx}",
+                                                            class: "assistant-diff-row",
+                                                            span { class: "assistant-diff-label", "{frow.label}" }
+                                                            span { class: "assistant-diff-delta", "{frow.transition}" }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2126,10 +2143,23 @@ struct ReviewDiffRow {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct InlineFeaRow {
+    label: &'static str,
+    transition: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InlineFeaComparison {
+    status_label: String,
+    rows: Vec<InlineFeaRow>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct InlineReviewSnapshot {
     target_label: String,
     summary: String,
     rows: Vec<ReviewDiffRow>,
+    fea_comparison: Option<InlineFeaComparison>,
     geometry_legend: Option<String>,
     affected_outputs: String,
     revision_conflict: bool,
@@ -2660,12 +2690,46 @@ fn build_inline_review_snapshot(
         None
     };
 
+    let fea_comparison = pending.fea_comparison.as_ref().map(|cmp| {
+        let status_label = if cmp.converged {
+            format!("{} ({} evals)", cmp.goal_summary, cmp.iterations)
+        } else {
+            format!("Best of {} evals", cmp.iterations)
+        };
+        let rows = vec![
+            InlineFeaRow {
+                label: "Min FOS",
+                transition: format!("{:.2} → {:.2}", cmp.before.min_fos, cmp.after.min_fos),
+            },
+            InlineFeaRow {
+                label: "Peak VM",
+                transition: format!(
+                    "{:.1} → {:.1} MPa",
+                    cmp.before.peak_vm_mpa, cmp.after.peak_vm_mpa
+                ),
+            },
+            InlineFeaRow {
+                label: "Max Disp",
+                transition: format!(
+                    "{:.3} → {:.3} mm",
+                    cmp.before.max_disp_mm, cmp.after.max_disp_mm
+                ),
+            },
+            InlineFeaRow {
+                label: "Mass",
+                transition: format!("{:.1} → {:.1} g", cmp.before.mass_g, cmp.after.mass_g),
+            },
+        ];
+        InlineFeaComparison { status_label, rows }
+    });
+
     let affected_outputs = build_affected_outputs_summary(app, &pending.patch);
 
     InlineReviewSnapshot {
         target_label,
         summary,
         rows: acc.rows,
+        fea_comparison,
         geometry_legend,
         affected_outputs,
         revision_conflict,

@@ -62,15 +62,15 @@ pub use screenshots::{
 pub use session_recorder::{SessionRecordStats, SessionRecorder, SessionRecorderConfig};
 pub use state::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ConnectionStatus,
-    ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
-    CopilotTab, DesignTableModalState, DimHudState, DocumentTabSummary, DraftingCommand,
-    FeatureBuilderDragTarget, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
-    InspectorPanel, LayoutMetrics, MakerShapeKind, OnboardingTutorial, ParamRow, PointerButtonKind,
-    PointerDragState, PopupDragMode, PopupDragState, SidebarDragItem, SimBodyMaterial,
-    SimCollectorTarget, SimSetupState, SimStudyKind, SketchSessionState, StartHubSample,
-    StudioState, ToolTraceEntry, ViewportLiveData, ViewportLiveSlice, WorkspaceMode,
-    WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile, start_hub_samples,
-    start_hub_tutorials,
+    ContextMenuState, CopilotFeaComparison, CopilotMessage, CopilotPendingPatch,
+    CopilotPlaybookKind, CopilotState, CopilotTab, DesignTableModalState, DimHudState,
+    DocumentTabSummary, DraftingCommand, FeatureBuilderDragTarget, FeatureTreeRow, FilePromptMode,
+    FilePromptState, InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind,
+    OnboardingTutorial, OptimizeRunSummary, ParamRow, PointerButtonKind, PointerDragState,
+    PopupDragMode, PopupDragState, SidebarDragItem, SimBodyMaterial, SimCollectorTarget,
+    SimSetupState, SimStudyKind, SketchSessionState, StartHubSample, StudioState, ToolTraceEntry,
+    ViewportLiveData, ViewportLiveSlice, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    compute_layout, palette_items_for_profile, start_hub_samples, start_hub_tutorials,
 };
 pub use studio_renderer::{
     PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,

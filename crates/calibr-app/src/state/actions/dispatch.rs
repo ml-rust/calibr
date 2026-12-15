@@ -1920,6 +1920,19 @@ impl StudioState {
             StudioAction::MotionScrub { step } => self.action_motion_scrub(*step)?,
             StudioAction::MotionReset => self.action_motion_reset()?,
             StudioAction::MotionTogglePlay => self.action_motion_toggle_play()?,
+            StudioAction::AssistantOptimizeDesign {
+                min_fos,
+                max_disp_mm,
+                max_mass_g,
+                target_param,
+                max_iters,
+            } => self.action_assistant_optimize_design(
+                *min_fos,
+                *max_disp_mm,
+                *max_mass_g,
+                target_param.as_deref(),
+                *max_iters,
+            )?,
         };
 
         if !calibr_axp::is_tutorial_control_action(action)

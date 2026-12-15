@@ -7,6 +7,7 @@ mod assistant;
 mod compute;
 mod configs;
 mod copilot;
+mod copilot_optimize;
 mod copilot_types;
 mod core;
 mod document_io;
@@ -40,11 +41,12 @@ pub use compute::ComputeRevisionStamp;
 pub(crate) use compute::{PreparedLiveAction, execute_compute_job};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use copilot::shared_axp_tokio_rt;
+pub use copilot_optimize::OptimizeRunSummary;
 #[cfg(not(target_arch = "wasm32"))]
 pub use copilot_types::PersistentAssistantRuntime;
 pub use copilot_types::{
-    ConnectionStatus, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
-    CopilotTab, ToolTraceEntry, format_token_count,
+    ConnectionStatus, CopilotFeaComparison, CopilotMessage, CopilotPendingPatch,
+    CopilotPlaybookKind, CopilotState, CopilotTab, ToolTraceEntry, format_token_count,
 };
 pub(crate) use fea::collect_coplanar_extremal_faces;
 #[cfg(any(test, feature = "video-export"))]

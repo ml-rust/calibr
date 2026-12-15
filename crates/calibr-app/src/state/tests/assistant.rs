@@ -1,10 +1,12 @@
 //! Assistant (copilot) state tests.
 
+use calibr::model::CstDocument;
 use calibr::view::{ShadingMode, StandardView};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::CameraCommand;
+use calibr_axp::StudioAction;
 
-use crate::document::upsert_param_patch;
+use crate::document::{CommandHistory, DEFAULT_UNDO_CAPACITY, upsert_param_patch};
 use crate::error::AppError;
 use crate::settings::MIN_CONTEXT_WINDOW_TOKENS;
 use crate::state::{
@@ -410,5 +412,155 @@ fn apply_assistant_camera_command_applies_preset_before_focus_fit_bounds() -> Re
             expected_cam.target[k]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn assistant_optimize_cantilever_benchmark_discard_approve_and_undo() -> Result<(), AppError> {
+    let cantilever_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param length = 100 mm\n",
+        "param width = 10 mm\n",
+        "param height = 10 mm\n",
+        "body 1 \"Cantilever Bracket\"\n",
+        "feature 1 box \"Beam\" body=1 {\n",
+        "    dx = length\n",
+        "    dy = width\n",
+        "    dz = height\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(cantilever_src)?;
+    let mut state = StudioState::blank();
+    state.history = CommandHistory::new(doc, DEFAULT_UNDO_CAPACITY);
+    state.sync_params_from_history();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -2000.0]), Some("X-max"), None)?;
+
+    let baseline_doc_hash = state.history.doc.content_hash();
+    let baseline_doc_text = state.history.doc.to_text();
+    let baseline_scene_bodies = state.scene.bodies.clone();
+    let baseline_undo_len = state.history.undo_stack.undo_len();
+    let baseline_height_expr = state
+        .history
+        .doc
+        .params()
+        .into_iter()
+        .find(|p| p.name == "height")
+        .map(|p| p.expr.clone())
+        .ok_or_else(|| AppError::Render("missing baseline height param".to_owned()))?;
+
+    // 1. Run closed-loop design optimization -> must converge without mutating CST/scene.
+    let opt_res = state.dispatch_action(&StudioAction::AssistantOptimizeDesign {
+        min_fos: Some(2.5),
+        max_disp_mm: None,
+        max_mass_g: None,
+        target_param: Some("height".to_owned()),
+        max_iters: Some(10),
+    })?;
+    assert!(opt_res.ok);
+    assert_eq!(opt_res.data["converged"].as_bool(), Some(true));
+    let before_fos = opt_res.data["before"]["min_fos"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing before.min_fos".to_owned()))?;
+    let after_fos = opt_res.data["after"]["min_fos"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing after.min_fos".to_owned()))?;
+    let before_vm = opt_res.data["before"]["peak_vm_mpa"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing before.peak_vm_mpa".to_owned()))?;
+    let after_vm = opt_res.data["after"]["peak_vm_mpa"]
+        .as_f64()
+        .ok_or_else(|| AppError::Render("missing after.peak_vm_mpa".to_owned()))?;
+    assert!(
+        before_fos < 2.0,
+        "expected under-spec before.min_fos < 2.0, got {before_fos}"
+    );
+    assert!(
+        after_fos >= 2.5,
+        "expected converged after.min_fos >= 2.5, got {after_fos}"
+    );
+    assert!(
+        after_vm < before_vm,
+        "expected peak VM stress reduction: after={after_vm} vs before={before_vm}"
+    );
+
+    {
+        let pending =
+            state.copilot.pending_patch.as_ref().ok_or_else(|| {
+                AppError::Render("expected pending_patch to be staged".to_owned())
+            })?;
+        let cmp = pending.fea_comparison.as_ref().ok_or_else(|| {
+            AppError::Render("expected fea_comparison on pending_patch".to_owned())
+        })?;
+        assert!(cmp.converged);
+        assert!(cmp.before.min_fos < 2.0);
+        assert!(cmp.after.min_fos >= 2.5);
+        assert!(cmp.after.peak_vm_mpa < cmp.before.peak_vm_mpa);
+    }
+    assert!(!state.copilot.preview_ghost_bodies.is_empty());
+    assert_eq!(state.history.doc.content_hash(), baseline_doc_hash);
+    assert_eq!(state.scene.bodies, baseline_scene_bodies);
+
+    // 2. Discard clears staged preview and ghosts with zero CST or undo mutation.
+    let discard_res = state.dispatch_action(&StudioAction::AssistantDiscardPendingPatch)?;
+    assert!(discard_res.ok);
+    assert!(state.copilot.pending_patch.is_none());
+    assert!(state.copilot.preview_ghost_bodies.is_empty());
+    assert_eq!(state.history.doc.content_hash(), baseline_doc_hash);
+    assert_eq!(state.history.doc.to_text(), baseline_doc_text);
+    assert_eq!(state.history.undo_stack.undo_len(), baseline_undo_len);
+
+    // 3. Re-optimize and Approve -> commits 1 undoable step, updates height, and passes live FEA.
+    let opt_res2 = state.dispatch_action(&StudioAction::AssistantOptimizeDesign {
+        min_fos: Some(2.5),
+        max_disp_mm: None,
+        max_mass_g: None,
+        target_param: Some("height".to_owned()),
+        max_iters: Some(10),
+    })?;
+    assert_eq!(opt_res2.data["converged"].as_bool(), Some(true));
+    assert!(state.copilot.pending_patch.is_some());
+
+    let approve_res = state.dispatch_action(&StudioAction::AssistantApprovePendingPatch)?;
+    assert!(approve_res.ok);
+    assert_eq!(approve_res.data["applied"].as_bool(), Some(true));
+    assert!(state.copilot.pending_patch.is_none());
+    assert!(state.copilot.preview_ghost_bodies.is_empty());
+    assert_eq!(state.history.undo_stack.undo_len(), baseline_undo_len + 1);
+    let updated_height_expr = state
+        .history
+        .doc
+        .params()
+        .into_iter()
+        .find(|p| p.name == "height")
+        .map(|p| p.expr.clone())
+        .ok_or_else(|| AppError::Render("missing updated height param".to_owned()))?;
+    assert_ne!(updated_height_expr, baseline_height_expr);
+
+    let _live_peak_vm = state.run_live_fea()?;
+    let live_min_fos = state.sim_setup.min_fos.ok_or_else(|| {
+        AppError::Render("missing sim_setup.min_fos after run_live_fea".to_owned())
+    })?;
+    assert!(
+        live_min_fos >= 2.5,
+        "expected live FEA min_fos >= 2.5 after Approve, got {live_min_fos}"
+    );
+
+    // 4. Undo restores baseline height and CstDocument hash/text.
+    assert!(state.undo()?);
+    let restored_height_expr = state
+        .history
+        .doc
+        .params()
+        .into_iter()
+        .find(|p| p.name == "height")
+        .map(|p| p.expr.clone())
+        .ok_or_else(|| AppError::Render("missing restored height param".to_owned()))?;
+    assert_eq!(restored_height_expr, baseline_height_expr);
+    assert_eq!(state.history.doc.to_text(), baseline_doc_text);
+    assert_eq!(state.history.doc.content_hash(), baseline_doc_hash);
     Ok(())
 }

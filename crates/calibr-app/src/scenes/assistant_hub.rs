@@ -61,6 +61,7 @@ pub(super) fn shot_a18_dark_assistant_chat() -> Result<ShotSpec, AppError> {
         mass_delta_g: 17.34,
         dfm_delta: "0 warnings · min wall 4.0 mm".to_owned(),
         sf_delta: "SF 2.4 → 3.1 (+29%)".to_owned(),
+        fea_comparison: None,
         doc_revision: state.scene_revision,
         expected_doc_hash: state.history.doc.content_hash().to_hex(),
         revision_conflict: false,

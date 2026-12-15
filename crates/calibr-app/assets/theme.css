@@ -6693,6 +6693,23 @@
   flex-shrink: 0;
 }
 
+.assistant-fea-comparison {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.assistant-fea-header {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .assistant-affected-outputs {
   display: flex;
   flex-direction: column;

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 #[cfg(not(target_arch = "wasm32"))]
 use axp_proto::SessionId;
+use calibr::ai::FeaMetricSnapshot;
 use calibr::model::{BodyId, CstPatch};
 use calibr::view::SceneBody;
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +64,21 @@ pub struct CopilotMessage {
     pub turn_elapsed_ms: Option<u64>,
 }
 
+/// Before/after CAD + FP64 FEA metric comparison attached to a staged optimization review card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CopilotFeaComparison {
+    /// Baseline CAD + FP64 FEA snapshot before applying the proposed edit.
+    pub before: FeaMetricSnapshot,
+    /// Post-optimization CAD + FP64 FEA snapshot achieved by the proposed edit.
+    pub after: FeaMetricSnapshot,
+    /// Candidate evaluation iterations executed by the closed-loop optimizer.
+    pub iterations: usize,
+    /// Whether all active optimization constraints were satisfied.
+    pub converged: bool,
+    /// Concise summary of the enforced goal constraints (for example `"Min FOS >= 2.50"`).
+    pub goal_summary: String,
+}
+
 /// Staged `dry_run` CST patch previewed as a 3D ghost diff awaiting Approve or Discard.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CopilotPendingPatch {
@@ -80,6 +96,8 @@ pub struct CopilotPendingPatch {
     pub dfm_delta: String,
     /// Structural safety factor impact summary string.
     pub sf_delta: String,
+    /// Optional structured before/after FP64 FEA comparison rendered in the review card.
+    pub fea_comparison: Option<CopilotFeaComparison>,
     /// Document revision when this preview was staged.
     pub doc_revision: u64,
     /// Content hash hex of `CstDocument` when this preview was staged.

@@ -837,6 +837,8 @@ pub struct CadScene {
     pub overlays: Vec<OverlayLine3d>,
     /// Optional 3D shaded overlay triangle meshes (solid FEA glyphs and translucent face tints).
     pub overlay_meshes: Vec<OverlayMesh3d>,
+    /// Monotonic revision counter bumped when `overlay_meshes` changes to invalidate GPU caches.
+    pub overlay_revision: u64,
 }
 
 impl Default for CadScene {
@@ -873,7 +875,14 @@ impl CadScene {
             drawing_sheet: None,
             overlays: Vec::new(),
             overlay_meshes: Vec::new(),
+            overlay_revision: 0,
         }
+    }
+
+    /// Bumps [`Self::overlay_revision`] to signal GPU overlay mesh caches to re-upload.
+    #[inline]
+    pub fn mark_overlays_dirty(&mut self) {
+        self.overlay_revision = self.overlay_revision.wrapping_add(1);
     }
 
     /// Tessellates `solid_id` inside `model` at `lod` and inserts or replaces body `id`.

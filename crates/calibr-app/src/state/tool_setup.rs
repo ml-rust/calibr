@@ -957,6 +957,7 @@ impl StudioState {
         if matches!(self.inspector, InspectorPanel::ToolSetup(_)) {
             self.active_part_collector = None;
             self.inspector = InspectorPanel::Hidden;
+            self.text_input_focused = false;
         }
     }
 

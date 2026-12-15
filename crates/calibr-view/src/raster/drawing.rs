@@ -57,11 +57,7 @@ pub(super) fn render_drawing_sheet_frame(
     let dim_col = [0.118_f32, 0.251, 0.588, 0.96]; // #1E4096
     let subtle_col = [0.58_f32, 0.63, 0.70, 0.85];
 
-    let ui_scale = if w >= 1400.0 || h >= 1000.0 {
-        2.0_f32
-    } else {
-        1.0_f32
-    };
+    let ui_scale = config.effective_dpi_scale();
     let top_m = (24.0 * ui_scale).min(h * 0.12);
     let side_m = (24.0 * ui_scale).min(w * 0.12);
     let bot_m = ((16.0 + sheet.bottom_inset_px) * ui_scale).min(h * 0.25);
@@ -175,6 +171,7 @@ pub(super) fn render_drawing_sheet_frame(
             inner_w,
             inner_h,
             shared_scale,
+            ui_scale,
             ink,
             hidden_col,
             center_col,
@@ -183,11 +180,14 @@ pub(super) fn render_drawing_sheet_frame(
     }
 
     // Bottom-right ISO Title Block.
-    draw_iso_title_block(
+    let tb_h = draw_iso_title_block(
         &mut fb,
         &sheet.title_block,
         ix1,
         iy1,
+        inner_w,
+        inner_h,
+        ui_scale,
         ink,
         subtle_col,
         center_col,
@@ -204,7 +204,17 @@ pub(super) fn render_drawing_sheet_frame(
     }
 
     if let Some(ref bom) = sheet.bom_table {
-        draw_sheet_bom_table(&mut fb, bom, ix1, iy0, iy1 - 114.0, ink, subtle_col);
+        draw_sheet_bom_table(
+            &mut fb,
+            bom,
+            ix1,
+            iy0,
+            iy1 - tb_h - 10.0 * ui_scale,
+            inner_w,
+            ui_scale,
+            ink,
+            subtle_col,
+        );
     }
 
     fb.downsample(config.width, config.height)
@@ -219,6 +229,7 @@ fn render_drawing_view(
     inner_w: f32,
     inner_h: f32,
     shared_scale: f64,
+    ui_scale: f32,
     ink: [f32; 4],
     hidden_col: [f32; 4],
     center_col: [f32; 4],
@@ -262,7 +273,7 @@ fn render_drawing_view(
             za: None,
             zb: None,
             color: hatch_col,
-            width: 0.8,
+            width: 0.8 * ui_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -280,7 +291,7 @@ fn render_drawing_view(
             za: None,
             zb: None,
             color: hidden_col,
-            width: 1.0,
+            width: 1.0 * ui_scale,
             dashed: true,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -292,7 +303,7 @@ fn render_drawing_view(
     for &(a, b) in &view.center_segments {
         let pa = map_pt(a);
         let pb = map_pt(b);
-        draw_chain_line(fb, pa, pb, center_col, 0.95);
+        draw_chain_line(fb, pa, pb, center_col, 0.95 * ui_scale);
     }
 
     // 3. Solid visible outlines.
@@ -305,7 +316,7 @@ fn render_drawing_view(
             za: None,
             zb: None,
             color: ink,
-            width: 1.65,
+            width: 1.65 * ui_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -315,34 +326,35 @@ fn render_drawing_view(
 
     // 4. Crisp engineering dimensions (two-pass: lines first, then #FFFFFF knockouts + text).
     for dim in &view.dimensions {
-        draw_engineering_dim_lines(fb, dim, &map_pt, dim_col);
+        draw_engineering_dim_lines(fb, dim, &map_pt, ui_scale, dim_col);
     }
     for dim in &view.dimensions {
-        draw_engineering_dim_label(fb, dim, &map_pt, dim_col);
+        draw_engineering_dim_label(fb, dim, &map_pt, ui_scale, dim_col);
     }
 
     // 4b. Section cut markers, detail circles, GD&T frames, datum tags, and BOM balloons.
     for sec in &view.section_markers {
-        draw_section_marker(fb, sec, &map_pt, ink, center_col);
+        draw_section_marker(fb, sec, &map_pt, ui_scale, ink, center_col);
     }
     for det in &view.detail_markers {
-        draw_detail_marker(fb, det, &map_pt, scale, dim_col);
+        draw_detail_marker(fb, det, &map_pt, scale, ui_scale, dim_col);
     }
     for gdt in &view.gdt_frames {
-        draw_gdt_frame(fb, gdt, &map_pt, ink, dim_col);
+        draw_gdt_frame(fb, gdt, &map_pt, ui_scale, ink, dim_col);
     }
     for datum in &view.datum_tags {
-        draw_datum_tag(fb, datum, &map_pt, ink);
+        draw_datum_tag(fb, datum, &map_pt, ui_scale, ink);
     }
     for balloon in &view.balloons {
-        draw_bom_balloon(fb, balloon, &map_pt, ink, dim_col);
+        draw_bom_balloon(fb, balloon, &map_pt, ui_scale, ink, dim_col);
     }
 
     // 5. View label centered below the view geometry.
-    let lbl_scale = 1.2_f32;
-    let lbl_w = (view.label.chars().count() as f32) * 6.0 * lbl_scale;
+    let view_h = (vy1 - vy0).max(1.0);
+    let lbl_scale = (1.2_f32 * ui_scale).min((view_h * 0.08) / 7.0).max(0.75);
+    let lbl_w = bitmap_text_width(&view.label, lbl_scale);
     let geom_bot = cy_px + (0.5 * bh * scale) as f32;
-    let lbl_y = (geom_bot + 26.0).min(vy1 - 12.0);
+    let lbl_y = (geom_bot + 26.0 * ui_scale).min(vy1 - 12.0 * ui_scale);
     draw_bitmap_text(
         &view.label,
         [cx_px - 0.5 * lbl_w, lbl_y],
@@ -356,13 +368,14 @@ fn draw_engineering_dim_lines<F: Fn([f64; 2]) -> [f32; 2]>(
     fb: &mut FrameBuffer,
     dim: &DrawingDim2d,
     map_pt: &F,
+    ui_scale: f32,
     color: [f32; 4],
 ) {
     let ss = fb.ss;
     let pa = map_pt(dim.a_mm);
     let pb = map_pt(dim.b_mm);
     let pd = map_pt(dim.dim_pt_mm);
-    let txt_scale = 1.25_f32;
+    let txt_scale = 1.25_f32 * ui_scale;
     let txt_w = bitmap_text_width(&dim.label, txt_scale);
 
     if dim.is_leader {
@@ -373,22 +386,22 @@ fn draw_engineering_dim_lines<F: Fn([f64; 2]) -> [f32; 2]>(
             za: None,
             zb: None,
             color,
-            width: 1.0,
+            width: 1.0 * ui_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
             depth_mode: DepthTestMode::None,
         });
-        draw_arrowhead(fb, pa, dir, color);
+        draw_arrowhead(fb, pa, dir, color, ui_scale);
         let tail_dir = if pd[0] >= pa[0] { 1.0_f32 } else { -1.0_f32 };
-        let tail_end = [pd[0] + tail_dir * (txt_w + 8.0), pd[1]];
+        let tail_end = [pd[0] + tail_dir * (txt_w + 8.0 * ui_scale), pd[1]];
         fb.draw_aa_line(AaLineArgs {
             a: [pd[0] * ss, pd[1] * ss],
             b: [tail_end[0] * ss, tail_end[1] * ss],
             za: None,
             zb: None,
             color,
-            width: 1.0,
+            width: 1.0 * ui_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -404,15 +417,21 @@ fn draw_engineering_dim_lines<F: Fn([f64; 2]) -> [f32; 2]>(
     // Extension lines with small gap from object and overshoot past dim line.
     let sign = if offset >= 0.0 { 1.0_f32 } else { -1.0_f32 };
     for (p_obj, p_dim) in [(pa, da), (pb, db)] {
-        let ext_start = [p_obj[0] + nx * sign * 3.0, p_obj[1] + ny * sign * 3.0];
-        let ext_end = [p_dim[0] + nx * sign * 4.0, p_dim[1] + ny * sign * 4.0];
+        let ext_start = [
+            p_obj[0] + nx * sign * 3.0 * ui_scale,
+            p_obj[1] + ny * sign * 3.0 * ui_scale,
+        ];
+        let ext_end = [
+            p_dim[0] + nx * sign * 4.0 * ui_scale,
+            p_dim[1] + ny * sign * 4.0 * ui_scale,
+        ];
         fb.draw_aa_line(AaLineArgs {
             a: [ext_start[0] * ss, ext_start[1] * ss],
             b: [ext_end[0] * ss, ext_end[1] * ss],
             za: None,
             zb: None,
             color,
-            width: 0.85,
+            width: 0.85 * ui_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -427,40 +446,41 @@ fn draw_engineering_dim_lines<F: Fn([f64; 2]) -> [f32; 2]>(
         za: None,
         zb: None,
         color,
-        width: 1.0,
+        width: 1.0 * ui_scale,
         dashed: false,
         dash_offset_px: 0.0,
         depth_bias: 0.0,
         depth_mode: DepthTestMode::None,
     });
-    draw_arrowhead(fb, da, [-ux, -uy], color);
-    draw_arrowhead(fb, db, [ux, uy], color);
+    draw_arrowhead(fb, da, [-ux, -uy], color, ui_scale);
+    draw_arrowhead(fb, db, [ux, uy], color, ui_scale);
 }
 
 fn draw_engineering_dim_label<F: Fn([f64; 2]) -> [f32; 2]>(
     fb: &mut FrameBuffer,
     dim: &DrawingDim2d,
     map_pt: &F,
+    ui_scale: f32,
     color: [f32; 4],
 ) {
     let pa = map_pt(dim.a_mm);
     let pb = map_pt(dim.b_mm);
     let pd = map_pt(dim.dim_pt_mm);
-    let txt_scale = 1.25_f32;
+    let txt_scale = 1.25_f32 * ui_scale;
     let txt_w = bitmap_text_width(&dim.label, txt_scale);
     let txt_h = 7.0 * txt_scale;
-    let pad_x = 4.0_f32;
-    let pad_y = 3.0_f32;
+    let pad_x = 4.0_f32 * ui_scale;
+    let pad_y = 3.0_f32 * ui_scale;
 
     if dim.is_leader {
         let tail_dir = if pd[0] >= pa[0] { 1.0_f32 } else { -1.0_f32 };
-        let tail_end = [pd[0] + tail_dir * (txt_w + 8.0), pd[1]];
+        let tail_end = [pd[0] + tail_dir * (txt_w + 8.0 * ui_scale), pd[1]];
         let tx = if tail_dir > 0.0 {
-            pd[0] + 4.0
+            pd[0] + 4.0 * ui_scale
         } else {
-            tail_end[0] + 4.0
+            tail_end[0] + 4.0 * ui_scale
         };
-        let ty = pd[1] - 11.0;
+        let ty = pd[1] - 11.0 * ui_scale;
         fill_rect_px(
             fb,
             tx - pad_x,
@@ -511,27 +531,35 @@ fn linear_dim_endpoints(pa: [f32; 2], pb: [f32; 2], pd: [f32; 2]) -> Option<Line
     Some((da, db, ux, uy, nx, ny, offset))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_iso_title_block(
     fb: &mut FrameBuffer,
     tb: &crate::scene::DrawingTitleBlock,
     ix1: f32,
     iy1: f32,
+    inner_w: f32,
+    inner_h: f32,
+    ui_scale: f32,
     ink: [f32; 4],
     subtle_col: [f32; 4],
     center_col: [f32; 4],
-) {
+) -> f32 {
     let ss = fb.ss;
-    let tb_w = 376.0_f32;
-    let tb_h = 104.0_f32;
+    let s = ui_scale
+        .min((inner_w * 0.55) / 376.0)
+        .min((inner_h * 0.28) / 104.0)
+        .max(0.5);
+    let tb_w = 376.0_f32 * s;
+    let tb_h = 104.0_f32 * s;
     let x0 = ix1 - tb_w;
     let y0 = iy1 - tb_h;
 
     fill_rect_px(fb, x0, y0, ix1, iy1, [0.985, 0.988, 0.992, 1.0]);
-    stroke_rect_px(fb, x0, y0, ix1, iy1, ink, 1.6);
+    stroke_rect_px(fb, x0, y0, ix1, iy1, ink, 1.6 * s);
 
     // Horizontal dividers (row 1: title 38px, row 2: material + scale 33px, row 3: units/rev/sheet/symbol 33px).
-    let r1 = y0 + 38.0;
-    let r2 = y0 + 71.0;
+    let r1 = y0 + 38.0 * s;
+    let r2 = y0 + 71.0 * s;
     for ry in [r1, r2] {
         fb.draw_aa_line(AaLineArgs {
             a: [x0 * ss, ry * ss],
@@ -539,7 +567,7 @@ fn draw_iso_title_block(
             za: None,
             zb: None,
             color: ink,
-            width: 1.0,
+            width: 1.0 * s,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -548,16 +576,16 @@ fn draw_iso_title_block(
     }
 
     // Vertical dividers.
-    let v_sym = x0 + 86.0;
-    let v_mid = x0 + 236.0;
-    let v_rev = x0 + 304.0;
+    let v_sym = x0 + 86.0 * s;
+    let v_mid = x0 + 236.0 * s;
+    let v_rev = x0 + 304.0 * s;
     fb.draw_aa_line(AaLineArgs {
         a: [v_sym * ss, r1 * ss],
         b: [v_sym * ss, iy1 * ss],
         za: None,
         zb: None,
         color: ink,
-        width: 1.0,
+        width: 1.0 * s,
         dashed: false,
         dash_offset_px: 0.0,
         depth_bias: 0.0,
@@ -569,7 +597,7 @@ fn draw_iso_title_block(
         za: None,
         zb: None,
         color: ink,
-        width: 1.0,
+        width: 1.0 * s,
         dashed: false,
         dash_offset_px: 0.0,
         depth_bias: 0.0,
@@ -581,7 +609,7 @@ fn draw_iso_title_block(
         za: None,
         zb: None,
         color: ink,
-        width: 1.0,
+        width: 1.0 * s,
         dashed: false,
         dash_offset_px: 0.0,
         depth_bias: 0.0,
@@ -589,24 +617,42 @@ fn draw_iso_title_block(
     });
 
     // Row 1: Title.
-    draw_bitmap_text("TITLE", [x0 + 8.0, y0 + 5.0], subtle_col, 1.0, fb);
-    draw_bitmap_text(&tb.title, [x0 + 8.0, y0 + 17.0], ink, 1.75, fb);
+    draw_bitmap_text(
+        "TITLE",
+        [x0 + 8.0 * s, y0 + 5.0 * s],
+        subtle_col,
+        1.0 * s,
+        fb,
+    );
+    draw_bitmap_text(&tb.title, [x0 + 8.0 * s, y0 + 17.0 * s], ink, 1.75 * s, fb);
 
     // Left cell (rows 2-3): ISO Third-Angle or First-Angle Projection symbol.
-    let scy = r1 + 33.0;
+    let scy = r1 + 33.0 * s;
     if tb.third_angle {
-        let scx = x0 + 26.0;
-        draw_overlay_circle([scx, scy], 12.0, ink, 1.3, false, fb);
-        draw_overlay_circle([scx, scy], 6.0, ink, 1.3, false, fb);
-        draw_chain_line(fb, [scx - 16.0, scy], [x0 + 78.0, scy], center_col, 0.9);
-        draw_chain_line(fb, [scx, scy - 16.0], [scx, scy + 16.0], center_col, 0.9);
-        let tx0 = x0 + 48.0;
-        let tx1 = x0 + 74.0;
+        let scx = x0 + 26.0 * s;
+        draw_overlay_circle([scx, scy], 12.0 * s, ink, 1.3 * s, false, fb);
+        draw_overlay_circle([scx, scy], 6.0 * s, ink, 1.3 * s, false, fb);
+        draw_chain_line(
+            fb,
+            [scx - 16.0 * s, scy],
+            [x0 + 78.0 * s, scy],
+            center_col,
+            0.9 * s,
+        );
+        draw_chain_line(
+            fb,
+            [scx, scy - 16.0 * s],
+            [scx, scy + 16.0 * s],
+            center_col,
+            0.9 * s,
+        );
+        let tx0 = x0 + 48.0 * s;
+        let tx1 = x0 + 74.0 * s;
         let pts = [
-            [tx0, scy - 6.0],
-            [tx1, scy - 12.0],
-            [tx1, scy + 12.0],
-            [tx0, scy + 6.0],
+            [tx0, scy - 6.0 * s],
+            [tx1, scy - 12.0 * s],
+            [tx1, scy + 12.0 * s],
+            [tx0, scy + 6.0 * s],
         ];
         for i in 0..4 {
             let a = pts[i];
@@ -617,7 +663,7 @@ fn draw_iso_title_block(
                 za: None,
                 zb: None,
                 color: ink,
-                width: 1.3,
+                width: 1.3 * s,
                 dashed: false,
                 dash_offset_px: 0.0,
                 depth_bias: 0.0,
@@ -626,18 +672,30 @@ fn draw_iso_title_block(
         }
     } else {
         // First-Angle: cone frustum on left, concentric circles on right.
-        let scx = x0 + 60.0;
-        draw_overlay_circle([scx, scy], 12.0, ink, 1.3, false, fb);
-        draw_overlay_circle([scx, scy], 6.0, ink, 1.3, false, fb);
-        draw_chain_line(fb, [x0 + 8.0, scy], [scx + 16.0, scy], center_col, 0.9);
-        draw_chain_line(fb, [scx, scy - 16.0], [scx, scy + 16.0], center_col, 0.9);
-        let tx0 = x0 + 12.0;
-        let tx1 = x0 + 38.0;
+        let scx = x0 + 60.0 * s;
+        draw_overlay_circle([scx, scy], 12.0 * s, ink, 1.3 * s, false, fb);
+        draw_overlay_circle([scx, scy], 6.0 * s, ink, 1.3 * s, false, fb);
+        draw_chain_line(
+            fb,
+            [x0 + 8.0 * s, scy],
+            [scx + 16.0 * s, scy],
+            center_col,
+            0.9 * s,
+        );
+        draw_chain_line(
+            fb,
+            [scx, scy - 16.0 * s],
+            [scx, scy + 16.0 * s],
+            center_col,
+            0.9 * s,
+        );
+        let tx0 = x0 + 12.0 * s;
+        let tx1 = x0 + 38.0 * s;
         let pts = [
-            [tx0, scy - 12.0],
-            [tx1, scy - 6.0],
-            [tx1, scy + 6.0],
-            [tx0, scy + 12.0],
+            [tx0, scy - 12.0 * s],
+            [tx1, scy - 6.0 * s],
+            [tx1, scy + 6.0 * s],
+            [tx0, scy + 12.0 * s],
         ];
         for i in 0..4 {
             let a = pts[i];
@@ -648,7 +706,7 @@ fn draw_iso_title_block(
                 za: None,
                 zb: None,
                 color: ink,
-                width: 1.3,
+                width: 1.3 * s,
                 dashed: false,
                 dash_offset_px: 0.0,
                 depth_bias: 0.0,
@@ -658,57 +716,119 @@ fn draw_iso_title_block(
     }
 
     // Row 2: Material + Scale.
-    draw_bitmap_text("MATERIAL", [v_sym + 8.0, r1 + 4.0], subtle_col, 0.95, fb);
-    draw_bitmap_text(&tb.material, [v_sym + 8.0, r1 + 15.0], ink, 1.4, fb);
+    draw_bitmap_text(
+        "MATERIAL",
+        [v_sym + 8.0 * s, r1 + 4.0 * s],
+        subtle_col,
+        0.95 * s,
+        fb,
+    );
+    draw_bitmap_text(
+        &tb.material,
+        [v_sym + 8.0 * s, r1 + 15.0 * s],
+        ink,
+        1.4 * s,
+        fb,
+    );
 
-    draw_bitmap_text("SCALE", [v_mid + 8.0, r1 + 4.0], subtle_col, 0.95, fb);
-    draw_bitmap_text(&tb.scale, [v_mid + 8.0, r1 + 15.0], ink, 1.4, fb);
+    draw_bitmap_text(
+        "SCALE",
+        [v_mid + 8.0 * s, r1 + 4.0 * s],
+        subtle_col,
+        0.95 * s,
+        fb,
+    );
+    draw_bitmap_text(
+        &tb.scale,
+        [v_mid + 8.0 * s, r1 + 15.0 * s],
+        ink,
+        1.4 * s,
+        fb,
+    );
 
     // Row 3: Units, Rev, Sheet.
-    draw_bitmap_text("UNITS", [v_sym + 8.0, r2 + 4.0], subtle_col, 0.95, fb);
-    draw_bitmap_text(&tb.units, [v_sym + 8.0, r2 + 15.0], ink, 1.4, fb);
+    draw_bitmap_text(
+        "UNITS",
+        [v_sym + 8.0 * s, r2 + 4.0 * s],
+        subtle_col,
+        0.95 * s,
+        fb,
+    );
+    draw_bitmap_text(
+        &tb.units,
+        [v_sym + 8.0 * s, r2 + 15.0 * s],
+        ink,
+        1.4 * s,
+        fb,
+    );
 
-    draw_bitmap_text("REV", [v_mid + 8.0, r2 + 4.0], subtle_col, 0.95, fb);
-    draw_bitmap_text(&tb.rev, [v_mid + 8.0, r2 + 15.0], ink, 1.4, fb);
+    draw_bitmap_text(
+        "REV",
+        [v_mid + 8.0 * s, r2 + 4.0 * s],
+        subtle_col,
+        0.95 * s,
+        fb,
+    );
+    draw_bitmap_text(&tb.rev, [v_mid + 8.0 * s, r2 + 15.0 * s], ink, 1.4 * s, fb);
 
-    draw_bitmap_text("SHEET", [v_rev + 8.0, r2 + 4.0], subtle_col, 0.95, fb);
-    draw_bitmap_text(&tb.sheet, [v_rev + 8.0, r2 + 15.0], ink, 1.4, fb);
+    draw_bitmap_text(
+        "SHEET",
+        [v_rev + 8.0 * s, r2 + 4.0 * s],
+        subtle_col,
+        0.95 * s,
+        fb,
+    );
+    draw_bitmap_text(
+        &tb.sheet,
+        [v_rev + 8.0 * s, r2 + 15.0 * s],
+        ink,
+        1.4 * s,
+        fb,
+    );
+    tb_h
 }
 
 fn draw_section_marker<F: Fn([f64; 2]) -> [f32; 2]>(
     fb: &mut FrameBuffer,
     sec: &DrawingSectionMarker,
     map_pt: &F,
+    ui_scale: f32,
     ink: [f32; 4],
     center_col: [f32; 4],
 ) {
     let ss = fb.ss;
     let pa = map_pt(sec.a_mm);
     let pb = map_pt(sec.b_mm);
-    draw_chain_line(fb, pa, pb, center_col, 1.2);
+    draw_chain_line(fb, pa, pb, center_col, 1.2 * ui_scale);
     let vlen = sec.view_dir_2d[0].hypot(sec.view_dir_2d[1]).max(1e-6);
     let vx = (sec.view_dir_2d[0] / vlen) as f32;
     let vy = -(sec.view_dir_2d[1] / vlen) as f32;
     for end_pt in [pa, pb] {
-        let stem_end = [end_pt[0] + vx * 14.0, end_pt[1] + vy * 14.0];
+        let stem_end = [
+            end_pt[0] + vx * 14.0 * ui_scale,
+            end_pt[1] + vy * 14.0 * ui_scale,
+        ];
         fb.draw_aa_line(AaLineArgs {
             a: [end_pt[0] * ss, end_pt[1] * ss],
             b: [stem_end[0] * ss, stem_end[1] * ss],
             za: None,
             zb: None,
             color: ink,
-            width: 1.8,
+            width: 1.8 * ui_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
             depth_mode: DepthTestMode::None,
         });
-        draw_arrowhead(fb, end_pt, [-vx, -vy], ink);
+        draw_arrowhead(fb, end_pt, [-vx, -vy], ink, ui_scale);
         draw_bitmap_text(
             &sec.label,
-            [stem_end[0] + vx * 6.0 - 3.0, stem_end[1] + vy * 6.0 - 4.0],
+            [
+                stem_end[0] + vx * 6.0 * ui_scale - 3.0 * ui_scale,
+                stem_end[1] + vy * 6.0 * ui_scale - 4.0 * ui_scale,
+            ],
             ink,
-            1.25,
+            1.25 * ui_scale,
             fb,
         );
     }
@@ -719,11 +839,12 @@ fn draw_detail_marker<F: Fn([f64; 2]) -> [f32; 2]>(
     det: &DrawingDetailMarker,
     map_pt: &F,
     scale: f64,
+    ui_scale: f32,
     color: [f32; 4],
 ) {
     let ss = fb.ss;
     let center = map_pt(det.center_mm);
-    let r_px = ((det.radius_mm * scale) as f32).max(8.0);
+    let r_px = ((det.radius_mm * scale) as f32).max(8.0 * ui_scale);
     let segs = 36_usize;
     for i in (0..segs).step_by(2) {
         let a0 = (i as f32) * std::f32::consts::TAU / (segs as f32);
@@ -736,7 +857,7 @@ fn draw_detail_marker<F: Fn([f64; 2]) -> [f32; 2]>(
             za: None,
             zb: None,
             color,
-            width: 1.2,
+            width: 1.2 * ui_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -744,16 +865,17 @@ fn draw_detail_marker<F: Fn([f64; 2]) -> [f32; 2]>(
         });
     }
     let lbl_pos = [
-        center[0] + r_px * 0.72 + 4.0,
-        center[1] - r_px * 0.72 - 10.0,
+        center[0] + r_px * 0.72 + 4.0 * ui_scale,
+        center[1] - r_px * 0.72 - 10.0 * ui_scale,
     ];
-    draw_bitmap_text(&det.label, lbl_pos, color, 1.15, fb);
+    draw_bitmap_text(&det.label, lbl_pos, color, 1.15 * ui_scale, fb);
 }
 
 fn draw_gdt_frame<F: Fn([f64; 2]) -> [f32; 2]>(
     fb: &mut FrameBuffer,
     gdt: &DrawingGdtFrame,
     map_pt: &F,
+    ui_scale: f32,
     ink: [f32; 4],
     dim_col: [f32; 4],
 ) {
@@ -763,18 +885,19 @@ fn draw_gdt_frame<F: Fn([f64; 2]) -> [f32; 2]>(
     let ss = fb.ss;
     let pt = map_pt(gdt.target_mm);
     let pb = map_pt(gdt.box_mm);
-    let cell_h = 20.0_f32;
+    let txt_scale = 1.15 * ui_scale;
+    let cell_h = 20.0_f32 * ui_scale;
     let mut cell_widths: Vec<f32> = Vec::with_capacity(gdt.cells.len());
     let mut total_w = 0.0_f32;
     for cell in &gdt.cells {
-        let w = (bitmap_text_width(cell, 1.15) + 12.0).max(22.0);
+        let w = (bitmap_text_width(cell, txt_scale) + 12.0 * ui_scale).max(22.0 * ui_scale);
         cell_widths.push(w);
         total_w += w;
     }
     let x0 = pb[0];
     let y0 = pb[1];
     fill_rect_px(fb, x0, y0, x0 + total_w, y0 + cell_h, [1.0, 1.0, 1.0, 1.0]);
-    stroke_rect_px(fb, x0, y0, x0 + total_w, y0 + cell_h, ink, 1.2);
+    stroke_rect_px(fb, x0, y0, x0 + total_w, y0 + cell_h, ink, 1.2 * ui_scale);
     let mut cx = x0;
     for (idx, (cell, cw)) in gdt.cells.iter().zip(cell_widths.iter()).enumerate() {
         if idx > 0 {
@@ -784,15 +907,21 @@ fn draw_gdt_frame<F: Fn([f64; 2]) -> [f32; 2]>(
                 za: None,
                 zb: None,
                 color: ink,
-                width: 1.0,
+                width: 1.0 * ui_scale,
                 dashed: false,
                 dash_offset_px: 0.0,
                 depth_bias: 0.0,
                 depth_mode: DepthTestMode::None,
             });
         }
-        let tw = bitmap_text_width(cell, 1.15);
-        draw_bitmap_text(cell, [cx + 0.5 * (*cw - tw), y0 + 5.0], ink, 1.15, fb);
+        let tw = bitmap_text_width(cell, txt_scale);
+        draw_bitmap_text(
+            cell,
+            [cx + 0.5 * (*cw - tw), y0 + 5.0 * ui_scale],
+            ink,
+            txt_scale,
+            fb,
+        );
         cx += *cw;
     }
     let anchor_box = [x0, y0 + 0.5 * cell_h];
@@ -802,7 +931,7 @@ fn draw_gdt_frame<F: Fn([f64; 2]) -> [f32; 2]>(
         za: None,
         zb: None,
         color: dim_col,
-        width: 1.0,
+        width: 1.0 * ui_scale,
         dashed: false,
         dash_offset_px: 0.0,
         depth_bias: 0.0,
@@ -813,6 +942,7 @@ fn draw_gdt_frame<F: Fn([f64; 2]) -> [f32; 2]>(
         pt,
         [pt[0] - anchor_box[0], pt[1] - anchor_box[1]],
         dim_col,
+        ui_scale,
     );
 }
 
@@ -820,6 +950,7 @@ fn draw_datum_tag<F: Fn([f64; 2]) -> [f32; 2]>(
     fb: &mut FrameBuffer,
     datum: &DrawingDatumTag,
     map_pt: &F,
+    ui_scale: f32,
     ink: [f32; 4],
 ) {
     let ss = fb.ss;
@@ -832,8 +963,8 @@ fn draw_datum_tag<F: Fn([f64; 2]) -> [f32; 2]>(
     let uy = dy / len;
     let px = -uy;
     let py = ux;
-    let tri_h = 8.0_f32;
-    let half_base = 5.0_f32;
+    let tri_h = 8.0_f32 * ui_scale;
+    let half_base = 5.0_f32 * ui_scale;
     let tip = [pa[0] + ux * tri_h, pa[1] + uy * tri_h];
     let b1 = [pa[0] + px * half_base, pa[1] + py * half_base];
     let b2 = [pa[0] - px * half_base, pa[1] - py * half_base];
@@ -844,58 +975,76 @@ fn draw_datum_tag<F: Fn([f64; 2]) -> [f32; 2]>(
         za: None,
         zb: None,
         color: ink,
-        width: 1.1,
+        width: 1.1 * ui_scale,
         dashed: false,
         dash_offset_px: 0.0,
         depth_bias: 0.0,
         depth_mode: DepthTestMode::None,
     });
-    let side = 20.0_f32;
+    let side = 20.0_f32 * ui_scale;
     let bx0 = pb[0] - 0.5 * side;
     let by0 = pb[1] - 0.5 * side;
     fill_rect_px(fb, bx0, by0, bx0 + side, by0 + side, [1.0, 1.0, 1.0, 1.0]);
-    stroke_rect_px(fb, bx0, by0, bx0 + side, by0 + side, ink, 1.2);
-    let tw = bitmap_text_width(&datum.letter, 1.2);
-    draw_bitmap_text(&datum.letter, [pb[0] - 0.5 * tw, pb[1] - 4.5], ink, 1.2, fb);
+    stroke_rect_px(fb, bx0, by0, bx0 + side, by0 + side, ink, 1.2 * ui_scale);
+    let txt_scale = 1.2 * ui_scale;
+    let tw = bitmap_text_width(&datum.letter, txt_scale);
+    draw_bitmap_text(
+        &datum.letter,
+        [pb[0] - 0.5 * tw, pb[1] - 4.5 * ui_scale],
+        ink,
+        txt_scale,
+        fb,
+    );
 }
 
 fn draw_bom_balloon<F: Fn([f64; 2]) -> [f32; 2]>(
     fb: &mut FrameBuffer,
     balloon: &DrawingBalloon,
     map_pt: &F,
+    ui_scale: f32,
     ink: [f32; 4],
     dim_col: [f32; 4],
 ) {
     let ss = fb.ss;
     let pt = map_pt(balloon.target_mm);
     let pc = map_pt(balloon.center_mm);
-    let r_px = 11.0_f32;
+    let r_px = 11.0_f32 * ui_scale;
     fb.draw_aa_line(AaLineArgs {
         a: [pt[0] * ss, pt[1] * ss],
         b: [pc[0] * ss, pc[1] * ss],
         za: None,
         zb: None,
         color: dim_col,
-        width: 1.0,
+        width: 1.0 * ui_scale,
         dashed: false,
         dash_offset_px: 0.0,
         depth_bias: 0.0,
         depth_mode: DepthTestMode::None,
     });
-    draw_overlay_circle(pt, 2.5, dim_col, 1.5, true, fb);
-    draw_overlay_circle(pc, r_px, [1.0, 1.0, 1.0, 1.0], 1.0, true, fb);
-    draw_overlay_circle(pc, r_px, ink, 1.3, false, fb);
+    draw_overlay_circle(pt, 2.5 * ui_scale, dim_col, 1.5 * ui_scale, true, fb);
+    draw_overlay_circle(pc, r_px, [1.0, 1.0, 1.0, 1.0], 1.0 * ui_scale, true, fb);
+    draw_overlay_circle(pc, r_px, ink, 1.3 * ui_scale, false, fb);
     let label = balloon.item_no.to_string();
-    let tw = bitmap_text_width(&label, 1.15);
-    draw_bitmap_text(&label, [pc[0] - 0.5 * tw, pc[1] - 4.0], ink, 1.15, fb);
+    let txt_scale = 1.15 * ui_scale;
+    let tw = bitmap_text_width(&label, txt_scale);
+    draw_bitmap_text(
+        &label,
+        [pc[0] - 0.5 * tw, pc[1] - 4.0 * ui_scale],
+        ink,
+        txt_scale,
+        fb,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_sheet_bom_table(
     fb: &mut FrameBuffer,
     bom: &DrawingBomTable,
     ix1: f32,
     iy0: f32,
     max_bottom_y: f32,
+    inner_w: f32,
+    ui_scale: f32,
     ink: [f32; 4],
     subtle_col: [f32; 4],
 ) {
@@ -903,32 +1052,42 @@ fn draw_sheet_bom_table(
         return;
     }
     let ss = fb.ss;
+    let s = ui_scale.min((inner_w * 0.55) / 376.0).max(0.5);
+    let txt_scale = 0.95 * s;
+    let title_scale = 1.0 * s;
     let cols = bom.headers.len();
-    let mut col_w = vec![44.0_f32; cols];
+    let mut col_w = vec![44.0_f32 * s; cols];
     for (ci, h) in bom.headers.iter().enumerate() {
-        col_w[ci] = col_w[ci].max(bitmap_text_width(h, 0.95) + 12.0);
+        col_w[ci] = col_w[ci].max(bitmap_text_width(h, txt_scale) + 12.0 * s);
     }
     for row in &bom.rows {
         for (ci, cell) in row.iter().enumerate().take(cols) {
-            col_w[ci] = col_w[ci].max(bitmap_text_width(cell, 0.95) + 12.0);
+            col_w[ci] = col_w[ci].max(bitmap_text_width(cell, txt_scale) + 12.0 * s);
         }
     }
-    let total_w: f32 = col_w.iter().sum::<f32>().min(376.0);
-    let row_h = 18.0_f32;
+    let max_table_w = (376.0 * s).min(inner_w * 0.55);
+    let total_w: f32 = col_w.iter().sum::<f32>().min(max_table_w);
+    let row_h = 18.0_f32 * s;
     let header_rows = if bom.title.is_empty() { 1 } else { 2 };
-    let max_rows =
-        (((max_bottom_y - iy0 - 16.0) / row_h).floor() as usize).saturating_sub(header_rows);
+    let max_rows = (((max_bottom_y - iy0 - 16.0 * s) / row_h).floor().max(0.0) as usize)
+        .saturating_sub(header_rows);
     let shown_rows = bom.rows.len().min(max_rows);
     let total_h = ((header_rows + shown_rows) as f32) * row_h;
     let x0 = ix1 - total_w;
-    let y0 = iy0 + 6.0;
+    let y0 = iy0 + 6.0 * s;
 
     fill_rect_px(fb, x0, y0, ix1, y0 + total_h, [0.99, 0.992, 0.996, 1.0]);
-    stroke_rect_px(fb, x0, y0, ix1, y0 + total_h, ink, 1.3);
+    stroke_rect_px(fb, x0, y0, ix1, y0 + total_h, ink, 1.3 * s);
 
     let mut cur_y = y0;
     if !bom.title.is_empty() {
-        draw_bitmap_text(&bom.title, [x0 + 6.0, cur_y + 4.5], ink, 1.0, fb);
+        draw_bitmap_text(
+            &bom.title,
+            [x0 + 6.0 * s, cur_y + 4.5 * s],
+            ink,
+            title_scale,
+            fb,
+        );
         cur_y += row_h;
         fb.draw_aa_line(AaLineArgs {
             a: [x0 * ss, cur_y * ss],
@@ -936,7 +1095,7 @@ fn draw_sheet_bom_table(
             za: None,
             zb: None,
             color: ink,
-            width: 1.0,
+            width: 1.0 * s,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -956,14 +1115,20 @@ fn draw_sheet_bom_table(
                 za: None,
                 zb: None,
                 color: subtle_col,
-                width: 0.85,
+                width: 0.85 * s,
                 dashed: false,
                 dash_offset_px: 0.0,
                 depth_bias: 0.0,
                 depth_mode: DepthTestMode::None,
             });
         }
-        draw_bitmap_text(hdr, [cx + 5.0, cur_y + 4.5], subtle_col, 0.95, fb);
+        draw_bitmap_text(
+            hdr,
+            [cx + 5.0 * s, cur_y + 4.5 * s],
+            subtle_col,
+            txt_scale,
+            fb,
+        );
         cx += w;
     }
     cur_y += row_h;
@@ -975,7 +1140,7 @@ fn draw_sheet_bom_table(
             za: None,
             zb: None,
             color: subtle_col,
-            width: 0.85,
+            width: 0.85 * s,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -984,7 +1149,7 @@ fn draw_sheet_bom_table(
         let mut rx = x0;
         for (ci, cell) in row.iter().enumerate().take(cols) {
             let w = col_w[ci] * scale_x;
-            draw_bitmap_text(cell, [rx + 5.0, cur_y + 4.5], ink, 0.95, fb);
+            draw_bitmap_text(cell, [rx + 5.0 * s, cur_y + 4.5 * s], ink, txt_scale, fb);
             rx += w;
         }
         cur_y += row_h;

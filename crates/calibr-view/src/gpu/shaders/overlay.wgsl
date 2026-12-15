@@ -109,34 +109,87 @@ struct OverlayMesh3dIn {
 
 struct OverlayMesh3dOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) color: vec4<f32>,
+    @location(0) world_rte: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
 };
+
+fn clip_against_sections(world_rte: vec3<f32>) {
+    let mask = frame.render_params.y;
+    for (var i: u32 = 0u; i < 6u; i = i + 1u) {
+        if ((mask & (1u << i)) != 0u) {
+            let p = frame.section_planes[i];
+            if (dot(p.xyz, world_rte) + p.w > 0.0) {
+                discard;
+            }
+        }
+    }
+}
+
+fn srgb_to_linear_chan(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb_chan(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return 12.92 * x;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_chan(rgb.r),
+        srgb_to_linear_chan(rgb.g),
+        srgb_to_linear_chan(rgb.b),
+    );
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_chan(rgb.r),
+        linear_to_srgb_chan(rgb.g),
+        linear_to_srgb_chan(rgb.b),
+    );
+}
 
 @vertex
 fn vs_overlay_mesh_3d(in: OverlayMesh3dIn) -> OverlayMesh3dOut {
+    var pos = frame.view_proj * vec4<f32>(in.position, 1.0);
+    pos.z = pos.z - 1.5e-4 * pos.w;
     var out: OverlayMesh3dOut;
-    out.clip_pos = frame.view_proj * vec4<f32>(in.position, 1.0);
+    out.clip_pos = pos;
+    out.world_rte = in.position;
     out.normal = in.normal;
     out.color = in.color;
     return out;
 }
 
 @fragment
-fn fs_overlay_mesh_3d(in: OverlayMesh3dOut) -> @location(0) vec4<f32> {
-    var n = normalize(in.normal);
+fn fs_overlay_mesh_3d(
+    in: OverlayMesh3dOut,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    clip_against_sections(in.world_rte);
+    let n_len = length(in.normal);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / max(n_len, 1e-6), n_len > 1e-6);
+    if (!front_facing) {
+        n = -n;
+    }
     let key_dir = normalize(frame.light_dir_ambient.xyz);
     let fill_dir = normalize(vec3<f32>(-0.60, 0.50, 0.35));
     let rim_dir = normalize(vec3<f32>(-0.20, 0.80, 0.40));
-    let v_dir = normalize(vec3<f32>(0.35, -0.35, 0.87));
-    if (dot(n, v_dir) < 0.0) {
-        n = -n;
-    }
     let hemi = 0.5 + 0.5 * n.z;
     let ndotl_key = max(dot(n, key_dir), 0.0);
     let ndotl_fill = max(dot(n, fill_dir), 0.0);
     let ndotl_rim = max(dot(n, rim_dir), 0.0);
     let shade = clamp(0.78 + 0.08 * hemi + 0.16 * ndotl_key + 0.06 * ndotl_fill + 0.04 * ndotl_rim, 0.82, 1.04);
-    let lit = clamp(in.color.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+    let albedo_lin = srgb_to_linear(in.color.rgb);
+    let lit = linear_to_srgb(albedo_lin * shade);
     return vec4<f32>(lit, in.color.a);
 }

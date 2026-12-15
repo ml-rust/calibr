@@ -96,6 +96,7 @@ fn headless_render_modes_themes_section_png_and_ssim_determinism() -> Result<(),
         width: 320,
         height: 240,
         supersample: 1,
+        dpi_scale: 1.0,
     };
 
     // Dark mode ShadedWithEdges + PNG + SSIM == 1.0 determinism.
@@ -182,6 +183,7 @@ fn corner_triad_replaces_world_spike_and_hides_ortho_foreshortened_z() -> Result
         width: 320,
         height: 240,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     scene.show_triad = false;
     let without_triad = render_scene(&scene, None, &cfg)?;
@@ -250,6 +252,7 @@ fn hidden_line_renders_neutral_matte_faces_and_dashed_occluded_edges() -> Result
         width: 240,
         height: 180,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let dark_hlr = render_scene(&scene, None, &cfg)?;
 
@@ -323,6 +326,7 @@ fn viewcube_skips_glancing_face_label_to_prevent_clipping() -> Result<(), ViewEr
         width: 240,
         height: 180,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let frame = render_scene(&scene, None, &cfg)?;
 
@@ -375,6 +379,7 @@ fn ground_grid_fades_smoothly_to_horizon_without_cutoff() -> Result<(), ViewErro
         width: 320,
         height: 180,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let with_grid = render_scene(&scene, None, &cfg)?;
     let sky_only = render_scene(&no_grid, None, &cfg)?;
@@ -447,6 +452,7 @@ fn multi_plane_section_caps_draw_dark_outlines_and_distinct_plane_shading() -> R
         width: 240,
         height: 180,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let frame = render_scene(&scene, None, &cfg)?;
 
@@ -515,6 +521,7 @@ fn sketch_hole_cutout_even_odd_leaves_hole_interior_unfilled() -> Result<(), Vie
         width: 240,
         height: 180,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let bg_only = render_scene(&scene, None, &cfg)?;
     let with_ov = render_scene(&scene, Some(&ov), &cfg)?;
@@ -542,6 +549,7 @@ fn floating_3d_callout_renders_theme_contrast_pill_in_light_and_dark_modes() -> 
         width: 240,
         height: 140,
         supersample: 1,
+        dpi_scale: 1.0,
     };
 
     // Light mode: bright white pill backdrop (#FFFFFF) + dark ink (#0F172A).
@@ -684,6 +692,7 @@ fn drawing_sheet_dimension_knockout_clears_lines_behind_text() -> Result<(), Vie
         width: 480,
         height: 320,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let frame = render_scene(&scene, None, &cfg)?;
     // Verify pure white paper pixels exist and non-white dimension/ink pixels were rendered.
@@ -745,6 +754,7 @@ fn draft_angle_3_zone_colors_core_cavity_and_marginal_band() -> Result<(), ViewE
         width: 240,
         height: 180,
         supersample: 1,
+        dpi_scale: 1.0,
     };
 
     // Top-isometric view shows +Z core face (green) and vertical side face (amber/yellow).
@@ -861,6 +871,7 @@ fn fea_post_iso_clip_hides_out_of_range_triangles_and_fos_mode_renders() -> Resu
         width: 160,
         height: 120,
         supersample: 1,
+        dpi_scale: 1.0,
     };
 
     // Without ISO clipping: LowStress (FOS=0.5 < 2.0) renders red, HighStress (FOS=5.0 >= 4.0) renders blue.
@@ -945,6 +956,7 @@ fn narrow_drawing_sheet_title_block_clips_without_usize_wrap() -> Result<(), Vie
         width: 240,
         height: 378,
         supersample: 2,
+        dpi_scale: 1.0,
     };
     let frame = render_scene(&scene, None, &cfg)?;
     assert_eq!(frame.rgba.len(), 240 * 378 * 4);
@@ -1025,6 +1037,7 @@ fn drawing_sheet_renders_hatch_section_detail_gdt_datum_balloon_and_bom() -> Res
         width: 960,
         height: 640,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let frame = render_scene(&scene, None, &cfg)?;
     let dark_pixels = frame
@@ -1068,6 +1081,7 @@ fn rasterize_overlay_meshes_renders_opaque_glyphs_and_translucent_tints_with_dep
         width: 160,
         height: 120,
         supersample: 1,
+        dpi_scale: 1.0,
     };
     let px_at = |frame: &RenderedFrame, world: [f64; 3]| -> Option<[u8; 3]> {
         let p = scene.camera.project_point(world, cfg.width, cfg.height)?;
@@ -1182,6 +1196,7 @@ fn drawing_sheet_a3_outer_frame_is_symmetric_without_right_clipping() -> Result<
         width,
         height,
         supersample: 1,
+        dpi_scale: 2.0,
     };
     let frame = render_scene(&scene, None, &cfg)?;
     let w = width as usize;

@@ -1,0 +1,311 @@
+use calibr::model::{
+    ConfigId, Configuration, CstDocument, CstPatch, FeatureDecl, FeatureId, LifecycleState, PatchOp,
+};
+use calibr::view::{DiffHighlight, DiffTag};
+
+use super::{
+    build_affected_outputs_summary, build_inline_review_snapshot, format_value_delta,
+    friendly_tool_label, mask_api_key_write_only,
+};
+use crate::document::upsert_param_patch;
+use crate::error::AppError;
+use crate::state::{CopilotPendingPatch, StudioState};
+
+#[test]
+fn mask_api_key_write_only_reveals_only_last_four_chars() {
+    assert_eq!(
+        mask_api_key_write_only("ol_cloud_demo_masked_sM5P", false),
+        "••••••••••••sM5P"
+    );
+    assert_eq!(mask_api_key_write_only("abcd", false), "••••••••••••");
+    assert_eq!(mask_api_key_write_only("", false), "(not set)");
+    assert_eq!(mask_api_key_write_only("   ", true), "•••••••••••• (env)");
+}
+
+#[test]
+fn friendly_tool_label_maps_capabilities_and_workers_cleanly() {
+    assert_eq!(
+        friendly_tool_label("calibr.doc.apply_cst"),
+        "Updating 3D model"
+    );
+    assert_eq!(
+        friendly_tool_label("run_tool:calibr.param.set"),
+        "Updating 3D model"
+    );
+    assert_eq!(
+        friendly_tool_label("calibr.material.assign"),
+        "Assigning material"
+    );
+    assert_eq!(
+        friendly_tool_label("calibr.sim.fea"),
+        "Running strength check"
+    );
+    assert_eq!(
+        friendly_tool_label("calibr.drawing.generate"),
+        "Generating 2D drawing"
+    );
+    assert_eq!(
+        friendly_tool_label("calibr.cam.generate"),
+        "Generating CNC toolpath"
+    );
+    assert_eq!(
+        friendly_tool_label("calibr.io.export"),
+        "Exporting 3D files"
+    );
+    assert_eq!(
+        friendly_tool_label("calibr.io.import"),
+        "Importing CAD file"
+    );
+    assert_eq!(
+        friendly_tool_label("calibr.view.camera"),
+        "Adjusted camera view"
+    );
+    assert_eq!(friendly_tool_label("read_state"), "Checking project");
+    assert_eq!(
+        friendly_tool_label("calibr.hygiene.audit"),
+        "Checking printability"
+    );
+    assert_eq!(
+        friendly_tool_label("Worker: Analyst & Mfg · Single objective only..."),
+        "Working on task"
+    );
+}
+
+#[test]
+fn format_value_delta_shares_matching_units_and_marks_additions() {
+    assert_eq!(format_value_delta(Some("20 mm"), "24 mm"), "20 → 24 mm");
+    assert_eq!(format_value_delta(Some("16"), "18 mm"), "16 → 18 mm");
+    assert_eq!(format_value_delta(Some("20 mm"), "2 cm"), "20 mm → 2 cm");
+    assert_eq!(format_value_delta(Some("40 mm"), "40 mm"), "40 mm");
+    assert_eq!(format_value_delta(None, "18 mm"), "+ 18 mm");
+}
+
+#[test]
+fn inline_review_snapshot_extracts_feature_diff_legend_and_conflict() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Bracket\"\n",
+        "feature 1 sketch \"Sketch 3\" body=1\n",
+        "feature 2 cut \"Cut 1\" body=1 deps=1 {\n",
+        "    slot_width = 20 mm\n",
+        "    centre_x = 40 mm\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(src)?;
+    state.history.replace_document_undoable(doc, "Load test");
+    let expected_hash = state.pending_patch_revision_key();
+
+    let pending = CopilotPendingPatch {
+        title: "Widen slot".to_owned(),
+        summary: "Widen the slot to 24 mm".to_owned(),
+        patch: CstPatch::single(PatchOp::UpdateFeatureParam {
+            feature_id: FeatureId(2),
+            key: "slot_width".to_owned(),
+            value: Some("24 mm".to_owned()),
+        }),
+        volume_delta_mm3: -420.0,
+        mass_delta_g: -1.13,
+        dfm_delta: String::new(),
+        sf_delta: String::new(),
+        doc_revision: state.scene_revision,
+        expected_doc_hash: expected_hash,
+        revision_conflict: false,
+    };
+
+    let snap = build_inline_review_snapshot(&state, &pending);
+    assert!(snap.target_label.contains("Cut 1 / Sketch 3"));
+    assert!(!snap.revision_conflict);
+    assert_eq!(
+        snap.geometry_legend.as_deref(),
+        Some("Additional material removed")
+    );
+    assert!(
+        snap.rows
+            .iter()
+            .any(|r| r.label == "slot_width" && r.value == "20 → 24 mm" && r.is_delta)
+    );
+
+    // Mutating the document invalidates expected_doc_hash immediately.
+    state
+        .history
+        .apply_patch(upsert_param_patch("extra", "5 mm"), "Edit")?;
+    let stale_snap = build_inline_review_snapshot(&state, &pending);
+    assert!(stale_snap.revision_conflict);
+
+    // Material configuration override emits material legend and row.
+    let mut cfg = Configuration::new(ConfigId(1), "Standard");
+    cfg.material = Some("Titanium 6Al-4V".to_owned());
+    let mat_pending = CopilotPendingPatch {
+        title: "Assign Titanium".to_owned(),
+        summary: String::new(),
+        patch: CstPatch::single(PatchOp::UpsertConfig(Box::new(cfg))),
+        volume_delta_mm3: 0.0,
+        mass_delta_g: 0.0,
+        dfm_delta: String::new(),
+        sf_delta: String::new(),
+        doc_revision: state.scene_revision,
+        expected_doc_hash: state.pending_patch_revision_key(),
+        revision_conflict: false,
+    };
+    let mat_snap = build_inline_review_snapshot(&state, &mat_pending);
+    assert!(!mat_snap.revision_conflict);
+    assert_eq!(
+        mat_snap.geometry_legend.as_deref(),
+        Some("Material assignment updated")
+    );
+    assert!(
+        mat_snap
+            .rows
+            .iter()
+            .any(|r| r.label == "Material" && r.value == "+ Titanium 6Al-4V" && r.is_delta)
+    );
+
+    // InsertFeature negative-kind hint sets removal legend even with zero volume delta.
+    let cut_decl = FeatureDecl::new(FeatureId(9), "hole", "Vent Hole");
+    let insert_pending = CopilotPendingPatch {
+        title: "Add vent hole".to_owned(),
+        summary: String::new(),
+        patch: CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(cut_decl),
+        }),
+        volume_delta_mm3: 0.0,
+        mass_delta_g: 0.0,
+        dfm_delta: String::new(),
+        sf_delta: String::new(),
+        doc_revision: state.scene_revision,
+        expected_doc_hash: state.pending_patch_revision_key(),
+        revision_conflict: false,
+    };
+    let insert_snap = build_inline_review_snapshot(&state, &insert_pending);
+    assert!(!insert_snap.revision_conflict);
+    assert_eq!(
+        insert_snap.geometry_legend.as_deref(),
+        Some("Material removal previewed in viewport")
+    );
+    Ok(())
+}
+
+#[test]
+fn affected_outputs_summary_tracks_mesh_and_drawing_presence() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let geom_patch = upsert_param_patch("height", "20 mm");
+
+    assert_eq!(
+        build_affected_outputs_summary(&state, &geom_patch),
+        "No generated mesh or drawing outputs yet."
+    );
+
+    state.sim_mesh_wireframe_lines.push(([0.0; 3], [1.0; 3]));
+    assert_eq!(
+        build_affected_outputs_summary(&state, &geom_patch),
+        "Mesh requires an update."
+    );
+
+    let _ = state.rebuild_drawing_sheet(false, true, true)?;
+    assert_eq!(
+        build_affected_outputs_summary(&state, &geom_patch),
+        "Mesh and drawing require an update."
+    );
+
+    let lifecycle_patch = CstPatch::single(PatchOp::SetLifecycle(LifecycleState::InReview));
+    assert_eq!(
+        build_affected_outputs_summary(&state, &lifecycle_patch),
+        "No geometry or simulation outputs affected."
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // 1. Empty expected_doc_hash is strictly rejected by both snapshot and approve.
+    let empty_hash_patch = CopilotPendingPatch {
+        title: "Missing hash".to_owned(),
+        summary: String::new(),
+        patch: upsert_param_patch("height", "20 mm"),
+        volume_delta_mm3: 0.0,
+        mass_delta_g: 0.0,
+        dfm_delta: String::new(),
+        sf_delta: String::new(),
+        doc_revision: state.scene_revision,
+        expected_doc_hash: String::new(),
+        revision_conflict: false,
+    };
+    assert!(build_inline_review_snapshot(&state, &empty_hash_patch).revision_conflict);
+    state.copilot.pending_patch = Some(empty_hash_patch);
+    assert!(!state.copilot_approve_pending_patch()?);
+    assert!(
+        state
+            .copilot
+            .pending_patch
+            .as_ref()
+            .is_some_and(|p| p.revision_conflict)
+    );
+    state.copilot_discard_pending_patch();
+
+    // 2. Changing active_config_id after staging triggers a conflict until re-previewed.
+    let patch = upsert_param_patch("height", "22 mm");
+    state.copilot_stage_dry_run_patch("Raise height", "16 → 22 mm", patch, "OK", "SF +10%")?;
+    // Param modification should tag affected body as Modified (not blindly Added).
+    assert!(
+        state
+            .scene
+            .bodies
+            .values()
+            .any(|b| b.diff_tag == DiffTag::Modified && b.diff_highlight == DiffHighlight::None)
+    );
+
+    let next_cfg = match state.active_config_id {
+        Some(ConfigId(1)) => Some(ConfigId(2)),
+        _ => Some(ConfigId(1)),
+    };
+    state.active_config_id = next_cfg;
+
+    let staged_ref = state
+        .copilot
+        .pending_patch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("expected pending patch to be staged".to_owned()))?;
+    assert!(build_inline_review_snapshot(&state, staged_ref).revision_conflict);
+    assert!(!state.copilot_approve_pending_patch()?);
+    assert!(
+        state
+            .copilot
+            .pending_patch
+            .as_ref()
+            .is_some_and(|p| p.revision_conflict)
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(is_err, msg)| *is_err && msg.contains("configuration"))
+    );
+
+    // Re-previewing refreshes hash + active_config_id and permits approval.
+    state.copilot_repreview_pending_patch()?;
+    assert!(
+        state
+            .copilot
+            .pending_patch
+            .as_ref()
+            .is_some_and(|p| !p.revision_conflict)
+    );
+    assert!(state.copilot_approve_pending_patch()?);
+    assert!(state.copilot.pending_patch.is_none());
+    assert!(
+        state
+            .scene
+            .bodies
+            .values()
+            .all(|b| b.diff_highlight == DiffHighlight::None && b.diff_tag == DiffTag::Unchanged)
+    );
+    Ok(())
+}

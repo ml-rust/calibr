@@ -62,7 +62,13 @@ const fn default_video_arg() -> VideoArg {
     }
 }
 
+#[allow(dead_code)]
 fn main() -> ExitCode {
+    run()
+}
+
+/// Runs the Demo Mode / Trajectory Compiler CLI.
+pub fn run() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Compile {

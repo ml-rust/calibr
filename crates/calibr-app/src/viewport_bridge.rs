@@ -484,10 +484,10 @@ pub fn sync_bridge_live(
     if guard.latest.live_revision == delta.live_revision {
         return false;
     }
-    let mut snap = (*guard.latest).clone();
+    let snap = Arc::make_mut(&mut guard.latest);
     snap.live_revision = delta.live_revision;
     if delta.camera.is_some() || delta.hover.is_some() || delta.preview_bodies.is_some() {
-        let mut scene = (*snap.scene).clone();
+        let scene = Arc::make_mut(&mut snap.scene);
         if let Some(cam) = delta.camera {
             scene.camera = cam;
             snap.render_frame_rgba = None;
@@ -498,7 +498,7 @@ pub fn sync_bridge_live(
                 && snap.in_sim_workspace
                 && let (Some(bid), Some(fid)) = (hover.body_id, hover.face_id)
             {
-                scene.selection.hovered_faces = collect_coplanar_extremal_faces(&scene, bid, fid);
+                scene.selection.hovered_faces = collect_coplanar_extremal_faces(scene, bid, fid);
             } else {
                 scene.selection.hovered_faces.clear();
             }
@@ -508,7 +508,6 @@ pub fn sync_bridge_live(
                 scene.bodies.insert(bid, body);
             }
         }
-        snap.scene = Arc::new(scene);
     }
     if let Some(sk) = delta.sketch_override {
         if let Some(active) = sk.active_sketch {
@@ -520,7 +519,6 @@ pub fn sync_bridge_live(
             snap.hovered_sketch_constraint = sk.hovered_sketch_constraint;
         }
     }
-    guard.latest = Arc::new(snap);
     guard.dirty = true;
     true
 }
@@ -1451,6 +1449,17 @@ pub(crate) fn render_snapshot_rgba8_with_overlay(
     height: u32,
     supersample: u8,
 ) -> Option<Vec<u8>> {
+    render_snapshot_rgba8_with_overlay_scaled(snap, overlay, width, height, supersample, 1.0)
+}
+
+fn render_snapshot_rgba8_with_overlay_scaled(
+    snap: &ViewportSnapshot,
+    overlay: &OverlayScene,
+    width: u32,
+    height: u32,
+    supersample: u8,
+    dpi_scale: f32,
+) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -1464,6 +1473,7 @@ pub(crate) fn render_snapshot_rgba8_with_overlay(
             width,
             height,
             supersample: supersample.clamp(1, 2),
+            dpi_scale: sanitize_scale(f64::from(dpi_scale)) as f32,
         },
     )
     .ok()?;
@@ -1782,12 +1792,13 @@ impl CalibrViewportWidget {
         }
         let t0 = Instant::now();
         let overlay_clone = self.get_or_build_overlay(snap, width, height, dpi_scale, true);
-        let rgba = render_snapshot_rgba8_with_overlay(
+        let rgba = render_snapshot_rgba8_with_overlay_scaled(
             snap,
             &overlay_clone,
             width,
             height,
             cpu_supersample,
+            dpi_scale,
         )?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let blob = Blob::from(rgba);

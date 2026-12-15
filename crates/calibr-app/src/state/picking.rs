@@ -221,6 +221,16 @@ impl StudioState {
         let bvh = self.cached_bvh();
         let next_hover = hover_pick_with_bvh(&bvh, &self.scene.camera, self.viewport_size, px, py);
         let in_sim = self.workspace == WorkspaceMode::Sim || self.active_sim_collector.is_some();
+        if self.scene.hover == next_hover {
+            let need_expand = in_sim
+                && next_hover.body_id.is_some()
+                && next_hover.face_id.is_some()
+                && self.scene.selection.hovered_faces.is_empty();
+            let need_clear = !in_sim && !self.scene.selection.hovered_faces.is_empty();
+            if !need_expand && !need_clear {
+                return;
+            }
+        }
         let next_hovered_faces =
             if in_sim && let (Some(bid), Some(fid)) = (next_hover.body_id, next_hover.face_id) {
                 collect_coplanar_extremal_faces(&self.scene, bid, fid)

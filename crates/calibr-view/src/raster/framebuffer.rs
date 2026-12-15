@@ -8,8 +8,13 @@ use crate::error::ViewError;
 use crate::scene::{CadScene, SceneBody};
 use crate::theme::{ThemePalette, linear_to_srgb_chan, srgb_to_linear};
 
+#[inline]
+const fn default_dpi_scale() -> f32 {
+    1.0
+}
+
 /// Offscreen rasterization configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RenderConfig {
     /// Output image width in pixels (`> 0`).
     pub width: u32,
@@ -17,6 +22,9 @@ pub struct RenderConfig {
     pub height: u32,
     /// Uniform SSAA factor (`1..=4`, e.g., `2` for 2x2 supersampling).
     pub supersample: u8,
+    /// Explicit UI/HUD DPI scale factor (`1.0` default; `0.0` falls back to viewport size heuristic).
+    #[serde(default = "default_dpi_scale")]
+    pub dpi_scale: f32,
 }
 
 impl Default for RenderConfig {
@@ -26,6 +34,7 @@ impl Default for RenderConfig {
             width: 640,
             height: 480,
             supersample: 1,
+            dpi_scale: 1.0,
         }
     }
 }
@@ -37,6 +46,23 @@ impl RenderConfig {
             return Err(ViewError::InvalidViewport(self.width, self.height));
         }
         Ok(())
+    }
+
+    /// Returns the effective UI scale factor for drawing sheets and 2D HUD overlays.
+    ///
+    /// Respects any positive finite `dpi_scale` (clamped to `[0.5, 4.0]`). When `dpi_scale` is
+    /// `0.0` (or non-positive / non-finite), falls back to `2.0` for high-resolution viewports
+    /// (`width >= 1400 || height >= 1000`) and `1.0` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn effective_dpi_scale(&self) -> f32 {
+        if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
+            self.dpi_scale.clamp(0.5, 4.0)
+        } else if self.width >= 1400 || self.height >= 1000 {
+            2.0
+        } else {
+            1.0
+        }
     }
 }
 

@@ -29,9 +29,11 @@ pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
+    if !state.read().has_docked_inspector() {
+        return rsx! {};
+    }
     let (
         panel,
-        has_docked,
         contextual_sketch,
         contextual_body,
         sim_setup,
@@ -103,7 +105,6 @@ pub fn Inspector() -> Element {
                     fp.total_cut_length_mm,
                 )
             });
-        let has_docked = app.has_docked_inspector();
         let contextual_sketch = app
             .is_contextual_sketch_inspector_active()
             .then(|| (app.active_sketch_title(), app.active_sketch.is_some()));
@@ -123,7 +124,6 @@ pub fn Inspector() -> Element {
         };
         (
             app.inspector.clone(),
-            has_docked,
             contextual_sketch,
             contextual_body,
             app.sim_setup.clone(),
@@ -151,10 +151,6 @@ pub fn Inspector() -> Element {
             active_flat_summary,
         )
     };
-
-    if !has_docked {
-        return rsx! {};
-    }
 
     let is_sim_setup = matches!(panel, InspectorPanel::SimSetup);
     let (header_icon, header_title) = if let Some((ref sk_title, _)) = contextual_sketch {

@@ -6,11 +6,11 @@ use std::sync::OnceLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 use axp_proto::EnforcementTier;
-use calibr::ai::{CadCommand, all_command_metadata, preview_patch_diff};
+use calibr::ai::{CadCommand, DiffStatus, ModelDiff, all_command_metadata, preview_patch_diff};
 use calibr::features::EvaluatorConfig;
-use calibr::model::{CstPatch, FeatureDecl, FeatureId, PatchOp};
+use calibr::model::{BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::sketch::analyze_sketch;
-use calibr::view::DiffHighlight;
+use calibr::view::{DiffHighlight, DiffTag};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
     STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY, STATE_URI_SKETCH_DIAGNOSTICS,
@@ -98,6 +98,82 @@ impl StudioState {
         self.copilot.prompt_input.push(' ');
     }
 
+    /// Returns the canonical revision key binding the current document content hash and active
+    /// configuration identifier for staged `dry_run` patch conflict checks.
+    #[must_use]
+    pub(crate) fn pending_patch_revision_key(&self) -> String {
+        let doc_hash = self.history.doc.content_hash().to_hex();
+        match self.active_config_id {
+            Some(cid) => format!("{doc_hash}@cfg:{}", cid.0),
+            None => format!("{doc_hash}@cfg:none"),
+        }
+    }
+
+    /// Checks whether a staged patch's `expected_doc_hash` matches the current document content
+    /// hash and active configuration. Empty hashes are always rejected.
+    #[must_use]
+    pub(crate) fn pending_patch_matches_revision(&self, expected: &str) -> bool {
+        if expected.is_empty() {
+            return false;
+        }
+        let current_key = self.pending_patch_revision_key();
+        if expected == current_key {
+            return true;
+        }
+        if !expected.contains("@cfg:") {
+            return expected == self.history.doc.content_hash().to_hex();
+        }
+        false
+    }
+
+    /// Clears all translucent ghost-diff highlights and diff tags across scene bodies.
+    fn clear_scene_diff_highlights(&mut self) {
+        for body in self.scene.bodies.values_mut() {
+            body.diff_highlight = DiffHighlight::None;
+            body.diff_tag = DiffTag::Unchanged;
+        }
+    }
+
+    /// Applies per-body viewport diff highlights and tags derived from `diff` and `patch.ops`.
+    /// Unaffected bodies remain `DiffHighlight::None` and `DiffTag::Unchanged`.
+    fn apply_pending_patch_diff_highlights(&mut self, patch: &CstPatch, diff: &ModelDiff) {
+        self.clear_scene_diff_highlights();
+        let fallback_body = if self.scene.bodies.is_empty() {
+            None
+        } else {
+            Some(self.active_body_id())
+        };
+        let body_statuses = classify_patch_body_diffs(
+            &self.history.doc,
+            patch,
+            diff,
+            self.scene.bodies.keys().copied(),
+            fallback_body,
+        );
+        for (bid, status) in body_statuses {
+            if let Some(body) = self.scene.bodies.get_mut(&bid) {
+                match status {
+                    DiffStatus::Added => {
+                        body.diff_tag = DiffTag::Added;
+                        body.diff_highlight = DiffHighlight::Added;
+                    }
+                    DiffStatus::Removed => {
+                        body.diff_tag = DiffTag::Removed;
+                        body.diff_highlight = DiffHighlight::Removed;
+                    }
+                    DiffStatus::Modified => {
+                        body.diff_tag = DiffTag::Modified;
+                        body.diff_highlight = DiffHighlight::None;
+                    }
+                    DiffStatus::Unchanged => {
+                        body.diff_tag = DiffTag::Unchanged;
+                        body.diff_highlight = DiffHighlight::None;
+                    }
+                }
+            }
+        }
+    }
+
     /// Stages a `dry_run` CST patch preview via [`preview_patch_diff`], highlighting affected
     /// scene bodies with translucent ghost-diff overlays until the user clicks Approve or Discard.
     ///
@@ -118,9 +194,8 @@ impl StudioState {
             self.active_config_id,
             &EvaluatorConfig::default(),
         )?;
-        for body in self.scene.bodies.values_mut() {
-            body.diff_highlight = DiffHighlight::Added;
-        }
+        self.apply_pending_patch_diff_highlights(&patch, &diff);
+        let revision_key = self.pending_patch_revision_key();
         self.copilot.pending_patch = Some(CopilotPendingPatch {
             title: title.into(),
             summary: summary.into(),
@@ -130,7 +205,7 @@ impl StudioState {
             dfm_delta: dfm_delta.into(),
             sf_delta: sf_delta.into(),
             doc_revision: self.scene_revision,
-            expected_doc_hash: self.history.doc.content_hash().to_hex(),
+            expected_doc_hash: revision_key,
             revision_conflict: false,
         });
         self.bump_scene_revision();
@@ -155,11 +230,9 @@ impl StudioState {
         pending.volume_delta_mm3 = diff.summary.volume_delta_mm3;
         pending.mass_delta_g = diff.summary.mass_delta_kg * 1000.0;
         pending.doc_revision = self.scene_revision;
-        pending.expected_doc_hash = self.history.doc.content_hash().to_hex();
+        pending.expected_doc_hash = self.pending_patch_revision_key();
         pending.revision_conflict = false;
-        for body in self.scene.bodies.values_mut() {
-            body.diff_highlight = DiffHighlight::Added;
-        }
+        self.apply_pending_patch_diff_highlights(&pending.patch, &diff);
         self.copilot.pending_patch = Some(pending);
         self.bump_scene_revision();
         Ok(())
@@ -175,19 +248,26 @@ impl StudioState {
         let Some(mut pending) = self.copilot.pending_patch.take() else {
             return Ok(false);
         };
-        let current_hash = self.history.doc.content_hash().to_hex();
-        if !pending.expected_doc_hash.is_empty() && current_hash != pending.expected_doc_hash {
+        if !self.pending_patch_matches_revision(&pending.expected_doc_hash) {
+            let current_hash = self.history.doc.content_hash().to_hex();
+            let msg = if pending.expected_doc_hash.is_empty() {
+                "Preview revision hash is missing. Click Re-preview or Discard.".to_string()
+            } else if pending
+                .expected_doc_hash
+                .split_once("@cfg:")
+                .is_some_and(|(h, _)| h == current_hash)
+            {
+                "Active configuration changed since preview. Click Re-preview or Discard."
+                    .to_string()
+            } else {
+                "Document changed since preview. Click Re-preview or Discard.".to_string()
+            };
             pending.revision_conflict = true;
             self.copilot.pending_patch = Some(pending);
-            self.toast = Some((
-                true,
-                "Document changed since preview. Click Re-preview or Discard.".to_string(),
-            ));
+            self.toast = Some((true, msg));
             return Ok(false);
         }
-        for body in self.scene.bodies.values_mut() {
-            body.diff_highlight = DiffHighlight::None;
-        }
+        self.clear_scene_diff_highlights();
         self.apply_cst_patch(pending.patch, format!("Assistant: {}", pending.title))?;
         self.copilot.messages.push(CopilotMessage {
             is_user: false,
@@ -203,9 +283,7 @@ impl StudioState {
     /// Discards the staged Assistant `dry_run` patch with zero CST mutation.
     pub fn copilot_discard_pending_patch(&mut self) {
         if let Some(pending) = self.copilot.pending_patch.take() {
-            for body in self.scene.bodies.values_mut() {
-                body.diff_highlight = DiffHighlight::None;
-            }
+            self.clear_scene_diff_highlights();
             self.copilot.messages.push(CopilotMessage {
                 is_user: false,
                 text: format!("Discarded preview: {}", pending.title),
@@ -635,6 +713,133 @@ impl StudioState {
         });
         Ok(report)
     }
+}
+
+fn is_subtractive_feature_kind(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "cut"
+            | "extrude_cut"
+            | "revolve_cut"
+            | "hole"
+            | "pocket"
+            | "slot"
+            | "chamfer"
+            | "shell"
+            | "boolean_subtract"
+            | "split"
+            | "trim"
+    )
+}
+
+fn feature_body_id(doc: &CstDocument, fid: FeatureId) -> Option<BodyId> {
+    doc.features()
+        .into_iter()
+        .find(|f| f.id == fid)
+        .and_then(|f| f.body)
+}
+
+fn classify_patch_body_diffs(
+    doc: &CstDocument,
+    patch: &CstPatch,
+    diff: &ModelDiff,
+    scene_body_ids: impl IntoIterator<Item = BodyId>,
+    fallback_body: Option<BodyId>,
+) -> BTreeMap<BodyId, DiffStatus> {
+    let mut statuses: BTreeMap<BodyId, DiffStatus> = BTreeMap::new();
+    for bd in &diff.bodies {
+        if bd.status != DiffStatus::Unchanged {
+            statuses.insert(bd.id, bd.status);
+        }
+    }
+
+    let scene_ids: Vec<BodyId> = scene_body_ids.into_iter().collect();
+    let mut touches_global_material = false;
+    let mut touches_global_param = false;
+
+    for op in &patch.ops {
+        match op {
+            PatchOp::RemoveBody(id) => {
+                statuses.insert(*id, DiffStatus::Removed);
+            }
+            PatchOp::UpsertBody { id, .. } => {
+                let exists = doc.bodies().iter().any(|b| b.id == *id);
+                if exists {
+                    statuses.entry(*id).or_insert(DiffStatus::Modified);
+                } else {
+                    statuses.insert(*id, DiffStatus::Added);
+                }
+            }
+            PatchOp::InsertFeature { feature, .. } => {
+                let target = feature.body.or(fallback_body);
+                if let Some(bid) = target {
+                    let st = if is_subtractive_feature_kind(&feature.kind) {
+                        DiffStatus::Removed
+                    } else {
+                        DiffStatus::Added
+                    };
+                    statuses.insert(bid, st);
+                }
+            }
+            PatchOp::RemoveFeature(fid) => {
+                if let Some(bid) = feature_body_id(doc, *fid).or(fallback_body) {
+                    statuses.insert(bid, DiffStatus::Removed);
+                }
+            }
+            PatchOp::SetFeatureSuppressed {
+                feature_id,
+                suppressed,
+            } => {
+                if let Some(bid) = feature_body_id(doc, *feature_id).or(fallback_body) {
+                    let st = if *suppressed {
+                        DiffStatus::Removed
+                    } else {
+                        DiffStatus::Added
+                    };
+                    statuses.insert(bid, st);
+                }
+            }
+            PatchOp::UpdateFeatureParam { feature_id, .. }
+            | PatchOp::RenameFeature { feature_id, .. }
+            | PatchOp::MoveFeatureBefore { feature_id, .. } => {
+                if let Some(bid) = feature_body_id(doc, *feature_id).or(fallback_body) {
+                    statuses.entry(bid).or_insert(DiffStatus::Modified);
+                }
+            }
+            PatchOp::SetFeatureBody { feature_id, body } => {
+                if let Some(old_bid) = feature_body_id(doc, *feature_id) {
+                    statuses.entry(old_bid).or_insert(DiffStatus::Modified);
+                }
+                if let Some(new_bid) = *body {
+                    statuses.entry(new_bid).or_insert(DiffStatus::Modified);
+                }
+            }
+            PatchOp::UpsertParam { .. } | PatchOp::RemoveParam(_) => {
+                touches_global_param = true;
+            }
+            PatchOp::UpsertConfig(cfg) => {
+                if cfg.material.is_some() {
+                    touches_global_material = true;
+                }
+            }
+            PatchOp::RemoveConfig(_)
+            | PatchOp::SetActiveConfig(_)
+            | PatchOp::SetHeaderUnits(_)
+            | PatchOp::SetRollbackCursor(_)
+            | PatchOp::SetLifecycle(_) => {}
+        }
+    }
+
+    if statuses.is_empty()
+        && (touches_global_material
+            || (touches_global_param && diff.summary.volume_delta_mm3.abs() > 1e-4))
+    {
+        for bid in scene_ids {
+            statuses.insert(bid, DiffStatus::Modified);
+        }
+    }
+
+    statuses
 }
 
 #[cfg(not(target_arch = "wasm32"))]

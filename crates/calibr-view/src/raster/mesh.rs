@@ -204,6 +204,7 @@ pub fn render_scene(
     if !scene.overlay_meshes.is_empty() {
         rasterize_overlay_meshes(
             scene,
+            &active_planes,
             &vp,
             scene.camera.eye,
             key_dir,
@@ -231,9 +232,11 @@ pub fn render_scene(
         );
     }
 
+    let dpi_scale = config.effective_dpi_scale();
+
     // 5. Retained 2D overlay primitives.
     if let Some(ov) = overlay {
-        draw_overlay_scene(ov, scene.theme, &mut fb);
+        draw_overlay_scene(ov, scene.theme, dpi_scale, &mut fb);
     }
 
     // 6. Screen-space corner orientation triad (bottom-left), 76x76 ViewCube (top-right),
@@ -250,6 +253,7 @@ pub fn render_scene(
             &scene.fea_post,
             scene.theme,
             scene.show_viewcube,
+            dpi_scale,
             &mut fb,
         );
     }
@@ -713,8 +717,10 @@ fn rasterize_screen_tri(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_overlay_meshes(
     scene: &CadScene,
+    planes: &[SectionPlane],
     vp: &[[f64; 4]; 4],
     eye: [f64; 3],
     key_dir: [f64; 3],
@@ -725,8 +731,6 @@ fn rasterize_overlay_meshes(
     let mut near_tris = Vec::with_capacity(4);
     let mut clip_poly = Vec::with_capacity(8);
     let mut clip_out = Vec::with_capacity(8);
-    let sw_f = fb.sw as f64;
-    let sh_f = fb.sh as f64;
 
     for pass_translucent in [false, true] {
         for mesh in &scene.overlay_meshes {
@@ -756,110 +760,165 @@ fn rasterize_overlay_meshes(
                     [f64::from(nb[0]), f64::from(nb[1]), f64::from(nb[2])],
                     [f64::from(nc[0]), f64::from(nc[1]), f64::from(nc[2])],
                 ];
-                clip_tri_near_plane_into(
-                    [pa, pb, pc],
-                    nrm,
-                    [0.0; 3],
-                    vp,
-                    &mut clip_poly,
-                    &mut clip_out,
-                    &mut near_tris,
+                if planes.is_empty() {
+                    clip_tri_near_plane_into(
+                        [pa, pb, pc],
+                        nrm,
+                        [0.0; 3],
+                        vp,
+                        &mut clip_poly,
+                        &mut clip_out,
+                        &mut near_tris,
+                    );
+                    rasterize_clipped_overlay_tris(
+                        &near_tris,
+                        albedo,
+                        alpha,
+                        is_translucent,
+                        eye,
+                        key_dir,
+                        fill_dir,
+                        rim_dir,
+                        fb,
+                    );
+                } else {
+                    for (s_tri, s_nrm, _) in clip_triangle_against_planes_with_scalars(
+                        [pa, pb, pc],
+                        nrm,
+                        [0.0; 3],
+                        planes,
+                    ) {
+                        clip_tri_near_plane_into(
+                            s_tri,
+                            s_nrm,
+                            [0.0; 3],
+                            vp,
+                            &mut clip_poly,
+                            &mut clip_out,
+                            &mut near_tris,
+                        );
+                        rasterize_clipped_overlay_tris(
+                            &near_tris,
+                            albedo,
+                            alpha,
+                            is_translucent,
+                            eye,
+                            key_dir,
+                            fill_dir,
+                            rim_dir,
+                            fb,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_clipped_overlay_tris(
+    near_tris: &[NearClippedTri],
+    albedo: [f32; 3],
+    alpha: f32,
+    is_translucent: bool,
+    eye: [f64; 3],
+    key_dir: [f64; 3],
+    fill_dir: [f64; 3],
+    rim_dir: [f64; 3],
+    fb: &mut FrameBuffer,
+) {
+    let sw_f = fb.sw as f64;
+    let sh_f = fb.sh as f64;
+    for clipped in near_tris {
+        let clip3 = clipped.clip;
+        let inv_w = [1.0 / clip3[0][3], 1.0 / clip3[1][3], 1.0 / clip3[2][3]];
+        let scr = [
+            [
+                (clip3[0][0] * inv_w[0] + 1.0) * 0.5 * sw_f,
+                (1.0 - clip3[0][1] * inv_w[0]) * 0.5 * sh_f,
+                clip3[0][2] * inv_w[0],
+            ],
+            [
+                (clip3[1][0] * inv_w[1] + 1.0) * 0.5 * sw_f,
+                (1.0 - clip3[1][1] * inv_w[1]) * 0.5 * sh_f,
+                clip3[1][2] * inv_w[1],
+            ],
+            [
+                (clip3[2][0] * inv_w[2] + 1.0) * 0.5 * sw_f,
+                (1.0 - clip3[2][1] * inv_w[2]) * 0.5 * sh_f,
+                clip3[2][2] * inv_w[2],
+            ],
+        ];
+        let area = edge_fn_2d(scr[0], scr[1], scr[2]);
+        if area.abs() <= 1e-8 {
+            continue;
+        }
+        let Some((min_x, max_x)) = clamp_inclusive_pixel_bounds(
+            scr[0][0].min(scr[1][0]).min(scr[2][0]).floor() as f32,
+            scr[0][0].max(scr[1][0]).max(scr[2][0]).ceil() as f32,
+            fb.sw,
+        ) else {
+            continue;
+        };
+        let Some((min_y, max_y)) = clamp_inclusive_pixel_bounds(
+            scr[0][1].min(scr[1][1]).min(scr[2][1]).floor() as f32,
+            scr[0][1].max(scr[1][1]).max(scr[2][1]).ceil() as f32,
+            fb.sh,
+        ) else {
+            continue;
+        };
+        let inv_area = 1.0 / area;
+        for py in min_y..=max_y {
+            let fy = (py as f64) + 0.5;
+            for px in min_x..=max_x {
+                let fx = (px as f64) + 0.5;
+                let pt = [fx, fy, 0.0];
+                let w0 = edge_fn_2d(scr[1], scr[2], pt) * inv_area;
+                let w1 = edge_fn_2d(scr[2], scr[0], pt) * inv_area;
+                let w2 = edge_fn_2d(scr[0], scr[1], pt) * inv_area;
+                if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
+                    continue;
+                }
+                let raw_z = (w0 * scr[0][2] + w1 * scr[1][2] + w2 * scr[2][2]) as f32;
+                if !(0.0..=1.0).contains(&raw_z) {
+                    continue;
+                }
+                let z_ndc = (raw_z - 1.5e-4).max(0.0);
+                let idx = py * fb.sw + px;
+                if z_ndc >= fb.depth[idx] {
+                    continue;
+                }
+                let denom = (w0 * inv_w[0] + w1 * inv_w[1] + w2 * inv_w[2]).max(1e-18);
+                let b0 = (w0 * inv_w[0]) / denom;
+                let b1 = (w1 * inv_w[1]) / denom;
+                let b2 = (w2 * inv_w[2]) / denom;
+                let world_p = add3(
+                    add3(scale3(clipped.p[0], b0), scale3(clipped.p[1], b1)),
+                    scale3(clipped.p[2], b2),
                 );
-                for clipped in &near_tris {
-                    let clip3 = clipped.clip;
-                    let inv_w = [1.0 / clip3[0][3], 1.0 / clip3[1][3], 1.0 / clip3[2][3]];
-                    let scr = [
-                        [
-                            (clip3[0][0] * inv_w[0] + 1.0) * 0.5 * sw_f,
-                            (1.0 - clip3[0][1] * inv_w[0]) * 0.5 * sh_f,
-                            clip3[0][2] * inv_w[0],
-                        ],
-                        [
-                            (clip3[1][0] * inv_w[1] + 1.0) * 0.5 * sw_f,
-                            (1.0 - clip3[1][1] * inv_w[1]) * 0.5 * sh_f,
-                            clip3[1][2] * inv_w[1],
-                        ],
-                        [
-                            (clip3[2][0] * inv_w[2] + 1.0) * 0.5 * sw_f,
-                            (1.0 - clip3[2][1] * inv_w[2]) * 0.5 * sh_f,
-                            clip3[2][2] * inv_w[2],
-                        ],
-                    ];
-                    let area = edge_fn_2d(scr[0], scr[1], scr[2]);
-                    if area.abs() <= 1e-8 {
-                        continue;
-                    }
-                    let Some((min_x, max_x)) = clamp_inclusive_pixel_bounds(
-                        scr[0][0].min(scr[1][0]).min(scr[2][0]).floor() as f32,
-                        scr[0][0].max(scr[1][0]).max(scr[2][0]).ceil() as f32,
-                        fb.sw,
-                    ) else {
-                        continue;
-                    };
-                    let Some((min_y, max_y)) = clamp_inclusive_pixel_bounds(
-                        scr[0][1].min(scr[1][1]).min(scr[2][1]).floor() as f32,
-                        scr[0][1].max(scr[1][1]).max(scr[2][1]).ceil() as f32,
-                        fb.sh,
-                    ) else {
-                        continue;
-                    };
-                    let inv_area = 1.0 / area;
-                    for py in min_y..=max_y {
-                        let fy = (py as f64) + 0.5;
-                        for px in min_x..=max_x {
-                            let fx = (px as f64) + 0.5;
-                            let pt = [fx, fy, 0.0];
-                            let w0 = edge_fn_2d(scr[1], scr[2], pt) * inv_area;
-                            let w1 = edge_fn_2d(scr[2], scr[0], pt) * inv_area;
-                            let w2 = edge_fn_2d(scr[0], scr[1], pt) * inv_area;
-                            if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
-                                continue;
-                            }
-                            let z_ndc = (w0 * scr[0][2] + w1 * scr[1][2] + w2 * scr[2][2]) as f32;
-                            if !(0.0..=1.0).contains(&z_ndc) {
-                                continue;
-                            }
-                            let idx = py * fb.sw + px;
-                            if z_ndc >= fb.depth[idx] {
-                                continue;
-                            }
-                            let denom = (w0 * inv_w[0] + w1 * inv_w[1] + w2 * inv_w[2]).max(1e-18);
-                            let b0 = (w0 * inv_w[0]) / denom;
-                            let b1 = (w1 * inv_w[1]) / denom;
-                            let b2 = (w2 * inv_w[2]) / denom;
-                            let world_p = add3(
-                                add3(scale3(clipped.p[0], b0), scale3(clipped.p[1], b1)),
-                                scale3(clipped.p[2], b2),
-                            );
-                            let mut n = normalize_or(
-                                add3(
-                                    add3(scale3(clipped.n[0], b0), scale3(clipped.n[1], b1)),
-                                    scale3(clipped.n[2], b2),
-                                ),
-                                [0.0, 0.0, 1.0],
-                            );
-                            let view_dir = normalize_or(sub3(eye, world_p), [0.0, -1.0, 1.0]);
-                            if dot3(n, view_dir) < 0.0 {
-                                n = scale3(n, -1.0);
-                            }
-                            let hemi = (0.5 + 0.5 * n[2]) as f32;
-                            let ndotl_key = dot3(n, key_dir).max(0.0) as f32;
-                            let ndotl_fill = dot3(n, fill_dir).max(0.0) as f32;
-                            let ndotl_rim = dot3(n, rim_dir).max(0.0) as f32;
-                            let shade = (0.78
-                                + 0.08 * hemi
-                                + 0.16 * ndotl_key
-                                + 0.06 * ndotl_fill
-                                + 0.04 * ndotl_rim)
-                                .clamp(0.82, 1.04);
-                            let lit = [albedo[0] * shade, albedo[1] * shade, albedo[2] * shade];
-                            if is_translucent {
-                                fb.blend_pixel(px, py, lit, alpha);
-                            } else {
-                                fb.write_opaque_pixel(px, py, z_ndc, lit);
-                            }
-                        }
-                    }
+                let mut n = normalize_or(
+                    add3(
+                        add3(scale3(clipped.n[0], b0), scale3(clipped.n[1], b1)),
+                        scale3(clipped.n[2], b2),
+                    ),
+                    [0.0, 0.0, 1.0],
+                );
+                let view_dir = normalize_or(sub3(eye, world_p), [0.0, -1.0, 1.0]);
+                if dot3(n, view_dir) < 0.0 {
+                    n = scale3(n, -1.0);
+                }
+                let hemi = (0.5 + 0.5 * n[2]) as f32;
+                let ndotl_key = dot3(n, key_dir).max(0.0) as f32;
+                let ndotl_fill = dot3(n, fill_dir).max(0.0) as f32;
+                let ndotl_rim = dot3(n, rim_dir).max(0.0) as f32;
+                let shade =
+                    (0.78 + 0.08 * hemi + 0.16 * ndotl_key + 0.06 * ndotl_fill + 0.04 * ndotl_rim)
+                        .clamp(0.82, 1.04);
+                let lit = [albedo[0] * shade, albedo[1] * shade, albedo[2] * shade];
+                if is_translucent {
+                    fb.blend_pixel(px, py, lit, alpha);
+                } else {
+                    fb.write_opaque_pixel(px, py, z_ndc, lit);
                 }
             }
         }

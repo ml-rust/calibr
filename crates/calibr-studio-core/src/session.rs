@@ -211,6 +211,7 @@ impl StudioCoreSession {
             width: w,
             height: h,
             supersample: 1,
+            dpi_scale: 1.0,
         };
         match render_scene(&self.scene, None, &cfg) {
             Ok(frame) => frame.rgba,

@@ -332,6 +332,20 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
     let mut body_width = use_signal(|| 0.0_f64);
     let mut drag_window_w = use_signal(|| 0.0_f64);
+    type SpotlightCacheKey = (
+        String,
+        WorkspaceMode,
+        WorkspaceProfile,
+        bool,
+        bool,
+        Option<u32>,
+        Option<u32>,
+        (u32, u32),
+        u64,
+        u16,
+    );
+    let mut spotlight_cache =
+        use_hook(|| CopyValue::new(None::<(SpotlightCacheKey, Option<[f32; 4]>)>));
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut prev_layout_stamp = use_hook(|| CopyValue::new(None));
@@ -539,16 +553,43 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             .and_then(|tut| tut.current_step_ref())
             .and_then(|step| step.target_semantic_id.as_deref())
             .and_then(|target_id| {
-                let tree = crate::automation::compute_ui_tree(
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(rects) = app.live_dom_rects.lock()
+                    && let Some(&rect) = rects.get(target_id)
+                {
+                    return Some((target_id.to_owned(), rect));
+                }
+                let cache_key: SpotlightCacheKey = (
+                    target_id.to_owned(),
+                    app.workspace,
+                    app.active_profile,
+                    left_open,
+                    right_open,
+                    app.left_dock_width_px,
+                    app.right_inspector_width_px,
+                    app.viewport_size,
+                    app.layout_revision,
+                    app.ui_zoom_percent,
+                );
+                let cached = spotlight_cache
+                    .read()
+                    .as_ref()
+                    .and_then(|(k, r)| (*k == cache_key).then_some(*r));
+                if let Some(rect) = cached {
+                    return rect.map(|r| (target_id.to_owned(), r));
+                }
+                let rect = crate::automation::compute_ui_tree(
                     &app,
                     (0, 0),
                     (app.viewport_size.0.max(1), app.viewport_size.1.max(1)),
                     1.0,
-                );
-                tree.elements
-                    .into_iter()
-                    .find(|el| el.id == target_id && el.visible)
-                    .map(|el| (target_id.to_owned(), el.rect_physical))
+                )
+                .elements
+                .into_iter()
+                .find(|el| el.id == target_id && el.visible)
+                .map(|el| el.rect_physical.map(|v| v as f32));
+                spotlight_cache.set(Some((cache_key, rect)));
+                rect.map(|r| (target_id.to_owned(), r))
             });
         (
             app.theme,
@@ -657,6 +698,12 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     let _ = app.sketch_pointer_up();
                     sync_bridge(&bridge.read(), &app);
                     live_shell_up.reset_from_state(&app);
+                }
+            },
+            onmouseleave: move |_| {
+                drag_window_w.set(0.0);
+                if state.peek().active_dock_resize.is_some() {
+                    state.write().active_dock_resize = None;
                 }
             },
             TopBar {}
@@ -1142,6 +1189,11 @@ fn GlobalShortcutsHost() -> Element {
         }
         WindowEvent::ModifiersChanged(mods) => {
             modifiers.set(mods.state());
+        }
+        WindowEvent::Focused(false) => {
+            if state.peek().active_dock_resize.is_some() {
+                state.write().active_dock_resize = None;
+            }
         }
         WindowEvent::DragEntered { .. } => {
             if state.read().hovered_file.is_none() {

@@ -652,13 +652,25 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
         || (body_hovered && frame.hover_select_ids.y == 4294967295u)
         || ((face_flags & 2u) != 0u);
 
+    let is_light_theme = (flags & 1u) != 0u;
+    let select_col = select(
+        vec3<f32>(0.05490196, 0.64705884, 0.9137255),
+        vec3<f32>(0.14509805, 0.3882353, 0.92156863),
+        is_light_theme,
+    );
+    let hover_col = select(
+        vec3<f32>(0.21960784, 0.7411765, 0.972549),
+        vec3<f32>(0.007843138, 0.5176471, 0.78039217),
+        is_light_theme,
+    );
+
     if (is_selected) {
-        rgb = mix(rgb, vec3<f32>(0.055, 0.647, 0.914), 0.36);
+        rgb = mix(rgb, select_col, 0.36);
         if ((flags & 2u) != 0u || (body_flags & 8u) != 0u) {
             alpha = min(alpha, 0.35);
         }
     } else if (is_hovered) {
-        rgb = mix(rgb, vec3<f32>(0.220, 0.741, 0.973), 0.24);
+        rgb = mix(rgb, hover_col, 0.24);
     }
 
     return vec4<f32>(rgb, alpha);

@@ -1317,7 +1317,9 @@ pub fn Viewport() -> Element {
                         button {
                             class: "secondary-btn",
                             onclick: move |_| {
-                                state.write().dim_hud = None;
+                                let mut app = state.write();
+                                app.dim_hud = None;
+                                app.text_input_focused = false;
                             },
                             "Cancel"
                         }
@@ -1706,7 +1708,9 @@ pub fn Viewport() -> Element {
                             button {
                                 class: "icon-btn",
                                 onclick: move |_| {
-                                    state.write().file_prompt = None;
+                                    let mut app = state.write();
+                                    app.file_prompt = None;
+                                    app.text_input_focused = false;
                                 },
                                 "×"
                             }
@@ -1749,7 +1753,11 @@ pub fn Viewport() -> Element {
                                         if let Some(fp) = prompt {
                                             match fp.mode {
                                                 FilePromptMode::Open => {
-                                                    state.write().file_prompt = None;
+                                                    {
+                                                        let mut app = state.write();
+                                                        app.file_prompt = None;
+                                                        app.text_input_focused = false;
+                                                    }
                                                     dispatch_open_file(
                                                         state,
                                                         bridge,
@@ -1971,7 +1979,9 @@ pub fn Viewport() -> Element {
                                 button {
                                     class: "secondary-btn",
                                     onclick: move |_| {
-                                        state.write().inspector = InspectorPanel::Hidden;
+                                        let mut app = state.write();
+                                        app.inspector = InspectorPanel::Hidden;
+                                        app.text_input_focused = false;
                                     },
                                     "Cancel"
                                 }

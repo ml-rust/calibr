@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use calibr::model::BodyId;
+use calibr::model::{BodyId, FeatureId, PatchOp};
+use calibr::view::{DiffHighlight, DiffTag};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
     Key as KbKey, NamedKey as KbNamedKey,
@@ -47,6 +48,135 @@ struct ModelBrowserSnapshot {
     active_profile: WorkspaceProfile,
     hole_bodies: BTreeSet<u64>,
     open_popover_id: Option<String>,
+    feature_diff_badges: BTreeMap<u64, (&'static str, &'static str)>,
+    body_diff_badges: BTreeMap<u64, (&'static str, &'static str)>,
+}
+
+fn is_subtractive_feature_kind(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "cut"
+            | "extrude_cut"
+            | "revolve_cut"
+            | "hole"
+            | "pocket"
+            | "slot"
+            | "chamfer"
+            | "shell"
+            | "boolean_subtract"
+            | "split"
+            | "trim"
+    )
+}
+
+fn doc_feature_body(app: &StudioState, fid: FeatureId) -> Option<BodyId> {
+    app.history
+        .doc
+        .features()
+        .into_iter()
+        .find(|f| f.id == fid)
+        .and_then(|f| f.body)
+}
+
+type DiffBadgeMap = BTreeMap<u64, (&'static str, &'static str)>;
+
+fn collect_pending_patch_tree_badges(app: &StudioState) -> (DiffBadgeMap, DiffBadgeMap) {
+    let Some(pending) = app.copilot.pending_patch.as_ref() else {
+        return (BTreeMap::new(), BTreeMap::new());
+    };
+    let mut feature_badges: DiffBadgeMap = BTreeMap::new();
+    let mut body_badges: DiffBadgeMap = BTreeMap::new();
+
+    for op in &pending.patch.ops {
+        match op {
+            PatchOp::InsertFeature { feature, .. } => {
+                let body_badge = if is_subtractive_feature_kind(&feature.kind) {
+                    ("−", "err")
+                } else {
+                    ("+", "ok")
+                };
+                feature_badges.insert(feature.id.0, ("+", "ok"));
+                if let Some(bid) = feature.body {
+                    body_badges.insert(bid.0, body_badge);
+                }
+            }
+            PatchOp::RemoveFeature(fid) => {
+                feature_badges.insert(fid.0, ("−", "err"));
+                if let Some(bid) = doc_feature_body(app, *fid) {
+                    body_badges.insert(bid.0, ("−", "err"));
+                }
+            }
+            PatchOp::SetFeatureSuppressed {
+                feature_id,
+                suppressed,
+            } => {
+                let badge = if *suppressed {
+                    ("−", "err")
+                } else {
+                    ("+", "ok")
+                };
+                feature_badges.insert(feature_id.0, badge);
+                if let Some(bid) = doc_feature_body(app, *feature_id) {
+                    body_badges.insert(bid.0, badge);
+                }
+            }
+            PatchOp::UpdateFeatureParam { feature_id, .. }
+            | PatchOp::RenameFeature { feature_id, .. }
+            | PatchOp::MoveFeatureBefore { feature_id, .. } => {
+                feature_badges.entry(feature_id.0).or_insert(("Δ", "warn"));
+                if let Some(bid) = doc_feature_body(app, *feature_id) {
+                    body_badges.entry(bid.0).or_insert(("Δ", "warn"));
+                }
+            }
+            PatchOp::SetFeatureBody { feature_id, body } => {
+                feature_badges.entry(feature_id.0).or_insert(("Δ", "warn"));
+                if let Some(old_bid) = doc_feature_body(app, *feature_id) {
+                    body_badges.entry(old_bid.0).or_insert(("Δ", "warn"));
+                }
+                if let Some(new_bid) = *body {
+                    body_badges.entry(new_bid.0).or_insert(("Δ", "warn"));
+                }
+            }
+            PatchOp::UpsertBody { id, .. } => {
+                let exists = app.bodies.iter().any(|b| b.id == id.0);
+                body_badges.entry(id.0).or_insert(if exists {
+                    ("Δ", "warn")
+                } else {
+                    ("+", "ok")
+                });
+            }
+            PatchOp::RemoveBody(id) => {
+                body_badges.insert(id.0, ("−", "err"));
+            }
+            PatchOp::UpsertParam { name, .. } | PatchOp::RemoveParam(name) => {
+                for feat in app.history.doc.features() {
+                    if feat.params.values().any(|v| v.contains(name.as_str())) {
+                        feature_badges.entry(feat.id.0).or_insert(("Δ", "warn"));
+                    }
+                }
+            }
+            PatchOp::UpsertConfig(_)
+            | PatchOp::RemoveConfig(_)
+            | PatchOp::SetActiveConfig(_)
+            | PatchOp::SetHeaderUnits(_)
+            | PatchOp::SetRollbackCursor(_)
+            | PatchOp::SetLifecycle(_) => {}
+        }
+    }
+
+    for (bid, sbody) in &app.scene.bodies {
+        let badge = match (sbody.diff_highlight, sbody.diff_tag) {
+            (DiffHighlight::Added, _) | (_, DiffTag::Added) => Some(("+", "ok")),
+            (DiffHighlight::Removed, _) | (_, DiffTag::Removed) => Some(("−", "err")),
+            (DiffHighlight::None, DiffTag::Modified) => Some(("Δ", "warn")),
+            (DiffHighlight::None, DiffTag::Unchanged) => None,
+        };
+        if let Some(b) = badge {
+            body_badges.entry(bid.0).or_insert(b);
+        }
+    }
+
+    (feature_badges, body_badges)
 }
 
 fn render_tail_rollback_bar(
@@ -860,6 +990,7 @@ fn render_features_section(
     renaming_feature: &Option<(u64, String)>,
     hovered_feature_id: Option<u64>,
     cst_features: &[(u64, String, Vec<u64>)],
+    feature_diff_badges: &DiffBadgeMap,
     open_popover_id: &Option<String>,
     filter_q: &str,
 ) -> Element {
@@ -927,8 +1058,11 @@ fn render_features_section(
         let has_children = children.is_some_and(|v| !v.is_empty());
         let is_expanded = !collapsed_features.contains(&feat.id) || (is_filtering && child_match);
         let node_id = format!("f.{}", feat.id);
+        let diff_badge = feature_diff_badges.get(&feat.id).copied();
         let (badge, badge_tone) = if feat.has_error {
             (Some("ERR".to_owned()), Some("err".to_owned()))
+        } else if let Some((sym, tone)) = diff_badge {
+            (Some(sym.to_owned()), Some(tone.to_owned()))
         } else if feat.suppressed {
             (Some("OFF".to_owned()), Some("warn".to_owned()))
         } else {
@@ -966,6 +1100,16 @@ fn render_features_section(
                     }
                     row_fid_map.insert(child_nid.clone(), child.id);
                     visible_fids.push(child.id);
+                    let child_diff = feature_diff_badges.get(&child.id).copied();
+                    let (child_badge, child_badge_tone) = if child.has_error {
+                        (Some("ERR".to_owned()), Some("err".to_owned()))
+                    } else if let Some((sym, tone)) = child_diff {
+                        (Some(sym.to_owned()), Some(tone.to_owned()))
+                    } else if child.suppressed {
+                        (Some("OFF".to_owned()), Some("warn".to_owned()))
+                    } else {
+                        (None, None)
+                    };
                     feat_nodes.push(VirtualTreeNode {
                         id: child_nid,
                         label: child.label.clone(),
@@ -973,8 +1117,8 @@ fn render_features_section(
                         has_children: false,
                         expanded: false,
                         selected: child.is_selected,
-                        badge: child.has_error.then(|| "ERR".to_owned()),
-                        badge_tone: child.has_error.then(|| "err".to_owned()),
+                        badge: child_badge,
+                        badge_tone: child_badge_tone,
                     });
                 }
             }
@@ -1455,6 +1599,7 @@ fn render_bodies_section(
     selected_bodies: &BTreeSet<BodyId>,
     isolated_body: Option<BodyId>,
     hole_bodies: &BTreeSet<u64>,
+    body_diff_badges: &DiffBadgeMap,
     open_popover_id: &Option<String>,
     filter_q: &str,
 ) -> Element {
@@ -1487,6 +1632,14 @@ fn render_bodies_section(
             label.push_str(" [Isolated]");
         }
         body_map.insert(body_id, body.clone());
+        let body_diff = body_diff_badges.get(&body_id).copied();
+        let (badge, badge_tone) = if let Some((sym, tone)) = body_diff {
+            (Some(sym.to_owned()), Some(tone.to_owned()))
+        } else if !body.visible {
+            (Some("OFF".to_owned()), Some("warn".to_owned()))
+        } else {
+            (None, None)
+        };
         body_nodes.push(VirtualTreeNode {
             id: format!("body.{body_id}"),
             label,
@@ -1494,8 +1647,8 @@ fn render_bodies_section(
             has_children: false,
             expanded: false,
             selected: is_selected,
-            badge: (!body.visible).then(|| "OFF".to_owned()),
-            badge_tone: (!body.visible).then(|| "warn".to_owned()),
+            badge,
+            badge_tone,
         });
 
         let more_id = format!("sidebar.body.{body_id}.more");
@@ -1747,6 +1900,8 @@ fn read_model_snapshot(app: &StudioState) -> ModelBrowserSnapshot {
         root_doc.to_owned()
     };
 
+    let (feature_diff_badges, body_diff_badges) = collect_pending_patch_tree_badges(app);
+
     ModelBrowserSnapshot {
         browser_title: app.workspace.rail_label(),
         root_doc_label,
@@ -1777,6 +1932,8 @@ fn read_model_snapshot(app: &StudioState) -> ModelBrowserSnapshot {
         active_profile: app.active_profile,
         hole_bodies: app.hole_bodies.clone(),
         open_popover_id: app.open_popover_id.clone(),
+        feature_diff_badges,
+        body_diff_badges,
     }
 }
 
@@ -2067,6 +2224,7 @@ pub(super) fn ModelBrowser() -> Element {
                         &snap.renaming_feature,
                         snap.hovered_feature_id,
                         &snap.cst_features,
+                        &snap.feature_diff_badges,
                         &snap.open_popover_id,
                         &filter_q,
                     )}
@@ -2082,6 +2240,7 @@ pub(super) fn ModelBrowser() -> Element {
                         &snap.selected_bodies,
                         snap.isolated_body,
                         &snap.hole_bodies,
+                        &snap.body_diff_badges,
                         &snap.open_popover_id,
                         &filter_q,
                     )}

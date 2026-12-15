@@ -503,6 +503,74 @@ impl FeaPostCacheKey {
     }
 }
 
+/// Cache key for batched 3D overlay triangle meshes (`overlay_meshes`), avoiding per-frame
+/// CPU vertex packing and GPU buffer re-uploads during camera navigation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OverlayMeshCacheKey {
+    overlay_revision: u64,
+    rte_origin_bits: [u64; 3],
+    mesh_count: usize,
+    total_vertices: usize,
+    total_indices: usize,
+    fingerprint: u64,
+}
+
+impl OverlayMeshCacheKey {
+    fn from_scene(scene: &CadScene, rte_origin: [f64; 3]) -> Self {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = FNV_OFFSET;
+        let mut mix = |v: u64| {
+            hash ^= v;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        };
+        let mut total_vertices = 0usize;
+        let mut total_indices = 0usize;
+        for mesh in &scene.overlay_meshes {
+            total_vertices = total_vertices.saturating_add(mesh.positions.len());
+            total_indices = total_indices.saturating_add(mesh.indices.len());
+            mix(mesh.positions.len() as u64);
+            mix(mesh.normals.len() as u64);
+            mix(mesh.indices.len() as u64);
+            for c in mesh.color {
+                mix(u64::from(c.to_bits()));
+            }
+            if let Some(&first) = mesh.positions.first() {
+                for coord in first {
+                    mix(coord.to_bits());
+                }
+            }
+            if let Some(&last) = mesh.positions.last() {
+                for coord in last {
+                    mix(coord.to_bits());
+                }
+            }
+            if let Some(&first_idx) = mesh.indices.first() {
+                for idx in first_idx {
+                    mix(u64::from(idx));
+                }
+            }
+            if let Some(&last_idx) = mesh.indices.last() {
+                for idx in last_idx {
+                    mix(u64::from(idx));
+                }
+            }
+        }
+        Self {
+            overlay_revision: scene.overlay_revision,
+            rte_origin_bits: [
+                rte_origin[0].to_bits(),
+                rte_origin[1].to_bits(),
+                rte_origin[2].to_bits(),
+            ],
+            mesh_count: scene.overlay_meshes.len(),
+            total_vertices,
+            total_indices,
+            fingerprint: hash,
+        }
+    }
+}
+
 /// Cached per-body GPU vertex, index, and edge buffers for zero-rebuild camera navigation.
 struct BodyGpuBuffers {
     vertex_buffer: wgpu::Buffer,
@@ -614,6 +682,9 @@ pub struct WgpuViewportPipeline {
     overlay_mesh_opaque_ibo: DynamicVertexBuffer,
     overlay_mesh_translucent_vbo: DynamicVertexBuffer,
     overlay_mesh_translucent_ibo: DynamicVertexBuffer,
+    overlay_mesh_cache_key: Option<OverlayMeshCacheKey>,
+    overlay_mesh_opaque_idx_count: u32,
+    overlay_mesh_translucent_idx_count: u32,
     hud_quad_vbo: DynamicVertexBuffer,
     hud_line_vbo: DynamicVertexBuffer,
     dpi_scale: f32,
@@ -1146,6 +1217,9 @@ impl WgpuViewportPipeline {
             overlay_mesh_opaque_ibo: DynamicVertexBuffer::new(),
             overlay_mesh_translucent_vbo: DynamicVertexBuffer::new(),
             overlay_mesh_translucent_ibo: DynamicVertexBuffer::new(),
+            overlay_mesh_cache_key: None,
+            overlay_mesh_opaque_idx_count: 0,
+            overlay_mesh_translucent_idx_count: 0,
             hud_quad_vbo: DynamicVertexBuffer::new(),
             hud_line_vbo: DynamicVertexBuffer::new(),
             dpi_scale: 1.0,
@@ -1351,6 +1425,9 @@ impl WgpuViewportPipeline {
     /// Drops all cached per-body GPU geometry buffers, forcing re-upload on the next frame.
     pub fn clear_body_buffers(&mut self) {
         self.body_buffers.clear();
+        self.overlay_mesh_cache_key = None;
+        self.overlay_mesh_opaque_idx_count = 0;
+        self.overlay_mesh_translucent_idx_count = 0;
     }
 
     /// Synchronizes per-body vertex/index/edge buffers and style/selection storage buffers.
@@ -1629,89 +1706,98 @@ impl WgpuViewportPipeline {
             u32::try_from(verts.len()).unwrap_or(0)
         };
 
-        // Upload shaded 3D overlay triangle meshes partitioned into opaque and translucent batches.
-        let (opaque_mesh_idx_count, translucent_mesh_idx_count) = if scene.overlay_meshes.is_empty()
-        {
-            (0, 0)
-        } else {
-            let mut opq_v: Vec<GpuOverlayMeshVertex3d> = Vec::new();
-            let mut opq_i: Vec<u32> = Vec::new();
-            let mut trn_v: Vec<GpuOverlayMeshVertex3d> = Vec::new();
-            let mut trn_i: Vec<u32> = Vec::new();
-            for mesh in &scene.overlay_meshes {
-                let n_len = mesh.positions.len().min(mesh.normals.len());
-                if n_len == 0 || mesh.indices.is_empty() {
-                    continue;
-                }
-                let is_translucent = mesh.color[3] < 0.99;
-                let (verts, idxs) = if is_translucent {
-                    (&mut trn_v, &mut trn_i)
-                } else {
-                    (&mut opq_v, &mut opq_i)
-                };
-                let Ok(base) = u32::try_from(verts.len()) else {
-                    continue;
-                };
-                for (p, n) in mesh.positions[..n_len]
-                    .iter()
-                    .zip(mesh.normals[..n_len].iter())
-                {
-                    verts.push(GpuOverlayMeshVertex3d {
-                        position: [
-                            (p[0] - self.rte_origin[0]) as f32,
-                            (p[1] - self.rte_origin[1]) as f32,
-                            (p[2] - self.rte_origin[2]) as f32,
-                        ],
-                        normal: *n,
-                        color: mesh.color,
-                    });
-                }
-                for &[a, b, c] in &mesh.indices {
-                    if (a as usize) < n_len && (b as usize) < n_len && (c as usize) < n_len {
-                        idxs.push(base + a);
-                        idxs.push(base + b);
-                        idxs.push(base + c);
+        // Upload shaded 3D overlay triangle meshes partitioned into opaque and translucent batches,
+        // caching the uploaded VBO/IBOs across frames keyed by overlay revision, mesh fingerprint,
+        // and RTE origin so camera orbit/pan/zoom avoids redundant CPU packing and GPU uploads.
+        let overlay_mesh_key = OverlayMeshCacheKey::from_scene(scene, self.rte_origin);
+        if self.overlay_mesh_cache_key != Some(overlay_mesh_key) {
+            let (opq_count, trn_count) = if scene.overlay_meshes.is_empty() {
+                (0, 0)
+            } else {
+                let mut opq_v: Vec<GpuOverlayMeshVertex3d> = Vec::new();
+                let mut opq_i: Vec<u32> = Vec::new();
+                let mut trn_v: Vec<GpuOverlayMeshVertex3d> = Vec::new();
+                let mut trn_i: Vec<u32> = Vec::new();
+                for mesh in &scene.overlay_meshes {
+                    let n_len = mesh.positions.len().min(mesh.normals.len());
+                    if n_len == 0 || mesh.indices.is_empty() {
+                        continue;
+                    }
+                    let is_translucent = mesh.color[3] < 0.99;
+                    let (verts, idxs) = if is_translucent {
+                        (&mut trn_v, &mut trn_i)
+                    } else {
+                        (&mut opq_v, &mut opq_i)
+                    };
+                    let Ok(base) = u32::try_from(verts.len()) else {
+                        continue;
+                    };
+                    for (p, n) in mesh.positions[..n_len]
+                        .iter()
+                        .zip(mesh.normals[..n_len].iter())
+                    {
+                        verts.push(GpuOverlayMeshVertex3d {
+                            position: [
+                                (p[0] - self.rte_origin[0]) as f32,
+                                (p[1] - self.rte_origin[1]) as f32,
+                                (p[2] - self.rte_origin[2]) as f32,
+                            ],
+                            normal: *n,
+                            color: mesh.color,
+                        });
+                    }
+                    for &[a, b, c] in &mesh.indices {
+                        if (a as usize) < n_len && (b as usize) < n_len && (c as usize) < n_len {
+                            idxs.push(base + a);
+                            idxs.push(base + b);
+                            idxs.push(base + c);
+                        }
                     }
                 }
-            }
-            let opq_count = if opq_i.is_empty() {
-                0
-            } else {
-                self.overlay_mesh_opaque_vbo.upload(
-                    device,
-                    queue,
-                    "calibr_overlay_mesh_opaque_vbo",
-                    bytemuck::cast_slice(&opq_v),
-                );
-                self.overlay_mesh_opaque_ibo.upload_with_usage(
-                    device,
-                    queue,
-                    "calibr_overlay_mesh_opaque_ibo",
-                    wgpu::BufferUsages::INDEX,
-                    bytemuck::cast_slice(&opq_i),
-                );
-                u32::try_from(opq_i.len()).unwrap_or(0)
+                let opq_count = if opq_i.is_empty() {
+                    0
+                } else {
+                    self.overlay_mesh_opaque_vbo.upload(
+                        device,
+                        queue,
+                        "calibr_overlay_mesh_opaque_vbo",
+                        bytemuck::cast_slice(&opq_v),
+                    );
+                    self.overlay_mesh_opaque_ibo.upload_with_usage(
+                        device,
+                        queue,
+                        "calibr_overlay_mesh_opaque_ibo",
+                        wgpu::BufferUsages::INDEX,
+                        bytemuck::cast_slice(&opq_i),
+                    );
+                    u32::try_from(opq_i.len()).unwrap_or(0)
+                };
+                let trn_count = if trn_i.is_empty() {
+                    0
+                } else {
+                    self.overlay_mesh_translucent_vbo.upload(
+                        device,
+                        queue,
+                        "calibr_overlay_mesh_translucent_vbo",
+                        bytemuck::cast_slice(&trn_v),
+                    );
+                    self.overlay_mesh_translucent_ibo.upload_with_usage(
+                        device,
+                        queue,
+                        "calibr_overlay_mesh_translucent_ibo",
+                        wgpu::BufferUsages::INDEX,
+                        bytemuck::cast_slice(&trn_i),
+                    );
+                    u32::try_from(trn_i.len()).unwrap_or(0)
+                };
+                (opq_count, trn_count)
             };
-            let trn_count = if trn_i.is_empty() {
-                0
-            } else {
-                self.overlay_mesh_translucent_vbo.upload(
-                    device,
-                    queue,
-                    "calibr_overlay_mesh_translucent_vbo",
-                    bytemuck::cast_slice(&trn_v),
-                );
-                self.overlay_mesh_translucent_ibo.upload_with_usage(
-                    device,
-                    queue,
-                    "calibr_overlay_mesh_translucent_ibo",
-                    wgpu::BufferUsages::INDEX,
-                    bytemuck::cast_slice(&trn_i),
-                );
-                u32::try_from(trn_i.len()).unwrap_or(0)
-            };
-            (opq_count, trn_count)
-        };
+            self.overlay_mesh_opaque_idx_count = opq_count;
+            self.overlay_mesh_translucent_idx_count = trn_count;
+            self.overlay_mesh_cache_key = Some(overlay_mesh_key);
+        }
+        let opaque_mesh_idx_count = self.overlay_mesh_opaque_idx_count;
+        let translucent_mesh_idx_count = self.overlay_mesh_translucent_idx_count;
 
         // Upload 2D HUD scalar colorbar legend and overlay primitive buffers.
         let (hud_quads, hud_lines) =

@@ -495,7 +495,12 @@ fn lerp4(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
     ]
 }
 
-pub(super) fn draw_overlay_scene(overlay: &OverlayScene, theme: ThemeMode, fb: &mut FrameBuffer) {
+pub(super) fn draw_overlay_scene(
+    overlay: &OverlayScene,
+    theme: ThemeMode,
+    dpi_scale: f32,
+    fb: &mut FrameBuffer,
+) {
     let ss = fb.ss;
     for prim in &overlay.primitives {
         match prim {
@@ -595,11 +600,7 @@ pub(super) fn draw_overlay_scene(overlay: &OverlayScene, theme: ThemeMode, fb: &
                     depth_bias: 0.0,
                     depth_mode: DepthTestMode::None,
                 });
-                let hud_scale = if (fb.sh as f32 / fb.ss.max(1.0)) >= 1200.0 {
-                    2.0
-                } else {
-                    1.0
-                };
+                let hud_scale = dpi_scale.clamp(0.5, 4.0);
                 draw_callout_pill_text(label, *text_pos, *color, 13.0 * hud_scale, theme, fb);
             }
             OverlayPrimitive::TriadGizmo {
@@ -1113,12 +1114,13 @@ pub(super) fn draw_scalar_colorbar(
     fea_post: &FeaPostConfig,
     theme: ThemeMode,
     has_viewcube: bool,
+    dpi_scale: f32,
     fb: &mut FrameBuffer,
 ) {
     let ss = fb.ss;
     let logical_w = (fb.sw as f32) / ss;
     let logical_h = (fb.sh as f32) / ss;
-    let hud_scale = if logical_h >= 1200.0 { 2.0 } else { 1.0 };
+    let hud_scale = dpi_scale.clamp(0.5, 4.0);
     let Some([x0, y0, x1, y1]) = crate::scene::scalar_colorbar_rect(
         legend.safety_factor.is_some(),
         has_viewcube,
@@ -1378,17 +1380,24 @@ pub(super) fn draw_chain_line(
     }
 }
 
-pub(super) fn draw_arrowhead(fb: &mut FrameBuffer, tip: [f32; 2], dir: [f32; 2], color: [f32; 4]) {
+pub(super) fn draw_arrowhead(
+    fb: &mut FrameBuffer,
+    tip: [f32; 2],
+    dir: [f32; 2],
+    color: [f32; 4],
+    scale: f32,
+) {
     let len = dir[0].hypot(dir[1]);
     if len < 1e-4 {
         return;
     }
+    let s = scale.clamp(0.5, 4.0);
     let ux = dir[0] / len;
     let uy = dir[1] / len;
     let px = -uy;
     let py = ux;
-    let arrow_len = 7.5_f32;
-    let half_w = 2.6_f32;
+    let arrow_len = 7.5_f32 * s;
+    let half_w = 2.6_f32 * s;
     let base = [tip[0] - ux * arrow_len, tip[1] - uy * arrow_len];
     let p1 = [base[0] + px * half_w, base[1] + py * half_w];
     let p2 = [base[0] - px * half_w, base[1] - py * half_w];

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cadr::brep::TessellationLod;
+use cadr::brep::{FaceId, TessellationLod};
 use calibr::features::EvaluatorConfig;
 use calibr::model::{BodyId, ConfigId, FeatureId};
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchConstraintId, SketchPlane};
@@ -93,8 +93,12 @@ pub struct ViewportLiveData {
     pub camera_dirty: bool,
     /// Live hovered entity under the pointer.
     pub hover: HoverState,
+    /// Coplanar planar faces expanded from `hover` when in Simulation mode.
+    pub hovered_faces: BTreeSet<(BodyId, FaceId)>,
     /// `true` when `hover` differs from the last synced `StudioState` hover.
     pub hover_dirty: bool,
+    /// `true` when Simulation workspace or a Sim face collector is active.
+    pub in_sim: bool,
     /// Active CAD toolbar tool mirrored for off-VDOM sketch checks.
     pub active_tool: Option<CadIcon>,
     /// `true` when 2D sketch or `Drafting2d` interaction is active.
@@ -163,7 +167,9 @@ impl ViewportLiveData {
             camera: state.scene.camera,
             camera_dirty: false,
             hover: state.scene.hover,
+            hovered_faces: state.scene.selection.hovered_faces.clone(),
             hover_dirty: false,
+            in_sim: state.workspace == WorkspaceMode::Sim || state.active_sim_collector.is_some(),
             active_tool: state.active_tool,
             in_sketch_2d: state.in_sketch_session()
                 || matches!(state.active_profile, WorkspaceProfile::Drafting2d),
@@ -271,6 +277,7 @@ impl ViewportLiveSlice {
         };
         let in_2d = state.in_sketch_session()
             || matches!(state.active_profile, WorkspaceProfile::Drafting2d);
+        let in_sim = state.workspace == WorkspaceMode::Sim || state.active_sim_collector.is_some();
         let tab_id = active_tab_id_for_state(state);
         let tab_or_layout_changed = data.synced_layout_revision != state.layout_revision
             || data.synced_active_tab_id != tab_id;
@@ -282,6 +289,7 @@ impl ViewportLiveSlice {
             && data.viewport_size == state.viewport_size
             && data.active_tool == state.active_tool
             && data.in_sketch_2d == in_2d
+            && data.in_sim == in_sim
             && data.osnap_enabled == state.osnap_enabled
             && data.ortho_enabled == state.ortho_enabled
             && data.hovered_sketch_constraint == state.hovered_sketch_constraint
@@ -307,9 +315,11 @@ impl ViewportLiveSlice {
         }
         if !data.hover_dirty {
             data.hover = state.scene.hover;
+            data.hovered_faces = state.scene.selection.hovered_faces.clone();
         }
         data.active_tool = state.active_tool;
         data.in_sketch_2d = in_2d;
+        data.in_sim = in_sim;
         data.osnap_enabled = state.osnap_enabled;
         data.ortho_enabled = state.ortho_enabled;
         if !data.sketch_dirty {
@@ -329,6 +339,7 @@ impl ViewportLiveSlice {
             data.bvh_cache = state.bvh_cache.clone();
             data.bvh_geometry_revision = state.geometry_revision;
             data.hover = state.scene.hover;
+            data.hovered_faces = state.scene.selection.hovered_faces.clone();
             data.hover_dirty = false;
         } else if data.bvh_cache.is_none() && state.bvh_cache.is_some() {
             data.bvh_cache = state.bvh_cache.clone();
@@ -532,7 +543,7 @@ impl ViewportLiveSlice {
 
     /// Runs cached SAH BVH hover picking at `(px, py)` off-VDOM, returning `true` when hover changed.
     pub fn hover_at_live(&self, bridge: &SharedViewportBridge, px: f64, py: f64) -> bool {
-        let (cached_bvh, rev_key, camera, vp_size, prev_hover) = {
+        let (cached_bvh, rev_key, camera, vp_size, prev_hover, in_sim) = {
             let Ok(data) = self.data.lock() else {
                 return false;
             };
@@ -547,17 +558,23 @@ impl ViewportLiveSlice {
                 data.camera,
                 data.viewport_size,
                 data.hover,
+                data.in_sim,
             )
         };
 
+        let mut cached_scene: Option<(Arc<CadScene>, bool)> = None;
         let bvh = match cached_bvh {
             Some(b) => b,
             None => {
-                let scene = match bridge.lock() {
-                    Ok(guard) => Arc::clone(&guard.latest.scene),
+                let (scene, bridge_in_sim) = match bridge.lock() {
+                    Ok(guard) => (
+                        Arc::clone(&guard.latest.scene),
+                        guard.latest.in_sim_workspace,
+                    ),
                     Err(_) => return false,
                 };
                 let built = Arc::new(SceneBvh::build(&scene));
+                cached_scene = Some((scene, bridge_in_sim));
                 if let Ok(mut data) = self.data.lock()
                     && data.bvh_geometry_revision == rev_key
                 {
@@ -571,11 +588,28 @@ impl ViewportLiveSlice {
         if next_hover == prev_hover {
             return false;
         }
+        let next_hovered_faces =
+            if let (Some(bid), Some(fid)) = (next_hover.body_id, next_hover.face_id) {
+                let scene_for_expand = if let Some((scene, bridge_in_sim)) = cached_scene {
+                    (in_sim || bridge_in_sim).then_some(scene)
+                } else {
+                    bridge.lock().ok().and_then(|guard| {
+                        (in_sim || guard.latest.in_sim_workspace)
+                            .then(|| Arc::clone(&guard.latest.scene))
+                    })
+                };
+                scene_for_expand.map_or_else(BTreeSet::new, |scene| {
+                    collect_coplanar_extremal_faces(&scene, bid, fid)
+                })
+            } else {
+                BTreeSet::new()
+            };
         if let Ok(mut data) = self.data.lock() {
-            if data.hover == next_hover {
+            if data.hover == next_hover && data.hovered_faces == next_hovered_faces {
                 return false;
             }
             data.hover = next_hover;
+            data.hovered_faces = next_hovered_faces;
             data.hover_dirty = true;
             self.bump_revision();
             true
@@ -853,7 +887,9 @@ impl ViewportLiveSlice {
         if data.hover_dirty {
             let in_sim =
                 state.workspace == WorkspaceMode::Sim || state.active_sim_collector.is_some();
-            let next_hovered_faces = if in_sim
+            let next_hovered_faces = if in_sim == data.in_sim {
+                data.hovered_faces.clone()
+            } else if in_sim
                 && let (Some(bid), Some(fid)) = (data.hover.body_id, data.hover.face_id)
             {
                 collect_coplanar_extremal_faces(&state.scene, bid, fid)
@@ -867,6 +903,7 @@ impl ViewportLiveSlice {
                 state.scene.selection.hovered_faces = next_hovered_faces;
                 state.bump_scene_revision();
             }
+            data.in_sim = in_sim;
             data.hover_dirty = false;
         }
         if data.sketch_dirty {

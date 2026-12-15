@@ -204,11 +204,17 @@ pub(super) fn state_render_digests(
     let _ = serde_json::to_writer(&mut w, &sim.supports);
     let _ = serde_json::to_writer(&mut w, &sim.loads);
     let _ = serde_json::to_writer(&mut w, &sim.mesh_controls);
+    let _ = serde_json::to_writer(&mut w, &sim.selected_node);
     dom_h.update(&[u8::from(
         sim.active_tab == crate::state::SimSetupTab::Results,
     )]);
     dom_h.update(&(sim.active_support_idx as u64).to_le_bytes());
     dom_h.update(&(sim.active_load_idx as u64).to_le_bytes());
+    hash_str(&mut dom_h, &sim.browser_filter);
+    dom_h.update(&[u8::from(sim.load_glyphs_visible)]);
+    dom_h.update(&(sim.thermal_bcs.len() as u64).to_le_bytes());
+    dom_h.update(&(sim.contacts.len() as u64).to_le_bytes());
+    dom_h.update(&(sim.bolt_preloads.len() as u64).to_le_bytes());
     hash_str(&mut dom_h, &sim.material_id);
     hash_str(&mut dom_h, &sim.material_name);
     hash_str(&mut dom_h, &sim.fixed_set);
@@ -273,6 +279,24 @@ pub(super) fn state_render_digests(
         &dt_modal
             .selected_config_id
             .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    if let Some(patch) = &state.copilot.pending_patch {
+        dom_h.update(&[1]);
+        hash_str(&mut dom_h, &patch.title);
+        hash_str(&mut dom_h, &patch.summary);
+        dom_h.update(&(patch.patch.ops.len() as u64).to_le_bytes());
+        dom_h.update(&patch.doc_revision.to_le_bytes());
+        hash_str(&mut dom_h, &patch.expected_doc_hash);
+        dom_h.update(&[u8::from(patch.revision_conflict)]);
+    } else {
+        dom_h.update(&[0]);
+    }
+    dom_h.update(&state.left_dock_width_px.unwrap_or(u32::MAX).to_le_bytes());
+    dom_h.update(
+        &state
+            .right_inspector_width_px
+            .unwrap_or(u32::MAX)
             .to_le_bytes(),
     );
 

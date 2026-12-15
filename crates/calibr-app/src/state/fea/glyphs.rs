@@ -22,10 +22,11 @@ const TANGENTIAL_FACE_Z_OFFSET_MM: f64 = 0.65;
 const FACE_TINT_OFFSET_MM: f64 = 0.04;
 const FACE_OUTLINE_OFFSET_MM: f64 = 0.08;
 
-/// Collects all coplanar B-Rep faces on `body_id` sharing the same axis-aligned extremal plane
-/// and outward normal as `(body_id, face_id)` (e.g. a boolean-unioned `X-min` wall split by a seam).
+/// Collects all coplanar planar B-Rep faces on `body_id` sharing the same unit outward normal
+/// and plane distance as `(body_id, face_id)` (including sloped, rotated, stepped interior,
+/// and axis-aligned extremal faces split by seams).
 ///
-/// Returns an empty set when `(body_id, face_id)` is curved or not on a planar extremal face.
+/// Returns an empty set when `(body_id, face_id)` is curved or non-planar.
 pub(crate) fn collect_coplanar_extremal_faces(
     scene: &CadScene,
     body_id: BodyId,
@@ -41,10 +42,10 @@ pub(crate) fn collect_coplanar_extremal_faces(
     struct FacePlaneStats {
         area2: f64,
         weighted_n: [f64; 3],
-        fmin: [f64; 3],
-        fmax: [f64; 3],
+        weighted_centroid: [f64; 3],
     }
 
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let mut body_min = [f64::INFINITY; 3];
     let mut body_max = [f64::NEG_INFINITY; 3];
     let mut stats: BTreeMap<FaceId, FacePlaneStats> = BTreeMap::new();
@@ -72,19 +73,17 @@ pub(crate) fn collect_coplanar_extremal_faces(
         let entry = stats.entry(fid).or_insert(FacePlaneStats {
             area2: 0.0,
             weighted_n: [0.0; 3],
-            fmin: [f64::INFINITY; 3],
-            fmax: [f64::NEG_INFINITY; 3],
+            weighted_centroid: [0.0; 3],
         });
         entry.area2 += area2;
         for k in 0..3 {
             entry.weighted_n[k] += cross[k];
+            entry.weighted_centroid[k] += area2 * ((p0[k] + p1[k] + p2[k]) / 3.0);
         }
         for p in [p0, p1, p2] {
             for k in 0..3 {
                 body_min[k] = body_min[k].min(p[k]);
                 body_max[k] = body_max[k].max(p[k]);
-                entry.fmin[k] = entry.fmin[k].min(p[k]);
-                entry.fmax[k] = entry.fmax[k].max(p[k]);
             }
         }
     }
@@ -96,57 +95,72 @@ pub(crate) fn collect_coplanar_extremal_faces(
         return BTreeSet::new();
     }
     let tn = normalized_or_fallback(target.weighted_n, [0.0; 3]);
-    let axis = if tn[0].abs() >= tn[1].abs() && tn[0].abs() >= tn[2].abs() {
-        0_usize
-    } else if tn[1].abs() >= tn[2].abs() {
-        1_usize
-    } else {
-        2_usize
-    };
-    if tn[axis].abs() < 0.99 {
+    if dot(tn, tn) < 0.5 {
         return BTreeSet::new();
     }
-    let span = (body_max[axis] - body_min[axis]).max(1.0);
+    let target_centroid = [
+        target.weighted_centroid[0] / target.area2,
+        target.weighted_centroid[1] / target.area2,
+        target.weighted_centroid[2] / target.area2,
+    ];
+    let d_target = dot(tn, target_centroid);
+    let span = (body_max[0] - body_min[0])
+        .max(body_max[1] - body_min[1])
+        .max(body_max[2] - body_min[2])
+        .max(1.0);
     let tol = (span * 1e-3).max(1e-2);
-    if (target.fmax[axis] - target.fmin[axis]) > tol {
-        return BTreeSet::new();
-    }
 
-    let want_max = tn[axis] > 0.0;
-    let target_ext = if want_max {
-        body_max[axis]
-    } else {
-        body_min[axis]
-    };
-    let target_coord = if want_max {
-        target.fmax[axis]
-    } else {
-        target.fmin[axis]
-    };
-    if (target_coord - target_ext).abs() > tol {
-        return BTreeSet::new();
-    }
-
-    let sign = if want_max { 1.0 } else { -1.0 };
-    let mut out = BTreeSet::new();
+    let mut candidates = BTreeSet::new();
     for (&fid, st) in &stats {
-        if st.area2 <= 1e-12 || (st.fmax[axis] - st.fmin[axis]) > tol {
-            continue;
-        }
-        let plane_coord = if want_max {
-            st.fmax[axis]
-        } else {
-            st.fmin[axis]
-        };
-        if (plane_coord - target_ext).abs() > tol {
+        if st.area2 <= 1e-12 {
             continue;
         }
         let fn_unit = normalized_or_fallback(st.weighted_n, [0.0; 3]);
-        if fn_unit[axis] * sign >= 0.99 {
-            out.insert((body_id, fid));
+        if dot(fn_unit, tn) < 0.995 {
+            continue;
+        }
+        let c_i = [
+            st.weighted_centroid[0] / st.area2,
+            st.weighted_centroid[1] / st.area2,
+            st.weighted_centroid[2] / st.area2,
+        ];
+        let d_i = dot(tn, c_i);
+        if (d_i - d_target).abs() <= tol {
+            candidates.insert(fid);
         }
     }
-    out
+    if !candidates.contains(&face_id) {
+        return BTreeSet::new();
+    }
+
+    // Verify planarity and coplanarity of every candidate face (including target) against the plane.
+    for (tri, &fid) in body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+    {
+        if !candidates.contains(&fid) {
+            continue;
+        }
+        let mut on_plane = true;
+        for &vi in tri {
+            if let Some(&p) = body.mesh.welded_positions.get(vi)
+                && (dot(tn, p) - d_target).abs() > tol
+            {
+                on_plane = false;
+                break;
+            }
+        }
+        if !on_plane {
+            candidates.remove(&fid);
+            if fid == face_id {
+                return BTreeSet::new();
+            }
+        }
+    }
+
+    candidates.into_iter().map(|fid| (body_id, fid)).collect()
 }
 
 impl StudioState {
@@ -174,19 +188,23 @@ impl StudioState {
             ThemeMode::Dark => [0.97, 0.44, 0.44, 1.0],
         };
 
+        let view_dir = camera_view_dir(&self.scene.camera);
+
         let supports = self.sim_setup.supports.clone();
         for sup in &supports {
             if !sup.enabled || sup.target.is_empty() {
                 continue;
             }
-            let target = resolve_glyph_target(&self.scene, &sup.target, (bmin, bmax), true);
-            emit_support_glyphs(
-                &mut self.scene.overlay_meshes,
-                sup,
-                &target,
-                arrow_len,
-                max_span,
-            );
+            for target in resolve_glyph_targets(&self.scene, &sup.target, (bmin, bmax), true) {
+                emit_support_glyphs(
+                    &mut self.scene.overlay_meshes,
+                    sup,
+                    &target,
+                    view_dir,
+                    arrow_len,
+                    max_span,
+                );
+            }
         }
 
         if self.sim_setup.load_glyphs_visible {
@@ -199,15 +217,22 @@ impl StudioState {
                 if !is_body && load.target.is_empty() {
                     continue;
                 }
-                let target = resolve_glyph_target(&self.scene, &load.target, (bmin, bmax), false);
-                if let Some((wa, wb, wt, label)) = emit_load_glyphs(
-                    &mut self.scene.overlay_meshes,
-                    load,
-                    &target,
-                    (bmin, bmax),
-                    arrow_len,
-                    max_span,
-                ) {
+                let targets = resolve_glyph_targets(&self.scene, &load.target, (bmin, bmax), false);
+                let mut primary_callout: Option<CalloutAnchor> = None;
+                for target in &targets {
+                    let callout = emit_load_glyphs(
+                        &mut self.scene.overlay_meshes,
+                        load,
+                        target,
+                        (bmin, bmax),
+                        arrow_len,
+                        max_span,
+                    );
+                    if primary_callout.is_none() {
+                        primary_callout = callout;
+                    }
+                }
+                if let Some((wa, wb, wt, label)) = primary_callout {
                     let clamped_wt =
                         clamp_callout_world_pos(&self.scene.camera, self.viewport_size, wt, &label);
                     self.colored_callouts
@@ -225,7 +250,6 @@ impl StudioState {
                 if !tbc.enabled || tbc.target.is_empty() {
                     continue;
                 }
-                let target = resolve_glyph_target(&self.scene, &tbc.target, (bmin, bmax), false);
                 let (tint, frame) = match tbc.kind {
                     SimThermalBcKind::FixedTemp => {
                         if tbc.temperature_c >= 30.0 {
@@ -241,14 +265,16 @@ impl StudioState {
                         ([0.16, 0.80, 0.84, 0.34], [0.20, 0.86, 0.90, 0.96])
                     }
                 };
-                emit_target_tint_and_frame(
-                    &mut self.scene.overlay_meshes,
-                    &target,
-                    tint,
-                    frame,
-                    None,
-                    arrow_len,
-                );
+                for target in resolve_glyph_targets(&self.scene, &tbc.target, (bmin, bmax), false) {
+                    emit_target_tint_and_frame(
+                        &mut self.scene.overlay_meshes,
+                        &target,
+                        tint,
+                        frame,
+                        None,
+                        arrow_len,
+                    );
+                }
             }
         }
 
@@ -271,28 +297,23 @@ impl StudioState {
                     continue;
                 }
                 if !contact.master_target.is_empty() {
-                    let tgt = resolve_glyph_target(
+                    for tgt in resolve_glyph_targets(
                         &self.scene,
                         &contact.master_target,
                         (bmin, bmax),
                         false,
-                    );
-                    emit_target_tint_and_frame(
-                        &mut self.scene.overlay_meshes,
-                        &tgt,
-                        [0.16, 0.68, 0.96, 0.30],
-                        [0.20, 0.74, 0.98, 0.94],
-                        None,
-                        arrow_len,
-                    );
+                    ) {
+                        emit_target_tint_and_frame(
+                            &mut self.scene.overlay_meshes,
+                            &tgt,
+                            [0.16, 0.68, 0.96, 0.30],
+                            [0.20, 0.74, 0.98, 0.94],
+                            None,
+                            arrow_len,
+                        );
+                    }
                 }
                 if !contact.slave_target.is_empty() {
-                    let tgt = resolve_glyph_target(
-                        &self.scene,
-                        &contact.slave_target,
-                        (bmin, bmax),
-                        false,
-                    );
                     let (tint, frame) = if !self.sim_setup.contact_pair_results.is_empty() {
                         let any_stick = self
                             .sim_setup
@@ -314,14 +335,21 @@ impl StudioState {
                     } else {
                         ([0.86, 0.30, 0.90, 0.30], [0.90, 0.36, 0.94, 0.94])
                     };
-                    emit_target_tint_and_frame(
-                        &mut self.scene.overlay_meshes,
-                        &tgt,
-                        tint,
-                        frame,
-                        None,
-                        arrow_len,
-                    );
+                    for tgt in resolve_glyph_targets(
+                        &self.scene,
+                        &contact.slave_target,
+                        (bmin, bmax),
+                        false,
+                    ) {
+                        emit_target_tint_and_frame(
+                            &mut self.scene.overlay_meshes,
+                            &tgt,
+                            tint,
+                            frame,
+                            None,
+                            arrow_len,
+                        );
+                    }
                 }
             }
         }
@@ -332,43 +360,44 @@ impl StudioState {
                 if !bolt.enabled || bolt.target.is_empty() {
                     continue;
                 }
-                let tgt = resolve_glyph_target(&self.scene, &bolt.target, (bmin, bmax), false);
                 let bolt_col = if self.sim_setup.flange_separated == Some(true) {
                     [0.94, 0.24, 0.22, 0.96]
                 } else {
                     [0.98, 0.64, 0.14, 0.96]
                 };
-                emit_target_tint_and_frame(
-                    &mut self.scene.overlay_meshes,
-                    &tgt,
-                    [bolt_col[0], bolt_col[1], bolt_col[2], 0.28],
-                    bolt_col,
-                    None,
-                    arrow_len,
-                );
-                let ax = bolt.bolt_axis.unwrap_or(tgt.normal);
-                let len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2])
-                    .sqrt()
-                    .max(1e-9);
-                let u = [ax[0] / len, ax[1] / len, ax[2] / len];
-                let mut builder = OverlayMeshBuilder::default();
-                let a_len = arrow_len * 0.75;
-                let tip_a = tgt.centroid;
-                let tail_a = [
-                    tip_a[0] + u[0] * a_len,
-                    tip_a[1] + u[1] * a_len,
-                    tip_a[2] + u[2] * a_len,
-                ];
-                let neg_u = [-u[0], -u[1], -u[2]];
-                builder.push_arrow(tail_a, tip_a, neg_u, a_len, true);
-                let tail_b = [
-                    tip_a[0] - u[0] * a_len,
-                    tip_a[1] - u[1] * a_len,
-                    tip_a[2] - u[2] * a_len,
-                ];
-                builder.push_arrow(tail_b, tip_a, u, a_len, true);
-                if !builder.indices.is_empty() {
-                    self.scene.overlay_meshes.push(builder.into_mesh(bolt_col));
+                for tgt in resolve_glyph_targets(&self.scene, &bolt.target, (bmin, bmax), false) {
+                    emit_target_tint_and_frame(
+                        &mut self.scene.overlay_meshes,
+                        &tgt,
+                        [bolt_col[0], bolt_col[1], bolt_col[2], 0.28],
+                        bolt_col,
+                        None,
+                        arrow_len,
+                    );
+                    let ax = bolt.bolt_axis.unwrap_or(tgt.normal);
+                    let len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2])
+                        .sqrt()
+                        .max(1e-9);
+                    let u = [ax[0] / len, ax[1] / len, ax[2] / len];
+                    let mut builder = OverlayMeshBuilder::default();
+                    let a_len = arrow_len * 0.75;
+                    let tip_a = tgt.centroid;
+                    let tail_a = [
+                        tip_a[0] + u[0] * a_len,
+                        tip_a[1] + u[1] * a_len,
+                        tip_a[2] + u[2] * a_len,
+                    ];
+                    let neg_u = [-u[0], -u[1], -u[2]];
+                    builder.push_arrow(tail_a, tip_a, neg_u, a_len, true);
+                    let tail_b = [
+                        tip_a[0] - u[0] * a_len,
+                        tip_a[1] - u[1] * a_len,
+                        tip_a[2] - u[2] * a_len,
+                    ];
+                    builder.push_arrow(tail_b, tip_a, u, a_len, true);
+                    if !builder.indices.is_empty() {
+                        self.scene.overlay_meshes.push(builder.into_mesh(bolt_col));
+                    }
                 }
             }
         }
@@ -385,18 +414,24 @@ impl StudioState {
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let view_dir = camera_view_dir(&self.scene.camera);
         let mut out = Vec::new();
         for sup in &self.sim_setup.supports {
             if !sup.enabled || sup.target.is_empty() {
                 continue;
             }
-            let target = resolve_glyph_target(&self.scene, &sup.target, (bmin, bmax), true);
+            let Some(target) = resolve_glyph_targets(&self.scene, &sup.target, (bmin, bmax), true)
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
             let n = sup.normal.map_or(target.normal, |ov| {
                 normalized_or_fallback(ov, target.normal)
             });
             let (tu, tv) = orthonormal_tangent_basis(n);
             let anchor = if let Some((_, edge_len, edge_mid, _)) =
-                sample_visible_support_edge(&target, tu, tv, 7)
+                sample_visible_support_edge(&target, tu, tv, view_dir, 7)
             {
                 let tri_len = (edge_len / 7.0 * 0.36).clamp(2.4, 3.8);
                 [
@@ -587,33 +622,49 @@ fn fallback_face_anchor_normal(
     }
 }
 
-fn resolve_glyph_target(
-    scene: &calibr::view::CadScene,
-    region: &SimTargetRegion,
+fn resolve_single_face_target(
+    scene: &CadScene,
+    label: &str,
     bbox: ([f64; 3], [f64; 3]),
     is_support: bool,
 ) -> GlyphTargetInfo {
+    let geom = face_geometry_metrics(scene, label);
+    let (centroid, normal, bounds) = geom.as_ref().map_or_else(
+        || {
+            let (pt, n) = fallback_face_anchor_normal(label, bbox, is_support);
+            (pt, n, bbox)
+        },
+        |g| (g.centroid, g.normal, g.bounds),
+    );
+    GlyphTargetInfo {
+        centroid,
+        normal,
+        bounds,
+        face_geom: geom,
+        patch: None,
+    }
+}
+
+fn resolve_glyph_targets(
+    scene: &CadScene,
+    region: &SimTargetRegion,
+    bbox: ([f64; 3], [f64; 3]),
+    is_support: bool,
+) -> Vec<GlyphTargetInfo> {
     match region {
         SimTargetRegion::Faces(labels) => {
-            let first = labels
+            let non_empty: Vec<&str> = labels
                 .iter()
-                .find(|l| !l.trim().is_empty())
-                .map_or("", String::as_str);
-            let geom = face_geometry_metrics(scene, first);
-            let (centroid, normal, bounds) = geom.as_ref().map_or_else(
-                || {
-                    let (pt, n) = fallback_face_anchor_normal(first, bbox, is_support);
-                    (pt, n, bbox)
-                },
-                |g| (g.centroid, g.normal, g.bounds),
-            );
-            GlyphTargetInfo {
-                centroid,
-                normal,
-                bounds,
-                face_geom: geom,
-                patch: None,
+                .map(String::as_str)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                return vec![resolve_single_face_target(scene, "", bbox, is_support)];
             }
+            non_empty
+                .into_iter()
+                .map(|lbl| resolve_single_face_target(scene, lbl, bbox, is_support))
+                .collect()
         }
         SimTargetRegion::CircularPatch {
             face,
@@ -626,7 +677,7 @@ fn resolve_glyph_target(
                 |g| (g.normal, g.bounds),
             );
             let center = snap_point_to_geom(*center_mm, geom.as_ref());
-            GlyphTargetInfo {
+            vec![GlyphTargetInfo {
                 centroid: center,
                 normal,
                 bounds,
@@ -635,7 +686,7 @@ fn resolve_glyph_target(
                     center_mm: center,
                     diameter_mm: *diameter_mm,
                 }),
-            }
+            }]
         }
         SimTargetRegion::RectPatch {
             face,
@@ -650,7 +701,7 @@ fn resolve_glyph_target(
                 |g| (g.normal, g.bounds),
             );
             let center = snap_point_to_geom(*center_mm, geom.as_ref());
-            GlyphTargetInfo {
+            vec![GlyphTargetInfo {
                 centroid: center,
                 normal,
                 bounds,
@@ -661,28 +712,28 @@ fn resolve_glyph_target(
                     height_mm: *height_mm,
                     tangent_u: *tangent_u,
                 }),
-            }
+            }]
         }
-        SimTargetRegion::Point { pos_mm } => GlyphTargetInfo {
+        SimTargetRegion::Point { pos_mm } => vec![GlyphTargetInfo {
             centroid: *pos_mm,
             normal: [0.0, 0.0, 1.0],
             bounds: bbox,
             face_geom: None,
             patch: Some(GlyphPatch::Point { pos_mm: *pos_mm }),
-        },
+        }],
         SimTargetRegion::AllBodies => {
             let mid = [
                 0.5 * (bbox.0[0] + bbox.1[0]),
                 0.5 * (bbox.0[1] + bbox.1[1]),
                 0.5 * (bbox.0[2] + bbox.1[2]),
             ];
-            GlyphTargetInfo {
+            vec![GlyphTargetInfo {
                 centroid: mid,
                 normal: [0.0, 0.0, 1.0],
                 bounds: bbox,
                 face_geom: None,
                 patch: Some(GlyphPatch::AllBodies),
-            }
+            }]
         }
     }
 }
@@ -896,7 +947,7 @@ fn emit_target_tint_and_frame(
             if !tint.indices.is_empty() {
                 overlays.push(tint.into_mesh(tint_color));
             }
-            let tube_r = (r * 0.08).clamp(0.25, arrow_len * 0.04);
+            let tube_r = (r * 0.08).clamp(0.25, (arrow_len * 0.04).max(0.25));
             let mut ring = OverlayMeshBuilder::default();
             let ring_c = [
                 c[0] + n[0] * (tube_r * 0.6),
@@ -931,7 +982,8 @@ fn emit_target_tint_and_frame(
             if !tint.indices.is_empty() {
                 overlays.push(tint.into_mesh(tint_color));
             }
-            let tube_r = (width_mm.min(*height_mm) * 0.035).clamp(0.25, arrow_len * 0.04);
+            let tube_r =
+                (width_mm.min(*height_mm) * 0.035).clamp(0.25, (arrow_len * 0.04).max(0.25));
             let lift = [
                 n[0] * tube_r * 0.6,
                 n[1] * tube_r * 0.6,
@@ -981,10 +1033,23 @@ fn normalized_or_fallback(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
+fn camera_view_dir(camera: &OrbitCamera) -> [f64; 3] {
+    let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+    normalized_or_fallback(
+        [
+            camera.eye[0] - camera.target[0],
+            camera.eye[1] - camera.target[1],
+            camera.eye[2] - camera.target[2],
+        ],
+        [inv_sqrt3, -inv_sqrt3, inv_sqrt3],
+    )
+}
+
 fn emit_support_glyphs(
     overlays: &mut Vec<OverlayMesh3d>,
     sup: &SimSupportItem,
     info: &GlyphTargetInfo,
+    view_dir: [f64; 3],
     arrow_len: f64,
     max_span: f64,
 ) {
@@ -998,7 +1063,7 @@ fn emit_support_glyphs(
         .and_then(|fg| face_uv_spans(fg, tu, tv).map(|(u0, u1, v0, v1)| (u1 - u0, v1 - v0)))
         .unwrap_or((arrow_len, arrow_len));
     let min_face_dim = u_span.min(v_span).max(4.0);
-    let glyph_r = (min_face_dim * 0.16).clamp(1.0, arrow_len * 0.14);
+    let glyph_r = (min_face_dim * 0.16).clamp(1.0, (arrow_len * 0.14).max(1.0));
 
     let (tint_color, solid_color) = match sup.kind {
         SimSupportKind::Fixed => (FIXED_SUPPORT_BLUE_TINT, FIXED_SUPPORT_BLUE_SOLID),
@@ -1025,7 +1090,7 @@ fn emit_support_glyphs(
     match sup.kind {
         SimSupportKind::Fixed => {
             if let Some((edge_pts, edge_len, _, edge_dir)) =
-                sample_visible_support_edge(info, tu, tv, 7)
+                sample_visible_support_edge(info, tu, tv, view_dir, 7)
             {
                 let tri_len = (edge_len / 7.0 * 0.36).clamp(2.4, 3.8);
                 let half_h = (tri_len * 0.52).clamp(1.25, 1.95);
@@ -1038,8 +1103,8 @@ fn emit_support_glyphs(
                     ];
                     builder.push_triangular_wedge(apex, n, edge_dir, tri_len, half_h, thickness);
                 }
-                let iso_dot = n[0] - n[1] + n[2];
-                if iso_dot > 0.15 {
+                let view_dot = n[0] * view_dir[0] + n[1] * view_dir[1] + n[2] * view_dir[2];
+                if view_dot > 0.15 {
                     let cone_h = glyph_r * 1.45;
                     for pt in pts {
                         let apex = [
@@ -1098,8 +1163,9 @@ fn emit_support_glyphs(
         SimSupportKind::Pin => {
             let ax = normalized_or_fallback(sup.axis_dir, n);
             let (pu, pv) = orthonormal_tangent_basis(ax);
-            let ring_r = (min_face_dim * 0.32).clamp(glyph_r * 1.3, arrow_len * 0.45);
-            let tube_r = (ring_r * 0.14).clamp(0.35, arrow_len * 0.04);
+            let ring_r =
+                (min_face_dim * 0.32).clamp(glyph_r * 1.3, (arrow_len * 0.45).max(glyph_r * 1.3));
+            let tube_r = (ring_r * 0.14).clamp(0.35, (arrow_len * 0.04).max(0.35));
             let half_off = ring_r * 0.32;
             for sgn in [-1.0_f64, 1.0_f64] {
                 let c = [
@@ -1190,7 +1256,7 @@ fn emit_support_glyphs(
         SimSupportKind::ElasticWinkler => {
             let coil_h = arrow_len * 0.52;
             let coil_r = glyph_r * 0.65;
-            let wire_r = (coil_r * 0.22).clamp(0.22, arrow_len * 0.028);
+            let wire_r = (coil_r * 0.22).clamp(0.22, (arrow_len * 0.028).max(0.22));
             let steps = 8_usize;
             for pt in pts {
                 let mut prev = [
@@ -1723,37 +1789,42 @@ fn clamp_callout_world_pos(
     );
 
     let mut pos = wt;
-    let est_pill_w = (label.chars().count() as f32 * 8.4 + 28.0).max(96.0);
-    let max_x = (vp_w as f32 - est_pill_w - 14.0).max(14.0);
-    if pt[0] > max_x
+    let dpi_scale: f32 = if vp_w >= 1400 { 2.0 } else { 1.0 };
+    let est_pill_w = (label.chars().count() as f32 * 8.4 + 28.0).max(96.0) * dpi_scale;
+    let min_x = 14.0_f32;
+    let max_x = (vp_w as f32 - est_pill_w - 14.0).max(min_x);
+    let target_x = pt[0].clamp(min_x, max_x);
+    if (target_x - pt[0]).abs() > 1e-3
         && let Some(p_r) = camera.project_point(
             [pos[0] + right[0], pos[1] + right[1], pos[2] + right[2]],
             vp_w,
             vp_h,
         )
     {
-        let px_per_mm = (p_r[0] - pt[0]).abs();
-        if px_per_mm > 1e-3 {
-            let shift_mm = f64::from((pt[0] - max_x) / px_per_mm);
+        let dx_per_mm = p_r[0] - pt[0];
+        if dx_per_mm.abs() > 1e-3 {
+            let shift_mm = f64::from((target_x - pt[0]) / dx_per_mm);
             pos = [
-                pos[0] - right[0] * shift_mm,
-                pos[1] - right[1] * shift_mm,
-                pos[2] - right[2] * shift_mm,
+                pos[0] + right[0] * shift_mm,
+                pos[1] + right[1] * shift_mm,
+                pos[2] + right[2] * shift_mm,
             ];
         }
     }
     if let Some(pt2) = camera.project_point(pos, vp_w, vp_h) {
-        let max_y = (vp_h as f32 - 14.0).max(48.0);
-        if pt2[1] > max_y
+        let min_y = 56.0_f32;
+        let max_y = (vp_h as f32 - 14.0).max(min_y);
+        let target_y = pt2[1].clamp(min_y, max_y);
+        if (target_y - pt2[1]).abs() > 1e-3
             && let Some(p_u) = camera.project_point(
                 [pos[0] + cam_up[0], pos[1] + cam_up[1], pos[2] + cam_up[2]],
                 vp_w,
                 vp_h,
             )
         {
-            let px_per_mm = (pt2[1] - p_u[1]).abs();
-            if px_per_mm > 1e-3 {
-                let shift_mm = f64::from((pt2[1] - max_y) / px_per_mm);
+            let dy_per_mm = p_u[1] - pt2[1];
+            if dy_per_mm.abs() > 1e-3 {
+                let shift_mm = f64::from((target_y - pt2[1]) / dy_per_mm);
                 pos = [
                     pos[0] + cam_up[0] * shift_mm,
                     pos[1] + cam_up[1] * shift_mm,
@@ -1771,6 +1842,7 @@ fn sample_visible_support_edge(
     info: &GlyphTargetInfo,
     tu: [f64; 3],
     tv: [f64; 3],
+    view_dir: [f64; 3],
     count: usize,
 ) -> Option<VisibleSupportEdge> {
     if info.patch.is_some() || count == 0 {
@@ -1833,15 +1905,15 @@ fn sample_visible_support_edge(
             u_span,
         )
     };
-    let iso_score = |(a, b): ([f64; 3], [f64; 3])| {
+    let view_score = |(a, b): ([f64; 3], [f64; 3])| {
         let mid = [
             0.5 * (a[0] + b[0]) - c[0],
             0.5 * (a[1] + b[1]) - c[1],
             0.5 * (a[2] + b[2]) - c[2],
         ];
-        mid[0] - mid[1] + mid[2]
+        mid[0] * view_dir[0] + mid[1] * view_dir[1] + mid[2] * view_dir[2]
     };
-    let (e0, e1) = if iso_score(cand_a) >= iso_score(cand_b) {
+    let (e0, e1) = if view_score(cand_a) >= view_score(cand_b) {
         cand_a
     } else {
         cand_b
@@ -1872,17 +1944,42 @@ fn sample_visible_support_edge(
     Some((pts, edge_len, mid, edge_dir))
 }
 
+fn quantize_tint_vertex(p: [f64; 3]) -> [i64; 3] {
+    [
+        (p[0] * 10_000.0).round() as i64,
+        (p[1] * 10_000.0).round() as i64,
+        (p[2] * 10_000.0).round() as i64,
+    ]
+}
+
 fn build_face_tint_mesh(
     geom: &FaceLoadGeometry,
-    normal: [f64; 3],
+    fallback_normal: [f64; 3],
     offset: f64,
     color: [f32; 4],
 ) -> Option<OverlayMesh3d> {
     if geom.triangles.is_empty() {
         return None;
     }
-    let shift = [normal[0] * offset, normal[1] * offset, normal[2] * offset];
-    let n_f32 = [normal[0] as f32, normal[1] as f32, normal[2] as f32];
+    let mut vertex_normals: BTreeMap<[i64; 3], [f64; 3]> = BTreeMap::new();
+    for &[p0, p1, p2] in &geom.triangles {
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for p in [p0, p1, p2] {
+            let acc = vertex_normals
+                .entry(quantize_tint_vertex(p))
+                .or_insert([0.0; 3]);
+            acc[0] += cross[0];
+            acc[1] += cross[1];
+            acc[2] += cross[2];
+        }
+    }
+
     let mut positions = Vec::with_capacity(geom.triangles.len() * 3);
     let mut normals = Vec::with_capacity(geom.triangles.len() * 3);
     let mut indices = Vec::with_capacity(geom.triangles.len());
@@ -1890,9 +1987,18 @@ fn build_face_tint_mesh(
         let Ok(base) = u32::try_from(positions.len()) else {
             break;
         };
-        for p in tri {
-            positions.push([p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]]);
-            normals.push(n_f32);
+        for &p in tri {
+            let acc = vertex_normals
+                .get(&quantize_tint_vertex(p))
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let vn = normalized_or_fallback(acc, fallback_normal);
+            positions.push([
+                p[0] + vn[0] * offset,
+                p[1] + vn[1] * offset,
+                p[2] + vn[2] * offset,
+            ]);
+            normals.push([vn[0] as f32, vn[1] as f32, vn[2] as f32]);
         }
         indices.push([base, base + 1, base + 2]);
     }
@@ -2432,6 +2538,10 @@ pub(crate) fn sample_face_grid_adaptive(
         (2_u32, 3_u32)
     };
 
+    let max_span = u_span.max(v_span);
+    let tol = (max_span * 0.015).max(0.5);
+    let tol_sq = tol * tol;
+
     let mut out = Vec::with_capacity((nu * nv) as usize);
     for row in 0..nv {
         let vf = if nv <= 1 {
@@ -2463,12 +2573,31 @@ pub(crate) fn sample_face_grid_adaptive(
                         best_pt = cand;
                     }
                 }
+                if best_d2 > tol_sq {
+                    continue;
+                }
                 best_pt
             };
             out.push([
                 snapped[0] + normal[0] * pad,
                 snapped[1] + normal[1] * pad,
                 snapped[2] + normal[2] * pad,
+            ]);
+        }
+    }
+    if out.is_empty() && !geom.triangles.is_empty() {
+        let target_count = ((nu * nv) as usize).max(1);
+        let step = (geom.triangles.len() / target_count).max(1);
+        for tri in geom.triangles.iter().step_by(step).take(target_count) {
+            let c = [
+                (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
+                (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,
+                (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0,
+            ];
+            out.push([
+                c[0] + normal[0] * pad,
+                c[1] + normal[1] * pad,
+                c[2] + normal[2] * pad,
             ]);
         }
     }

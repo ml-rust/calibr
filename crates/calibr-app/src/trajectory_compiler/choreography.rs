@@ -217,7 +217,6 @@ fn select_sim_browser_node_for_choreography(
     renderer: &mut PersistentStudioRenderer,
     state: &mut StudioState,
     selection: SimBrowserSelection,
-    expected_dom_id: &str,
 ) -> Result<(), String> {
     state.sim_setup.selected_node = selection;
     state.sim_setup.active_tab = if matches!(selection, SimBrowserSelection::Results) {
@@ -263,15 +262,6 @@ fn select_sim_browser_node_for_choreography(
         }
     }
     let _ = renderer.render_frame(state, false, None)?;
-    if renderer.element_rect_physical(expected_dom_id).is_none() {
-        // `state_render_digests` hashes `expanded_*` and `focused_semantic_id` rather than
-        // `sim_setup.selected_node`; nudge focus once when `expanded_*` happened to match.
-        let prev_focus = state.focused_semantic_id.take();
-        state.focused_semantic_id = Some("__sim_sel_sync".to_owned());
-        let _ = renderer.render_frame(state, false, None)?;
-        state.focused_semantic_id = prev_focus;
-        let _ = renderer.render_frame(state, false, None)?;
-    }
     Ok(())
 }
 
@@ -303,12 +293,7 @@ where
     let mut cur_ptr = initial_pointer;
 
     if trigger_id == "sim.element_order" {
-        select_sim_browser_node_for_choreography(
-            renderer,
-            state,
-            SimBrowserSelection::GlobalMesh,
-            trigger_id,
-        )?;
+        select_sim_browser_node_for_choreography(renderer, state, SimBrowserSelection::GlobalMesh)?;
     }
 
     if let Some(trigger_pos) =
@@ -412,12 +397,7 @@ where
     state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
     let mut cur_ptr = initial_pointer;
 
-    select_sim_browser_node_for_choreography(
-        renderer,
-        state,
-        SimBrowserSelection::Material(0),
-        "sim.material",
-    )?;
+    select_sim_browser_node_for_choreography(renderer, state, SimBrowserSelection::Material(0))?;
 
     if let Some(trigger_pos) =
         resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "sim.material")
@@ -816,7 +796,7 @@ where
         SimCollectorTarget::Load => SimBrowserSelection::Load(0),
         _ => SimBrowserSelection::StudySettings,
     };
-    select_sim_browser_node_for_choreography(renderer, state, desired_selection, collector_id)?;
+    select_sim_browser_node_for_choreography(renderer, state, desired_selection)?;
 
     if let Some(collector_pos) =
         resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, collector_id)

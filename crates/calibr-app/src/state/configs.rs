@@ -74,6 +74,10 @@ impl StudioState {
         let patch = CstPatch::single(PatchOp::SetActiveConfig(Some(target_cfg.id)));
         self.history
             .apply_patch(patch, format!("Config {}", target_cfg.name))?;
+        self.copilot.preview_ghost_bodies.clear();
+        if let Some(pending) = self.copilot.pending_patch.as_mut() {
+            pending.revision_conflict = true;
+        }
         self.sync_configs_from_doc();
 
         // Reflect resolved FamilyTable parameter values in the sidebar parameter table.
@@ -160,6 +164,10 @@ impl StudioState {
         let patch = CstPatch::new(ops);
         self.history
             .apply_patch(patch, format!("Design Table: {cfg_name}"))?;
+        self.copilot.preview_ghost_bodies.clear();
+        if let Some(pending) = self.copilot.pending_patch.as_mut() {
+            pending.revision_conflict = true;
+        }
         self.sync_configs_from_doc();
         self.sync_params_from_history();
         if !self.history.doc.features().is_empty() {

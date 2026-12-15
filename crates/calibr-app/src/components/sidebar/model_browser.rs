@@ -192,9 +192,9 @@ fn collect_pending_patch_tree_badges(app: &StudioState) -> (DiffBadgeMap, DiffBa
 
     for (bid, sbody) in &app.copilot.preview_ghost_bodies {
         let badge = match (sbody.diff_highlight, sbody.diff_tag) {
+            (_, DiffTag::Modified) => Some(("Δ", "warn")),
             (DiffHighlight::Added, _) | (_, DiffTag::Added) => Some(("+", "ok")),
             (DiffHighlight::Removed, _) | (_, DiffTag::Removed) => Some(("−", "err")),
-            (DiffHighlight::None, DiffTag::Modified) => Some(("Δ", "warn")),
             (DiffHighlight::None, DiffTag::Unchanged) => None,
         };
         if let Some(b) = badge {
@@ -2601,5 +2601,47 @@ pub(super) fn ModelBrowser() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_pending_patch_tree_badges;
+    use crate::document::upsert_param_patch;
+    use crate::error::AppError;
+    use crate::state::StudioState;
+    use calibr::view::{DiffHighlight, DiffTag};
+
+    #[test]
+    fn collect_pending_patch_tree_badges_marks_positive_growth_modified_body_with_delta()
+    -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        let bid = *state
+            .scene
+            .bodies
+            .keys()
+            .next()
+            .ok_or_else(|| AppError::Render("expected body in scene".to_owned()))?;
+
+        state.copilot_stage_dry_run_patch(
+            "Grow height",
+            "16 -> 24 mm",
+            upsert_param_patch("height", "24 mm"),
+            "OK",
+            "SF +",
+        )?;
+
+        let ghost = state
+            .copilot
+            .preview_ghost_bodies
+            .get(&bid)
+            .ok_or_else(|| AppError::Render("expected ghost body preview".to_owned()))?;
+        assert_eq!(ghost.diff_highlight, DiffHighlight::Added);
+        assert_eq!(ghost.diff_tag, DiffTag::Modified);
+
+        let (_feature_badges, body_badges) = collect_pending_patch_tree_badges(&state);
+        assert_eq!(body_badges.get(&bid.0), Some(&("Δ", "warn")));
+        Ok(())
     }
 }

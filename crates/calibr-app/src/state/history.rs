@@ -83,7 +83,14 @@ impl StudioState {
                 patch.ops.push(PatchOp::SetRollbackCursor(Some(fid)));
             }
         }
+        let had_ops = !patch.is_empty();
         self.history.apply_patch(patch, label)?;
+        if had_ops {
+            self.copilot.preview_ghost_bodies.clear();
+            if let Some(pending) = self.copilot.pending_patch.as_mut() {
+                pending.revision_conflict = true;
+            }
+        }
         self.sync_params_from_history();
         if !self.history.doc.features().is_empty() {
             let _ = self.evaluate_and_sync_scene()?;

@@ -11,10 +11,10 @@ use calibr::ai::{
     BodyDiff, CadCommand, DiffStatus, ModelDiff, OptimizeGoal, all_command_metadata,
     parse_optimize_goal_from_prompt, preview_patch_diff,
 };
-use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
+use calibr::features::{BodyState, EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::model::{BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::sketch::{Sketch2d, analyze_sketch};
-use calibr::view::{CadScene, DiffHighlight, DiffTag};
+use calibr::view::{CadScene, DiffHighlight, DiffTag, DisplayMaterial, SceneBody};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
     STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY, STATE_URI_SKETCH_DIAGNOSTICS,
@@ -145,6 +145,31 @@ impl StudioState {
         false
     }
 
+    /// Returns the active body's FEA material density in `kg/m^3`, falling back to `2_700.0`.
+    #[must_use]
+    pub fn active_material_density_kg_m3(&self) -> f64 {
+        let density = self
+            .sim_setup
+            .effective_material_for_body(self.active_body_id())
+            .density_kg_m3;
+        if density.is_finite() && density > 0.0 {
+            density
+        } else {
+            2_700.0
+        }
+    }
+
+    #[must_use]
+    fn preview_eval_config(&self, density_override: Option<f64>) -> EvaluatorConfig {
+        let density = density_override
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or_else(|| self.active_material_density_kg_m3());
+        EvaluatorConfig {
+            density_kg_m3: density,
+            ..EvaluatorConfig::default()
+        }
+    }
+
     /// Clears all staged ghost-diff preview bodies without mutating `self.scene.bodies`.
     fn clear_scene_diff_highlights(&mut self) {
         self.copilot.preview_ghost_bodies.clear();
@@ -152,7 +177,11 @@ impl StudioState {
 
     /// Evaluates a cloned copy of `self.history.doc` with `patch` applied non-destructively,
     /// returning the post-patch B-Rep [`PartEvaluation`] for true ghost-diff scene preview.
-    fn evaluate_patched_document(&self, patch: &CstPatch) -> Option<PartEvaluation> {
+    fn evaluate_patched_document(
+        &self,
+        patch: &CstPatch,
+        eval_cfg: &EvaluatorConfig,
+    ) -> Option<PartEvaluation> {
         let mut staged = self.history.doc.clone();
         staged.apply_patch(patch).ok()?;
         let mut sketches = self.active_sketches_map();
@@ -175,19 +204,18 @@ impl StudioState {
                 }
             }
         }
-        evaluate_document(
-            &staged,
-            self.active_config_id,
-            &sketches,
-            &EvaluatorConfig::default(),
-        )
-        .ok()
+        evaluate_document(&staged, self.active_config_id, &sketches, eval_cfg).ok()
     }
 
     /// Applies true B-Rep ghost-diff preview geometry and per-body highlights derived from a
     /// non-destructive dry-run evaluation of `patch`, falling back cleanly to op-based
     /// classification if dry-run evaluation fails.
-    fn apply_pending_patch_diff_highlights(&mut self, patch: &CstPatch, diff: &ModelDiff) {
+    fn apply_pending_patch_diff_highlights(
+        &mut self,
+        patch: &CstPatch,
+        diff: &ModelDiff,
+        eval_cfg: &EvaluatorConfig,
+    ) {
         self.clear_scene_diff_highlights();
         let baseline_ids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
         let fallback_body = if baseline_ids.is_empty() {
@@ -205,8 +233,11 @@ impl StudioState {
         let diff_by_body: BTreeMap<BodyId, &BodyDiff> =
             diff.bodies.iter().map(|bd| (bd.id, bd)).collect();
 
-        if let Some(post_eval) = self.evaluate_patched_document(patch) {
-            // 1. Tag baseline bodies as Removed or Modified (growing -> Added, shrinking -> Removed).
+        if let Some(post_eval) = self.evaluate_patched_document(patch, eval_cfg) {
+            let mut scratch_scene = CadScene::new();
+            scratch_scene.camera = self.scene.camera;
+
+            // 1. Tag baseline bodies as Removed or Modified, tessellating post-patch B-Rep geometry.
             for bid in &baseline_ids {
                 let Some(post_body) = post_eval.bodies.get(bid) else {
                     if !self.assembly_components.contains_key(bid)
@@ -241,49 +272,30 @@ impl StudioState {
                 let op_modified = op_status.is_some_and(|s| s != DiffStatus::Unchanged);
 
                 if (geom_changed || op_modified)
-                    && let Some(mut body) = self.scene.bodies.get(bid).cloned()
+                    && let Some(orig) = self.scene.bodies.get(bid)
                 {
-                    body.diff_tag = DiffTag::Modified;
-                    body.diff_highlight = modified_diff_highlight(vol_delta, op_status);
-                    self.copilot.preview_ghost_bodies.insert(*bid, body);
+                    let highlight = modified_diff_highlight(vol_delta, op_status);
+                    let mut ghost =
+                        tessellate_ghost_body(&mut scratch_scene, *bid, post_body, orig.material)
+                            .unwrap_or_else(|| orig.clone());
+                    ghost.visible = orig.visible;
+                    ghost.is_fastener = orig.is_fastener;
+                    ghost.diff_tag = DiffTag::Modified;
+                    ghost.diff_highlight = highlight;
+                    self.copilot.preview_ghost_bodies.insert(*bid, ghost);
                 }
             }
 
             // 2. Tessellate newly created post-patch bodies on a scratch scene as translucent ghost meshes.
             let mut ghost_idx = self.scene.bodies.len();
-            let mut scratch_scene = CadScene::new();
             for (&bid, body_state) in &post_eval.bodies {
                 if self.scene.bodies.contains_key(&bid) {
                     continue;
                 }
                 let mat = default_material_for_index(ghost_idx);
                 ghost_idx += 1;
-                let ghost_name = body_state.name.clone();
-                let is_open_surface = body_state.open_shell.is_some();
-                let add_res = if is_open_surface
-                    && let Some(solid_rec) =
-                        body_state.solid.model.solids.get(body_state.solid.solid)
-                {
-                    scratch_scene.add_shell(
-                        bid,
-                        ghost_name,
-                        &body_state.solid.model,
-                        solid_rec.outer_shell,
-                        TessellationLod::Fine,
-                        mat,
-                    )
-                } else {
-                    scratch_scene.add_solid(
-                        bid,
-                        ghost_name,
-                        &body_state.solid.model,
-                        body_state.solid.solid,
-                        TessellationLod::Fine,
-                        mat,
-                    )
-                };
-                if add_res.is_ok()
-                    && let Some(mut sb) = scratch_scene.bodies.remove(&bid)
+                if let Some(mut sb) =
+                    tessellate_ghost_body(&mut scratch_scene, bid, body_state, mat)
                 {
                     sb.visible = true;
                     sb.diff_tag = DiffTag::Added;
@@ -321,27 +333,24 @@ impl StudioState {
         }
     }
 
-    /// Stages a `dry_run` CST patch preview via [`preview_patch_diff`], highlighting affected
-    /// scene bodies with translucent ghost-diff overlays until the user clicks Approve or Discard.
+    /// Stages a `dry_run` CST patch preview via [`preview_patch_diff`] using an explicit optional
+    /// material density override (falling back to [`Self::active_material_density_kg_m3`]).
     ///
     /// # Errors
     ///
     /// Returns [`AppError`] if `preview_patch_diff` fails.
-    pub fn copilot_stage_dry_run_patch(
+    pub(crate) fn copilot_stage_dry_run_patch_with_density(
         &mut self,
         title: impl Into<String>,
         summary: impl Into<String>,
         patch: CstPatch,
         dfm_delta: impl Into<String>,
         sf_delta: impl Into<String>,
+        density_override: Option<f64>,
     ) -> Result<(), AppError> {
-        let diff = preview_patch_diff(
-            &self.history.doc,
-            &patch,
-            self.active_config_id,
-            &EvaluatorConfig::default(),
-        )?;
-        self.apply_pending_patch_diff_highlights(&patch, &diff);
+        let eval_cfg = self.preview_eval_config(density_override);
+        let diff = preview_patch_diff(&self.history.doc, &patch, self.active_config_id, &eval_cfg)?;
+        self.apply_pending_patch_diff_highlights(&patch, &diff, &eval_cfg);
         let revision_key = self.pending_patch_revision_key();
         self.copilot.pending_patch = Some(CopilotPendingPatch {
             title: title.into(),
@@ -360,6 +369,25 @@ impl StudioState {
         Ok(())
     }
 
+    /// Stages a `dry_run` CST patch preview via [`preview_patch_diff`], highlighting affected
+    /// scene bodies with translucent ghost-diff overlays until the user clicks Approve or Discard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `preview_patch_diff` fails.
+    pub fn copilot_stage_dry_run_patch(
+        &mut self,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        patch: CstPatch,
+        dfm_delta: impl Into<String>,
+        sf_delta: impl Into<String>,
+    ) -> Result<(), AppError> {
+        self.copilot_stage_dry_run_patch_with_density(
+            title, summary, patch, dfm_delta, sf_delta, None,
+        )
+    }
+
     /// Re-computes the staged `dry_run` patch preview against the current document revision.
     ///
     /// # Errors
@@ -369,18 +397,19 @@ impl StudioState {
         let Some(mut pending) = self.copilot.pending_patch.take() else {
             return Ok(());
         };
+        let eval_cfg = self.preview_eval_config(None);
         let diff = preview_patch_diff(
             &self.history.doc,
             &pending.patch,
             self.active_config_id,
-            &EvaluatorConfig::default(),
+            &eval_cfg,
         )?;
         pending.volume_delta_mm3 = diff.summary.volume_delta_mm3;
         pending.mass_delta_g = diff.summary.mass_delta_kg * 1000.0;
         pending.doc_revision = self.scene_revision;
         pending.expected_doc_hash = self.pending_patch_revision_key();
         pending.revision_conflict = false;
-        self.apply_pending_patch_diff_highlights(&pending.patch, &diff);
+        self.apply_pending_patch_diff_highlights(&pending.patch, &diff, &eval_cfg);
         self.copilot.pending_patch = Some(pending);
         self.bump_scene_revision();
         Ok(())
@@ -446,16 +475,8 @@ impl StudioState {
         }
     }
 
-    /// Resolves `@mentions` and executes a prompt through the typed `CadCommand` catalog.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppError`] if an invoked operation fails.
-    pub fn copilot_submit_prompt(&mut self, raw_prompt: &str) -> Result<String, AppError> {
-        let prompt = raw_prompt.trim();
-        if prompt.is_empty() {
-            return Ok(String::new());
-        }
+    /// Appends `prompt` as a user transcript entry, updates recall history, and clears draft state.
+    pub(crate) fn record_copilot_user_prompt(&mut self, prompt: &str) {
         self.copilot.messages.push(CopilotMessage {
             is_user: true,
             text: prompt.to_string(),
@@ -471,6 +492,20 @@ impl StudioState {
         self.copilot.prompt_history_idx = None;
         self.copilot.unsent_draft.clear();
         self.copilot.prompt_input.clear();
+        self.copilot.mention_picker_open = false;
+    }
+
+    /// Resolves `@mentions` and executes a prompt through the typed `CadCommand` catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if an invoked operation fails.
+    pub fn copilot_submit_prompt(&mut self, raw_prompt: &str) -> Result<String, AppError> {
+        let prompt = raw_prompt.trim();
+        if prompt.is_empty() {
+            return Ok(String::new());
+        }
+        self.record_copilot_user_prompt(prompt);
 
         let lower = prompt.to_ascii_lowercase();
         let mut already_logged = false;
@@ -850,6 +885,40 @@ impl StudioState {
         });
         Ok(report)
     }
+}
+
+fn tessellate_ghost_body(
+    scratch_scene: &mut CadScene,
+    bid: BodyId,
+    body_state: &BodyState,
+    mat: DisplayMaterial,
+) -> Option<SceneBody> {
+    let ghost_name = body_state.name.clone();
+    let is_open_surface = body_state.open_shell.is_some();
+    let add_res = if is_open_surface
+        && let Some(solid_rec) = body_state.solid.model.solids.get(body_state.solid.solid)
+    {
+        scratch_scene.add_shell(
+            bid,
+            ghost_name,
+            &body_state.solid.model,
+            solid_rec.outer_shell,
+            TessellationLod::Fine,
+            mat,
+        )
+    } else {
+        scratch_scene.add_solid(
+            bid,
+            ghost_name,
+            &body_state.solid.model,
+            body_state.solid.solid,
+            TessellationLod::Fine,
+            mat,
+        )
+    };
+    add_res
+        .ok()
+        .and_then(|()| scratch_scene.bodies.remove(&bid))
 }
 
 fn is_subtractive_feature_kind(kind: &str) -> bool {

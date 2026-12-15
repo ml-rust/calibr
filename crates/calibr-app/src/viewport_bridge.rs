@@ -152,8 +152,6 @@ pub struct ViewportSnapshot {
     pub scene_revision: u64,
     /// Monotonic revision counter bumped when 2D sketch/overlay geometry changes.
     pub sketch_revision: u64,
-    /// Monotonic revision counter bumped for off-VDOM 60–120 Hz live pointer updates.
-    pub live_revision: u64,
 }
 
 impl ViewportSnapshot {
@@ -182,6 +180,7 @@ impl ViewportSnapshot {
         };
         let mut scene = state.scene.clone();
         scene.theme = state.theme;
+        scene.viewcube_hovered = state.viewcube_hovered || state.scene.viewcube_hovered;
         let show_sketch_grid = state.workspace == WorkspaceMode::Sketch
             && scene.show_grid
             && state.active_sketch.is_some();
@@ -329,7 +328,6 @@ impl ViewportSnapshot {
             gizmo_handles,
             scene_revision: state.scene_revision,
             sketch_revision: state.sketch_revision,
-            live_revision: 0,
         }
     }
 }
@@ -408,6 +406,7 @@ impl LiveOverridesOwned {
             hover: self.hover,
             hovered_faces: self.hovered_faces.as_ref(),
             preview_bodies: self.preview_bodies.as_ref(),
+            viewcube_hovered: None,
         }
     }
 
@@ -518,6 +517,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
         && (guard.latest.scene_revision != state.scene_revision
             || guard.latest.sketch_revision != state.sketch_revision
             || guard.latest.theme != state.theme
+            || guard.latest.scene.viewcube_hovered
+                != (state.viewcube_hovered || state.scene.viewcube_hovered)
             || guard.latest.lifecycle != state.lifecycle
             || guard.latest.in_drawing_workspace != (state.workspace == WorkspaceMode::Drawing)
             || guard.latest.in_render_workspace != (state.workspace == WorkspaceMode::Render)
@@ -596,7 +597,6 @@ pub fn sync_bridge_live(
     if delta.camera.is_some() && guard.latest.render_frame_rgba.is_some() {
         Arc::make_mut(&mut guard.latest).render_frame_rgba = None;
     }
-    Arc::make_mut(&mut guard.latest).live_revision = delta.live_revision;
     if let Some(sk) = delta.sketch_override {
         let snap = Arc::make_mut(&mut guard.latest);
         if let Some(active) = sk.active_sketch {
@@ -1732,15 +1732,65 @@ impl GpuTextureTarget {
     }
 }
 
-/// Cached screen-space overlay keyed by `(sketch_revision, scene_revision, width, height, scale_bits)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CameraCacheKey {
+    eye: [u64; 3],
+    target: [u64; 3],
+    up: [u64; 3],
+    fov_y: u64,
+    ortho_half_height: u64,
+    near: u64,
+    far: u64,
+    projection: u8,
+}
+
+impl CameraCacheKey {
+    fn from_camera(cam: &OrbitCamera) -> Self {
+        Self {
+            eye: cam.eye.map(f64::to_bits),
+            target: cam.target.map(f64::to_bits),
+            up: cam.up.map(f64::to_bits),
+            fov_y: cam.fov_y.to_bits(),
+            ortho_half_height: cam.ortho_half_height.to_bits(),
+            near: cam.near.to_bits(),
+            far: cam.far.to_bits(),
+            projection: match cam.projection {
+                ProjectionMode::Perspective => 0,
+                ProjectionMode::Orthographic => 1,
+            },
+        }
+    }
+}
+
+fn has_sketch_or_callouts(snap: &ViewportSnapshot) -> bool {
+    if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
+        return false;
+    }
+    snap.show_sketch_grid
+        || snap.active_sketch.is_some()
+        || !snap.active_measures.is_empty()
+        || snap.world_triad_anchor.is_some()
+        || !snap.witness_lines.is_empty()
+        || !snap.gizmo_handles.is_empty()
+        || !snap.overlay_3d_lines.is_empty()
+        || !snap.world_callouts.is_empty()
+        || !snap.colored_callouts.is_empty()
+        || snap.pending_sketch_plane_pick
+}
+
+/// Cached screen-space overlay keyed by revisions, viewport size, DPI scale, theme, and
+/// optional camera state (only when camera-dependent 2D overlays exist).
 struct CachedOverlay {
     sketch_revision: u64,
     scene_revision: u64,
-    live_revision: u64,
+    sketch_live_revision: u64,
     size: (u32, u32),
     scale_bits: u32,
+    theme: ThemeMode,
+    in_drawing: bool,
     include_sketch_preview: bool,
-    overlay: OverlayScene,
+    camera_key: Option<CameraCacheKey>,
+    overlay: Arc<OverlayScene>,
 }
 
 /// Custom `dioxus-native` [`Widget`] rendering `calibr-view` scenes directly onto GPU textures
@@ -1815,41 +1865,50 @@ impl CalibrViewportWidget {
         height: u32,
         dpi_scale: f32,
         include_sketch_preview: bool,
-    ) -> OverlayScene {
+    ) -> Arc<OverlayScene> {
         let scale_bits = dpi_scale.to_bits();
-        let live_revision = live_overrides.live_revision;
-        let valid = self.cached_overlay.as_ref().is_some_and(|c| {
-            c.sketch_revision == snap.sketch_revision
-                && c.scene_revision == snap.scene_revision
-                && c.live_revision == live_revision
-                && c.size == (width, height)
-                && c.scale_bits == scale_bits
-                && c.include_sketch_preview == include_sketch_preview
+        let in_drawing = snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some();
+        let sketch_live_revision = if snap.active_sketch.is_some() {
+            live_overrides.live_revision
+        } else {
+            0
+        };
+        let cam = live_overrides.effective_camera(&snap.scene.camera);
+        let camera_key = has_sketch_or_callouts(snap).then(|| CameraCacheKey::from_camera(cam));
+        if let Some(c) = self.cached_overlay.as_ref()
+            && c.sketch_revision == snap.sketch_revision
+            && c.scene_revision == snap.scene_revision
+            && c.sketch_live_revision == sketch_live_revision
+            && c.size == (width, height)
+            && c.scale_bits == scale_bits
+            && c.theme == snap.theme
+            && c.in_drawing == in_drawing
+            && c.include_sketch_preview == include_sketch_preview
+            && c.camera_key == camera_key
+        {
+            return Arc::clone(&c.overlay);
+        }
+        let overlay = Arc::new(build_overlay_scene_with_camera(
+            snap,
+            cam,
+            width,
+            height,
+            dpi_scale,
+            include_sketch_preview,
+        ));
+        self.cached_overlay = Some(CachedOverlay {
+            sketch_revision: snap.sketch_revision,
+            scene_revision: snap.scene_revision,
+            sketch_live_revision,
+            size: (width, height),
+            scale_bits,
+            theme: snap.theme,
+            in_drawing,
+            include_sketch_preview,
+            camera_key,
+            overlay: Arc::clone(&overlay),
         });
-        if !valid {
-            let cam = live_overrides.effective_camera(&snap.scene.camera);
-            let overlay = build_overlay_scene_with_camera(
-                snap,
-                cam,
-                width,
-                height,
-                dpi_scale,
-                include_sketch_preview,
-            );
-            self.cached_overlay = Some(CachedOverlay {
-                sketch_revision: snap.sketch_revision,
-                scene_revision: snap.scene_revision,
-                live_revision,
-                size: (width, height),
-                scale_bits,
-                include_sketch_preview,
-                overlay,
-            });
-        }
-        match self.cached_overlay.as_ref() {
-            Some(c) => c.overlay.clone(),
-            None => snap.overlay.clone(),
-        }
+        overlay
     }
 
     fn render_gpu_resource(
@@ -1915,7 +1974,7 @@ impl CalibrViewportWidget {
                     snap.scene.as_ref(),
                     &overrides,
                     snap.theme,
-                    Some(&overlay),
+                    Some(overlay.as_ref()),
                     &overlay_3d,
                     dpi_scale,
                 )
@@ -1985,12 +2044,12 @@ impl CalibrViewportWidget {
             return self.cached_blob.clone().map(|b| (b, None));
         }
         let t0 = Instant::now();
-        let overlay_clone =
+        let overlay =
             self.get_or_build_overlay(snap, live_overrides, width, height, dpi_scale, true);
         let rgba = render_snapshot_rgba8_with_overlay_scaled_and_overrides(
             snap,
             Some(live_overrides),
-            &overlay_clone,
+            overlay.as_ref(),
             width,
             height,
             cpu_supersample,
@@ -2705,6 +2764,60 @@ mod tests {
             !g.live_overrides.has_scene_overrides() && g.live_overrides.live_revision == 0
         })?;
         assert!(cleared, "full sync_bridge must clear live overrides");
+        Ok(())
+    }
+
+    #[test]
+    fn sync_bridge_live_camera_and_hover_preserve_latest_snapshot_arc_ptr_and_overlay_cache()
+    -> Result<(), String> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene().map_err(|e| e.to_string())?;
+        let _ = state.cached_bvh();
+        let bridge = new_shared_bridge(&state);
+        let live = crate::state::ViewportLiveSlice::new(&state);
+
+        // Hold an extra Arc clone (strong_count >= 2) just like the paint thread does.
+        let snap_before = bridge
+            .lock()
+            .map_err(|e| e.to_string())
+            .map(|g| Arc::clone(&g.latest))?;
+
+        let (w, h) = state.viewport_size;
+        for i in 0..8_u32 {
+            let px = f64::from(w) * (0.38 + f64::from(i) * 0.02);
+            let py = f64::from(h) * (0.42 + f64::from(i) * 0.015);
+            let _ = live.hover_at_live(&bridge, px, py);
+            live.orbit_by_live(4.0, -2.0);
+            assert!(sync_bridge_live(&bridge, &live));
+        }
+
+        let (snap_after, live_ov) = bridge
+            .lock()
+            .map_err(|e| e.to_string())
+            .map(|g| (Arc::clone(&g.latest), Arc::clone(&g.live_overrides)))?;
+        assert!(
+            Arc::ptr_eq(&snap_before, &snap_after),
+            "sync_bridge_live camera/hover ticks must not clone guard.latest"
+        );
+        assert!(live_ov.live_revision >= 8);
+        assert!(live_ov.camera.is_some());
+
+        // CachedOverlay returns the same Arc<OverlayScene> across orbit ticks when no
+        // camera-dependent 2D overlays are active.
+        let mut widget = CalibrViewportWidget::new(Arc::clone(&bridge));
+        let ov_before = widget.get_or_build_overlay(
+            &snap_after,
+            &LiveOverridesOwned::default(),
+            800,
+            600,
+            1.0,
+            false,
+        );
+        let ov_after = widget.get_or_build_overlay(&snap_after, &live_ov, 800, 600, 1.0, false);
+        assert!(
+            Arc::ptr_eq(&ov_before, &ov_after),
+            "CachedOverlay must return the cached Arc<OverlayScene> on camera-only orbit ticks"
+        );
         Ok(())
     }
 }

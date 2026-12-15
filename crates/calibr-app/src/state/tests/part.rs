@@ -1789,7 +1789,7 @@ fn viewport_live_60hz_hover_orbit_sketch_and_gizmo_zero_undo_and_atomic_commit()
     let synced_live_rev = bridge
         .lock()
         .map_err(|_| AppError::Render("bridge mutex poisoned".to_string()))?
-        .latest
+        .live_overrides
         .live_revision;
     assert_eq!(synced_live_rev, live.revision());
 

@@ -297,7 +297,7 @@ fn joints_and_drivers_card(
                         UnitExprInput {
                             id: Some("motion.force".to_owned()),
                             label: "Force".to_owned(),
-                            value: format!("{:.2}", joint.force_n),
+                            value: format!("{:.3}", joint.force_n),
                             unit: "N".to_owned(),
                             wrapper_class: row_cls.clone(),
                             on_commit: move |raw: String| {

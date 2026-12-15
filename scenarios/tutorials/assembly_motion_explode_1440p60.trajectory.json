@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "assembly_motion_explode_1440p60",
   "title": "Multi-Body Assembly, Rigid-Body Motion & Exploded View 1440p60",
-  "description": "Open the mounting bracket assembly, insert an ISO 4762 SHCS fastener, solve a coincident mate and interference check, simulate rigid-body dynamics, and animate an exploded view.",
+  "description": "Open the mounting bracket assembly, configure and insert an ISO 4762 M8 fastener, solve a clean distance mate and interference check, pin fasteners and drive a revolute motor on the Bearing Clamp in Motion without falling parts, and animate an exploded view.",
   "resolution": [
     2560,
     1440
@@ -56,20 +56,21 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Insert ISO 4762 M8 Fastener",
-      "narration": "Insert an ISO 4762 M8 socket head cap screw into the assembly.",
+      "title": "Open Insert Part Panel",
+      "narration": "Open the Insert Part panel to configure a metric socket head cap screw.",
       "action": {
-        "action": "assembly_insert"
+        "action": "tool_invoke",
+        "label": "Insert Part"
       },
       "target_semantic_id": "tool.insert-part",
       "camera": {
         "eye": [
-          135.0,
-          -95.0,
-          85.0
+          145.0,
+          -105.0,
+          90.0
         ],
         "target": [
-          42.0,
+          48.0,
           0.0,
           22.0
         ],
@@ -80,7 +81,7 @@
         ],
         "fov_y": 40.0
       },
-      "duration_ms": 7000,
+      "duration_ms": 6500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -89,20 +90,61 @@
       },
       "assert": {
         "workspace": "assembly",
-        "body_count": 5
+        "body_count": 4
       }
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Solve Coincident Assembly Mate",
-      "narration": "Solve a coincident planar mate between the bracket and the inserted fastener.",
+      "title": "Select M8 Fastener Thread Size",
+      "narration": "Select the M8 ISO 4762 socket head cap screw size.",
       "action": {
-        "action": "assembly_add_mate",
-        "part_a": "1",
-        "part_b": "5",
-        "mate_kind": "coincident"
+        "action": "tool_setup_set_param",
+        "param": "hw_size",
+        "value": "M8"
       },
-      "target_semantic_id": "tool.mate",
+      "target_semantic_id": "tool_setup.assembly_hw_size",
+      "duration_ms": 5500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 4
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Set Fastener Length to 20 mm",
+      "narration": "Set the cap screw shank length to twenty millimeters.",
+      "action": {
+        "action": "tool_setup_set_param",
+        "param": "fastener_length",
+        "value": "20"
+      },
+      "target_semantic_id": "tool_setup.assembly_hw_len",
+      "duration_ms": 5500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 4
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Apply Insert Part Fastener",
+      "narration": "Click Apply to insert the ISO 4762 M8 fastener into the assembly.",
+      "action": {
+        "action": "tool_setup_apply"
+      },
+      "target_semantic_id": "tool_setup.apply",
       "duration_ms": 6500,
       "motion": true,
       "transition": {
@@ -117,10 +159,140 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Check Assembly Interference",
-      "narration": "Run exact B-Rep interference and clearance diagnostics across all components.",
+      "title": "Open Assembly Mate Panel",
+      "narration": "Open the Assembly Mate panel to constrain the new fastener.",
       "action": {
-        "action": "assembly_check_interference"
+        "action": "tool_invoke",
+        "label": "Mate"
+      },
+      "target_semantic_id": "tool.mate",
+      "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Select Bracket as Entity A",
+      "narration": "Assign the machined bracket body as mate entity A.",
+      "action": {
+        "action": "tool_setup_set_param",
+        "param": "part_a",
+        "value": "1"
+      },
+      "target_semantic_id": "tool_setup.collector.mate_a",
+      "duration_ms": 5500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Select Fastener as Entity B",
+      "narration": "Assign the inserted M8 cap screw as mate entity B.",
+      "action": {
+        "action": "tool_setup_set_param",
+        "param": "part_b",
+        "value": "5"
+      },
+      "target_semantic_id": "tool_setup.collector.mate_b",
+      "duration_ms": 5500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Choose Distance Mate Type",
+      "narration": "Select Distance mate to stage a clear axial offset outside the bracket.",
+      "action": {
+        "action": "tool_setup_set_param",
+        "param": "mate_kind",
+        "value": "distance"
+      },
+      "target_semantic_id": "tool_setup.mate_kind",
+      "duration_ms": 5500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Set Distance Offset to 25 mm",
+      "narration": "Set the standoff offset distance to twenty-five millimeters.",
+      "action": {
+        "action": "tool_setup_set_param",
+        "param": "value",
+        "value": "25"
+      },
+      "target_semantic_id": "tool_setup.primary",
+      "duration_ms": 5500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Apply Distance Assembly Mate",
+      "narration": "Solve the distance mate and position the M8 cap screw cleanly outboard.",
+      "action": {
+        "action": "tool_setup_apply"
+      },
+      "target_semantic_id": "tool_setup.apply",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Inspect Assembly Interference",
+      "narration": "Open the exact B-Rep interference and clearance diagnostic panel.",
+      "action": {
+        "action": "tool_invoke",
+        "label": "Interference"
       },
       "target_semantic_id": "tool.interference",
       "duration_ms": 6500,
@@ -138,7 +310,7 @@
     {
       "chapter": "02 Rigid-Body Motion",
       "title": "Switch to Motion Workbench",
-      "narration": "Switch to the Motion workbench for rigid-body dynamics.",
+      "narration": "Switch to Motion to automatically ground the machined bracket.",
       "action": {
         "action": "workspace_set",
         "workspace": "motion"
@@ -158,20 +330,86 @@
     },
     {
       "chapter": "02 Rigid-Body Motion",
-      "title": "Add Revolute Motor Joint",
-      "narration": "Add a Z-axis revolute motor joint driving the mounting bracket.",
+      "title": "Ground M6 Bolt A",
+      "narration": "Pin mounting bolt A fixed to inertial ground.",
+      "action": {
+        "action": "motion_set_body_fixed",
+        "body_id": 3,
+        "fixed": true
+      },
+      "target_semantic_id": "motion.fixed.3",
+      "duration_ms": 5000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Ground M6 Bolt B",
+      "narration": "Pin mounting bolt B fixed to inertial ground.",
+      "action": {
+        "action": "motion_set_body_fixed",
+        "body_id": 4,
+        "fixed": true
+      },
+      "target_semantic_id": "motion.fixed.4",
+      "duration_ms": 5000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Ground ISO 4762 M8 Fastener",
+      "narration": "Pin the inserted M8 socket head cap screw fixed to ground.",
+      "action": {
+        "action": "motion_set_body_fixed",
+        "body_id": 5,
+        "fixed": true
+      },
+      "target_semantic_id": "motion.fixed.5",
+      "duration_ms": 5000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Add Bearing Clamp Revolute Motor",
+      "narration": "Drive the bearing clamp around its X bore axis with a 2.5 N-m revolute motor.",
       "action": {
         "action": "motion_add_joint",
-        "name": "Pivot Motor",
+        "name": "Bearing Pivot Motor",
         "kind": "revolute",
-        "parent_body": null,
-        "child_body": 1,
+        "parent_body": 1,
+        "child_body": 2,
         "axis": [
+          1.0,
           0.0,
-          0.0,
-          1.0
+          0.0
         ],
-        "torque_nm": 0.002
+        "torque_nm": 2.5
       },
       "target_semantic_id": "tool.add-joint",
       "duration_ms": 6500,
@@ -189,7 +427,7 @@
     {
       "chapter": "02 Rigid-Body Motion",
       "title": "Simulate Rigid-Body Dynamics",
-      "narration": "Simulate 0.6 seconds of rigid-body motion under gravity.",
+      "narration": "Simulate 0.6 seconds of constrained rigid-body motion under gravity.",
       "action": {
         "action": "motion_simulate",
         "duration_s": 0.6,
@@ -212,7 +450,7 @@
     {
       "chapter": "02 Rigid-Body Motion",
       "title": "Play Motion Trajectory",
-      "narration": "Play back the solved rigid-body trajectory at 60 frames per second.",
+      "narration": "Play back smooth bearing clamp rotation at 60 frames per second.",
       "action": {
         "action": "motion_toggle_play"
       },

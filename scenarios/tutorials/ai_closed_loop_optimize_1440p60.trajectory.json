@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "ai_closed_loop_optimize_1440p60",
   "title": "AI Closed-Loop CAD-FEA Optimization 1440p60",
-  "description": "Create a 100 x 10 x 10 mm aluminum cantilever, run baseline linear static FEA, converge beam height for a 2.5 safety factor via Assistant optimization, approve the staged patch, re-check FEA, and inspect the engineering drawing.",
+  "description": "Sketch and extrude a 100 x 10 x 10 mm aluminum cantilever, run baseline linear static FEA, converge beam height for a 2.5 safety factor via Assistant optimization, approve the staged patch, re-check FEA, and inspect the engineering drawing.",
   "resolution": [
     2560,
     1440
@@ -13,16 +13,84 @@
   "theme": "light",
   "steps": [
     {
-      "chapter": "01 Parametric Cantilever",
-      "title": "Create Parametric Cantilever Beam",
-      "narration": "Create the 100 by 10 by 10 millimeter parametric aluminum cantilever beam.",
+      "chapter": "01 Model Cantilever Beam",
+      "title": "Start Cantilever XY Sketch",
+      "narration": "Start a 2D sketch on the XY datum plane for the cantilever profile.",
       "action": {
-        "action": "doc_apply_cst",
-        "cst_source": "calibr 1\nunits mm\nlifecycle in_work\nparam length = 100 mm\nparam width = 10 mm\nparam height = 10 mm\nbody 1 \"Cantilever Bracket\"\nfeature 1 box \"Beam\" body=1 {\n    dx = length\n    dy = width\n    dz = height\n}\n"
+        "action": "sketch_start",
+        "plane": "xy",
+        "offset_mm": null
       },
-      "target_semantic_id": "topbar.file-menu",
+      "target_semantic_id": "tool.create-sketch",
+      "camera": {
+        "eye": [
+          50.0,
+          5.0,
+          160.0
+        ],
+        "target": [
+          50.0,
+          5.0,
+          0.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "fov_y": 40.0
+      },
       "duration_ms": 6500,
-      "motion": false,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sketch",
+        "body_count": 0
+      }
+    },
+    {
+      "chapter": "01 Model Cantilever Beam",
+      "title": "Draw 100 x 10 mm Rectangle",
+      "narration": "Sketch a one hundred by ten millimeter rectangular beam cross-section.",
+      "action": {
+        "action": "sketch_draw_rect",
+        "min": [
+          0.0,
+          0.0
+        ],
+        "max": [
+          100.0,
+          10.0
+        ]
+      },
+      "target_semantic_id": "tool.rect",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sketch",
+        "body_count": 0
+      }
+    },
+    {
+      "chapter": "01 Model Cantilever Beam",
+      "title": "Finish Cantilever Sketch",
+      "narration": "Finish the constrained sketch profile and return to Part modeling.",
+      "action": {
+        "action": "sketch_finish",
+        "discard": false
+      },
+      "target_semantic_id": "tool.finish-sketch",
+      "duration_ms": 6000,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -30,22 +98,60 @@
       },
       "assert": {
         "workspace": "part",
-        "body_count": 1,
-        "volume_mm3": [
-          9990.0,
-          10010.0
-        ],
-        "watertight": true
+        "body_count": 0
       }
     },
     {
-      "chapter": "01 Parametric Cantilever",
-      "title": "Fit Cantilever Presentation View",
-      "narration": "Frame the cantilever beam to expose the fixed X-min support face.",
+      "chapter": "01 Model Cantilever Beam",
+      "title": "Open Extrude Feature Builder",
+      "narration": "Open the Extrude feature builder to generate the cantilever solid.",
       "action": {
-        "action": "view_fit"
+        "action": "feature_builder_open",
+        "kind": "extrude"
       },
-      "target_semantic_id": "hud.fit",
+      "target_semantic_id": "tool.extrude",
+      "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "part",
+        "body_count": 0
+      }
+    },
+    {
+      "chapter": "01 Model Cantilever Beam",
+      "title": "Set Extrude Depth to 10 mm",
+      "narration": "Set the cantilever extrusion depth to ten millimeters.",
+      "action": {
+        "action": "feature_builder_set_param",
+        "key": "primary",
+        "value": "10"
+      },
+      "target_semantic_id": "feature.primary",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "part",
+        "body_count": 0
+      }
+    },
+    {
+      "chapter": "01 Model Cantilever Beam",
+      "title": "Apply Extrude to Create Cantilever",
+      "narration": "Apply the extrude and orbit to expose the X-min support face.",
+      "action": {
+        "action": "feature_builder_apply"
+      },
+      "target_semantic_id": "feature.apply",
       "camera": {
         "eye": [
           -45.0,
@@ -64,7 +170,7 @@
         ],
         "fov_y": 40.0
       },
-      "duration_ms": 6500,
+      "duration_ms": 7000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -74,6 +180,10 @@
       "assert": {
         "workspace": "part",
         "body_count": 1,
+        "volume_mm3": [
+          9990.0,
+          10010.0
+        ],
         "watertight": true
       }
     },
@@ -288,12 +398,11 @@
     },
     {
       "chapter": "03 AI Closed-Loop Optimize",
-      "title": "Optimize Height for Safety Factor 2.5",
-      "narration": "Optimize beam height until minimum safety factor reaches 2.5.",
+      "title": "Optimize Extrude Depth for Safety Factor 2.5",
+      "narration": "Optimize extrude thickness until minimum safety factor reaches 2.5.",
       "action": {
         "action": "assistant_optimize_design",
         "min_fos": 2.5,
-        "target_param": "height",
         "max_iters": 10
       },
       "target_semantic_id": "assistant.send",
@@ -312,7 +421,7 @@
     {
       "chapter": "03 AI Closed-Loop Optimize",
       "title": "Approve Staged Optimization Patch",
-      "narration": "Approve the staged height patch to update the parametric solid.",
+      "narration": "Approve the staged optimization patch to update the parametric solid.",
       "action": {
         "action": "assistant_approve_pending_patch"
       },

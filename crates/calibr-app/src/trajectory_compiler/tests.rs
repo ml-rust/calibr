@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use calibr::model::BodyId;
 use calibr::view::OrbitCamera;
 use calibr_axp::{StudioAction, Trajectory};
 
@@ -414,6 +415,7 @@ fn mounting_bracket_1440p60_tutorial_validates_and_replays_cleanly()
         repo_root().join("scenarios/tutorials/mounting_bracket_1440p60.trajectory.json");
     let raw = fs::read_to_string(&traj_path)?;
     let traj = Trajectory::from_json_str(&raw)?;
+    validate_no_magic_demo_steps(&traj)?;
     assert_eq!(traj.resolution, Some([2560, 1440]));
     assert_eq!(traj.ui_scale, Some(2.0));
     assert_eq!(traj.motion_fps, Some(60));
@@ -1525,6 +1527,7 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
         repo_root().join("scenarios/tutorials/ai_closed_loop_optimize_1440p60.trajectory.json");
     let raw = fs::read_to_string(&traj_path)?;
     let traj = Trajectory::from_json_str(&raw)?;
+    validate_no_magic_demo_steps(&traj)?;
     assert_eq!(traj.resolution, Some([2560, 1440]));
     assert_eq!(traj.ui_scale, Some(2.0));
     assert_eq!(traj.motion_fps, Some(60));
@@ -1645,7 +1648,7 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
         out_dir: guard.0.clone(),
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
-        strict_demo: false,
+        strict_demo: true,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(
@@ -1684,6 +1687,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         repo_root().join("scenarios/tutorials/assembly_motion_explode_1440p60.trajectory.json");
     let raw = fs::read_to_string(&traj_path)?;
     let traj = Trajectory::from_json_str(&raw)?;
+    validate_no_magic_demo_steps(&traj)?;
     assert_eq!(traj.resolution, Some([2560, 1440]));
     assert_eq!(traj.ui_scale, Some(2.0));
     assert_eq!(traj.motion_fps, Some(60));
@@ -1716,6 +1720,13 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         assert!(sched.hold_ticks >= sched.frame_ticks.min(sched.total_ticks));
     }
 
+    let mate_apply_idx = traj
+        .steps
+        .iter()
+        .enumerate()
+        .rfind(|(_, s)| matches!(s.action, StudioAction::ToolSetupApply))
+        .map(|(i, _)| i)
+        .ok_or("missing Mate ToolSetupApply step")?;
     let motion_sim_idx = traj
         .steps
         .iter()
@@ -1766,15 +1777,108 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         if let Some(cam) = &step.camera {
             apply_trajectory_camera(&mut sim_state, cam)?;
         }
+        if idx == mate_apply_idx {
+            let bolt5_min_x = sim_state
+                .scene
+                .bodies
+                .get(&BodyId(5))
+                .ok_or("missing inserted M8 fastener body 5 after distance mate")?
+                .mesh
+                .welded_positions
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                bolt5_min_x > 64.0,
+                "distance mate must keep M8 fastener outboard of bracket & Bearing Clamp (min_x={bolt5_min_x})"
+            );
+        }
         if idx == motion_sim_idx {
-            let step_len = sim_state
+            let res = sim_state
                 .motion
                 .result
                 .as_ref()
-                .map_or(0, |r| r.steps.len());
+                .ok_or("missing MotionSimulate result")?;
             assert!(
-                step_len > 1,
-                "MotionSimulate must generate > 1 trajectory steps, got {step_len}"
+                res.steps.len() > 1,
+                "MotionSimulate must generate > 1 trajectory steps, got {}",
+                res.steps.len()
+            );
+            assert!(
+                res.max_constraint_violation < 1e-4,
+                "expected tight revolute constraint alignment, got {}",
+                res.max_constraint_violation
+            );
+
+            let body_slot = |bid: u64| -> Result<usize, Box<dyn std::error::Error>> {
+                sim_state
+                    .motion
+                    .simulated_body_ids
+                    .iter()
+                    .position(|&b| b.0 == bid)
+                    .ok_or_else(|| format!("body #{bid} missing from simulated_body_ids").into())
+            };
+
+            // Grounded bodies (Machined Bracket + 3 fasteners) must remain completely stationary.
+            for grounded_id in [1_u64, 3, 4, 5] {
+                assert!(
+                    sim_state.motion.fixed_bodies.contains(&BodyId(grounded_id)),
+                    "body #{grounded_id} must be grounded before MotionSimulate"
+                );
+                let slot = body_slot(grounded_id)?;
+                let p0 = res.steps[0].poses[slot].trans;
+                let r0 = res.steps[0].poses[slot].rot;
+                for (step_idx, step_pose) in res.steps.iter().enumerate() {
+                    let pk = step_pose.poses[slot].trans;
+                    let rk = step_pose.poses[slot].rot;
+                    let disp = ((pk[0] - p0[0]).powi(2)
+                        + (pk[1] - p0[1]).powi(2)
+                        + (pk[2] - p0[2]).powi(2))
+                    .sqrt();
+                    assert!(
+                        disp < 1e-12,
+                        "grounded body #{grounded_id} displaced by {disp} m at step {step_idx}"
+                    );
+                    let rot_err: f64 = (0..3)
+                        .flat_map(|r| (0..3).map(move |c| (r, c)))
+                        .map(|(r, c)| (rk[r][c] - r0[r][c]).abs())
+                        .fold(0.0_f64, f64::max);
+                    assert!(
+                        rot_err < 1e-12,
+                        "grounded body #{grounded_id} rotated by {rot_err} at step {step_idx}"
+                    );
+                }
+            }
+
+            // Bearing Clamp (body 2) must stay pinned at its bore center and rotate cleanly around +X.
+            assert!(
+                !sim_state.motion.fixed_bodies.contains(&BodyId(2)),
+                "Bearing Clamp (body 2) must remain free to rotate"
+            );
+            let clamp_slot = body_slot(2)?;
+            let clamp_p0 = res.steps[0].poses[clamp_slot].trans;
+            let clamp_r0 = res.steps[0].poses[clamp_slot].rot;
+            let mut max_clamp_rot_delta = 0.0_f64;
+            for (step_idx, step_pose) in res.steps.iter().enumerate() {
+                let pk = step_pose.poses[clamp_slot].trans;
+                let rk = step_pose.poses[clamp_slot].rot;
+                let disp = ((pk[0] - clamp_p0[0]).powi(2)
+                    + (pk[1] - clamp_p0[1]).powi(2)
+                    + (pk[2] - clamp_p0[2]).powi(2))
+                .sqrt();
+                assert!(
+                    disp < 1e-6,
+                    "Bearing Clamp drifted by {disp} m at step {step_idx}"
+                );
+                let rot_delta: f64 = (0..3)
+                    .flat_map(|r| (0..3).map(move |c| (r, c)))
+                    .map(|(r, c)| (rk[r][c] - clamp_r0[r][c]).abs())
+                    .fold(0.0_f64, f64::max);
+                max_clamp_rot_delta = max_clamp_rot_delta.max(rot_delta);
+            }
+            assert!(
+                max_clamp_rot_delta > 1e-3,
+                "Bearing Clamp must rotate cleanly during MBD simulation, max rot delta={max_clamp_rot_delta}"
             );
         }
         if idx == explode_auto_idx || idx == explode_full_idx {
@@ -1801,7 +1905,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         out_dir: guard.0.clone(),
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
-        strict_demo: false,
+        strict_demo: true,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(

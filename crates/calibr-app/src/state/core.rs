@@ -758,6 +758,13 @@ impl StudioState {
         }
     }
 
+    pub(super) fn save_settings_if_interactive(&self) {
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        if !self.automation_enabled {
+            let _ = self.copilot.settings.save_default();
+        }
+    }
+
     /// Sets the Studio UI interface size percentage (snapped to a supported preset),
     /// syncing persisted settings when interactive.
     pub fn set_ui_zoom_percent(&mut self, percent: u16) -> u16 {
@@ -768,10 +775,7 @@ impl StudioState {
         }
         self.copilot.settings.studio.ui_zoom_percent = normalized;
         self.toast = Some((false, format!("Interface size: {normalized}%")));
-        #[cfg(not(target_arch = "wasm32"))]
-        if !self.automation_enabled {
-            let _ = self.copilot.settings.save_default();
-        }
+        self.save_settings_if_interactive();
         normalized
     }
 
@@ -793,10 +797,7 @@ impl StudioState {
                 "Scroll zoom: Standard".to_string()
             },
         ));
-        #[cfg(not(target_arch = "wasm32"))]
-        if !self.automation_enabled {
-            let _ = self.copilot.settings.save_default();
-        }
+        self.save_settings_if_interactive();
         invert
     }
 

@@ -457,3 +457,66 @@ fn create_new_document_for_mode_produces_blank_document_for_every_mode() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn recent_files_and_studio_preferences_sync_and_roundtrip() -> Result<(), String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use calibr::view::{NavPreset, ThemeMode};
+
+    use crate::settings::{ThemePreference, UserSettings, nav_preset_slug};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "calibr-recent-prefs-test-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    let guard = TempDirGuard(dir);
+    let settings_path = guard.0.join("settings.json");
+
+    let mut state = StudioState::blank();
+    for idx in 0..10 {
+        state.record_recent_file(format!("/tmp/part_{idx}.calibr"));
+    }
+    state.record_recent_file("/tmp/part_3.calibr".to_owned());
+
+    let expected_recent = vec![
+        "/tmp/part_3.calibr".to_owned(),
+        "/tmp/part_9.calibr".to_owned(),
+        "/tmp/part_8.calibr".to_owned(),
+        "/tmp/part_7.calibr".to_owned(),
+        "/tmp/part_6.calibr".to_owned(),
+        "/tmp/part_5.calibr".to_owned(),
+        "/tmp/part_4.calibr".to_owned(),
+        "/tmp/part_2.calibr".to_owned(),
+    ];
+    assert_eq!(state.recent_files, expected_recent);
+    assert_eq!(state.copilot.settings.studio.recent_files, expected_recent);
+
+    state.set_theme_preference(ThemePreference::Light, Some(ThemeMode::Dark));
+    state.set_nav_preset(NavPreset::Trackpad);
+    state.set_invert_scroll_zoom(true);
+    state.set_ui_zoom_percent(125);
+
+    state.copilot.settings.save_to_path(&settings_path)?;
+    let loaded = UserSettings::load_from_path(&settings_path);
+    assert_eq!(loaded.studio.recent_files, expected_recent);
+    assert_eq!(loaded.studio.theme, ThemePreference::Light);
+    assert_eq!(
+        loaded.studio.nav_preset,
+        nav_preset_slug(NavPreset::Trackpad)
+    );
+    assert!(loaded.studio.invert_scroll_zoom);
+    assert_eq!(loaded.studio.ui_zoom_percent, 125);
+    Ok(())
+}

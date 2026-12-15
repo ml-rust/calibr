@@ -537,6 +537,13 @@ impl StudioState {
             popup.clamp_to_viewport(state.viewport_size.0 as f32, state.viewport_size.1 as f32);
         }
         state.copilot.popup = popup;
+        state.recent_files = settings
+            .studio
+            .recent_files
+            .iter()
+            .take(8)
+            .cloned()
+            .collect();
         state.copilot.prompt_history = settings.studio.prompt_history.clone();
         state.copilot.settings = settings;
         state.copilot.sync_context_limit_from_settings();
@@ -557,6 +564,8 @@ impl StudioState {
         self.recent_files.retain(|existing| existing != &entry);
         self.recent_files.insert(0, entry);
         self.recent_files.truncate(8);
+        self.copilot.settings.studio.recent_files = self.recent_files.clone();
+        self.save_settings_if_interactive();
     }
 
     /// Creates a clean blank document configured for `mode` and dismisses the Start Hub.

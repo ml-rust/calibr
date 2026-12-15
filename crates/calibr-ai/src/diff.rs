@@ -405,18 +405,38 @@ pub(crate) fn extract_document_sketches(
             continue;
         }
         let op = parse_feature_op(decl, &resolved.parameters)?;
-        if let FeatureOp::Sketch(sk_op) = op
-            && let Some(source) = sk_op.inline_profile
-            && let Some(sketch) = profile_source_to_sketch(&source)?
-        {
-            if decl.name != sk_op.name && !sketches.contains_key(&decl.name) {
-                sketches.insert(decl.name.clone(), sketch.clone());
+        if let FeatureOp::Sketch(sk_op) = op {
+            let sketch = if let Some(source) = sk_op.inline_profile {
+                profile_source_to_sketch(&source)?
+            } else if let Some(raw_json) = decl.params.get("sketch_json") {
+                let unquoted = unquote_cst_sketch_json(raw_json);
+                serde_json::from_str::<Sketch2d>(&unquoted).ok()
+            } else {
+                None
+            };
+            if let Some(sketch) = sketch {
+                if decl.name != sk_op.name && !sketches.contains_key(&decl.name) {
+                    sketches.insert(decl.name.clone(), sketch.clone());
+                }
+                sketches.insert(sk_op.name, sketch);
             }
-            sketches.insert(sk_op.name, sketch);
         }
     }
 
     Ok(sketches)
+}
+
+fn unquote_cst_sketch_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(decoded) = serde_json::from_str::<String>(trimmed) {
+        return decoded;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\");
+    }
+    trimmed.to_owned()
 }
 
 fn profile_source_to_sketch(source: &ProfileSource) -> Result<Option<Sketch2d>, AiError> {

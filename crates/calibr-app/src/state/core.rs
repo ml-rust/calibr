@@ -175,6 +175,14 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
+    /// Snaps the camera along `dir_to_eye` (with optional `up_hint`) framing scene bounds without rebuilding meshes.
+    pub fn snap_view_direction(&mut self, dir_to_eye: [f64; 3], up_hint: Option<[f64; 3]>) {
+        let bbox = self.scene.bounding_box();
+        self.scene.camera.snap_direction(dir_to_eye, up_hint, bbox);
+        self.invalidate_render_preview_if_active();
+        self.bump_scene_revision();
+    }
+
     /// Toggles between Perspective and Orthographic projection.
     pub fn toggle_projection(&mut self) {
         self.scene.camera.projection = match self.scene.camera.projection {

@@ -521,7 +521,7 @@ pub fn Viewport() -> Element {
                         if btn == Some(PointerButtonKind::Primary)
                             && app.scene.show_viewcube
                             && app.workspace != WorkspaceMode::Drawing
-                            && let Some(std_view) = calibr::view::hit_test_viewcube(
+                            && let Some(hit) = calibr::view::hit_test_viewcube_region(
                                 &app.scene.camera,
                                 app.viewport_size.0,
                                 app.viewport_size.1,
@@ -530,7 +530,13 @@ pub fn Viewport() -> Element {
                                 1.0,
                             )
                         {
-                            app.snap_view(std_view);
+                            match hit.region {
+                                calibr::view::ViewCubeRegion::Face(face) => app.snap_view(face),
+                                calibr::view::ViewCubeRegion::Edge(_)
+                                | calibr::view::ViewCubeRegion::Corner(_) => {
+                                    app.snap_view_direction(hit.direction, Some(hit.up));
+                                }
+                            }
                             consumed = true;
                             sync_bridge(&bridge.read(), &app);
                             live_down.reset_from_state(&app);
@@ -638,7 +644,7 @@ pub fn Viewport() -> Element {
                         let (vp_w, vp_h) = bridge_size(&bridge.read()).unwrap_or(fallback_vp_size);
                         let cam = live_move.camera().unwrap_or(fallback_cam);
                         let next_vc_hovered = show_vc
-                            && calibr::view::hit_test_viewcube(
+                            && calibr::view::hit_test_viewcube_region(
                                 &cam,
                                 vp_w,
                                 vp_h,
@@ -648,7 +654,13 @@ pub fn Viewport() -> Element {
                             )
                             .is_some();
                         if next_vc_hovered != cur_vc_hovered {
-                            state.write().viewcube_hovered = next_vc_hovered;
+                            let mut app = state.write();
+                            live_move.flush_to_state(&mut app);
+                            app.viewcube_hovered = next_vc_hovered;
+                            app.scene.viewcube_hovered = next_vc_hovered;
+                            app.bump_scene_revision();
+                            sync_bridge(&bridge.read(), &app);
+                            live_move.reset_from_state(&app);
                         }
                         // Live cached-BVH hover picking (repaints only when hovered entity changes).
                         if !next_vc_hovered

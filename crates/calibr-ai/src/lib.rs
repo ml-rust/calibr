@@ -8,6 +8,7 @@ pub mod idf;
 pub mod lsp;
 pub mod macro_runner;
 pub mod mcp;
+pub mod optimize;
 
 pub use commands::{
     CadCommand, CadCommandExecutor, CadCommandMeta, CadCommandResult, CadHygieneReport,
@@ -33,4 +34,9 @@ pub use macro_runner::{
 pub use mcp::{
     ApplyPatchResponse, BodyMassReport, ComputeMassReport, MassPropertiesDto, McpServer,
     McpToolSpec, ResolvedParamDto,
+};
+pub use optimize::{
+    DEFAULT_OPTIMIZE_MAX_ITERATIONS, DEFAULT_OPTIMIZE_MIN_FOS, FeaMetricSnapshot,
+    MAX_OPTIMIZE_ITERATIONS, MIN_OPTIMIZE_ITERATIONS, OptimizeGoal, OptimizeGoalCheck,
+    OptimizeIteration, OptimizeOutcome, parse_optimize_goal_from_prompt,
 };

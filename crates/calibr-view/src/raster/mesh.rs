@@ -22,8 +22,8 @@ use super::framebuffer::{
     clamp_inclusive_pixel_bounds,
 };
 use super::overlays::{
-    draw_3d_clipped_edge, draw_body_edges, draw_body_occluded_edges, draw_corner_triad,
-    draw_overlay_scene, draw_scalar_colorbar, draw_viewcube, rasterize_ground_grid,
+    draw_3d_clipped_edge, draw_body_edges, draw_body_occluded_edges, draw_corner_triad_scaled,
+    draw_overlay_scene, draw_scalar_colorbar, draw_viewcube_scaled, rasterize_ground_grid,
 };
 
 /// Renders `scene` and optional 2D `overlay` into a deterministic [`RenderedFrame`].
@@ -242,10 +242,10 @@ pub fn render_scene(
     // 6. Screen-space corner orientation triad (bottom-left), 76x76 ViewCube (top-right),
     //    and optional FEA scalar colorbar legend.
     if scene.show_triad {
-        draw_corner_triad(scene, &mut fb);
+        draw_corner_triad_scaled(scene, dpi_scale, &mut fb);
     }
     if scene.show_viewcube {
-        draw_viewcube(scene, &mut fb);
+        draw_viewcube_scaled(scene, dpi_scale, &mut fb);
     }
     if let Some(legend) = &scene.scalar_legend {
         draw_scalar_colorbar(

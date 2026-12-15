@@ -1,22 +1,24 @@
 //! Custom `dioxus-native` 3D CAD viewport bridge supporting zero-readback `wgpu` rendering
 //! and headless CPU compositing via `VelloCpuImageRenderer`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scene};
 use anyrender_vello_gpu::wgpu;
 use blitz_dom::node::ComputedStyles;
-use calibr::model::LifecycleState;
+use cadr::brep::FaceId;
+use calibr::model::{BodyId, LifecycleState};
 use calibr::sketch::{
     ConflictKind, EntityDofStatus, IconCullConfig, Sketch2d, SketchConstraintId, SketchEntityRef,
     SketchSegmentId, SketchSegmentKind, analyze_sketch,
 };
 use calibr::view::{
-    CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayLine3d,
-    OverlayPrimitive, OverlayScene, ProjectionMode, RenderConfig, ThemeMode, ThemePalette,
-    WgpuViewportPipeline, gizmo_handles_to_overlay_lines, render_scene,
+    CadScene, GizmoHandle, GpuOverlayLine3d, HoverState, LiveFrameOverrides, MeasurePrecision,
+    MeasureResult, OrbitCamera, OverlayLine3d, OverlayPrimitive, OverlayScene, ProjectionMode,
+    RenderConfig, SceneBody, ThemeMode, ThemePalette, WgpuViewportPipeline,
+    gizmo_handles_to_overlay_lines, render_scene,
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
@@ -362,10 +364,77 @@ pub(crate) fn snapshot_studio_state(state: &StudioState) -> Arc<StudioState> {
 pub(crate) type StudioSnapshotProvider =
     Arc<dyn Fn() -> Result<Arc<StudioState>, String> + Send + Sync>;
 
+/// Owned lightweight live orbit, hover, and preview overrides applied at render time
+/// without mutating or cloning `Arc<CadScene>` or `scene.bodies`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveOverridesOwned {
+    /// Live camera override during off-VDOM orbit, pan, or zoom.
+    pub camera: Option<OrbitCamera>,
+    /// Live hover state override during pointer movement.
+    pub hover: Option<HoverState>,
+    /// Coplanar hovered faces override in Simulation workspace.
+    pub hovered_faces: Option<BTreeSet<(BodyId, FaceId)>>,
+    /// Staged preview body meshes during interactive gizmo drag.
+    pub preview_bodies: Option<BTreeMap<BodyId, SceneBody>>,
+    /// Monotonic revision counter matching `ViewportLiveSlice::revision()`.
+    pub live_revision: u64,
+}
+
+impl LiveOverridesOwned {
+    /// Returns `true` when any scene override is active.
+    #[must_use]
+    pub(crate) fn has_scene_overrides(&self) -> bool {
+        self.camera.is_some()
+            || self.hover.is_some()
+            || self.hovered_faces.is_some()
+            || self.preview_bodies.is_some()
+    }
+
+    /// Borrows this owned override set as a zero-copy [`LiveFrameOverrides`] for GPU rendering.
+    #[must_use]
+    pub(crate) fn as_frame_overrides(&self) -> LiveFrameOverrides<'_> {
+        LiveFrameOverrides {
+            camera: self.camera.as_ref(),
+            hover: self.hover,
+            hovered_faces: self.hovered_faces.as_ref(),
+            preview_bodies: self.preview_bodies.as_ref(),
+        }
+    }
+
+    /// Returns the effective camera (`self.camera` when overridden, otherwise `base`).
+    #[must_use]
+    pub(crate) fn effective_camera<'a>(&'a self, base: &'a OrbitCamera) -> &'a OrbitCamera {
+        self.camera.as_ref().unwrap_or(base)
+    }
+
+    /// Applies any active overrides onto a cloned [`CadScene`] for CPU fallback rendering.
+    #[must_use]
+    pub(crate) fn apply_to_scene(&self, base: &CadScene) -> CadScene {
+        let mut scene = base.clone();
+        if let Some(cam) = self.camera {
+            scene.camera = cam;
+        }
+        if let Some(hover) = self.hover {
+            scene.hover = hover;
+        }
+        if let Some(ref hovered_faces) = self.hovered_faces {
+            scene.selection.hovered_faces = hovered_faces.clone();
+        }
+        if let Some(ref preview_bodies) = self.preview_bodies {
+            for (bid, body) in preview_bodies {
+                scene.bodies.insert(*bid, body.clone());
+            }
+        }
+        scene
+    }
+}
+
 /// Thread-safe shared state between Dioxus reactive components and [`CalibrViewportWidget`].
 pub struct ViewportBridgeState {
     /// Latest synchronized [`ViewportSnapshot`] stored behind `Arc` to eliminate per-frame clones.
     pub latest: Arc<ViewportSnapshot>,
+    /// Lightweight live orbit, hover, and preview overrides applied without cloning `CadScene`.
+    pub(crate) live_overrides: Arc<LiveOverridesOwned>,
     /// Fallback [`StudioState`] snapshot used when no live UI-thread snapshot provider is attached.
     pub studio_state: Option<Arc<StudioState>>,
     /// On-demand UI-thread [`StudioState`] snapshot provider for `"studio"` mode capture.
@@ -393,6 +462,7 @@ impl std::fmt::Debug for ViewportBridgeState {
         f.debug_struct("ViewportBridgeState")
             .field("scene_revision", &self.latest.scene_revision)
             .field("sketch_revision", &self.latest.sketch_revision)
+            .field("live_revision", &self.live_overrides.live_revision)
             .field("has_studio_state", &self.studio_state.is_some())
             .field(
                 "has_snapshot_provider",
@@ -416,6 +486,7 @@ pub type SharedViewportBridge = Arc<Mutex<ViewportBridgeState>>;
 pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
     Arc::new(Mutex::new(ViewportBridgeState {
         latest: Arc::new(ViewportSnapshot::from_state(state)),
+        live_overrides: Arc::new(LiveOverridesOwned::default()),
         studio_state: Some(snapshot_studio_state(state)),
         studio_snapshot_provider: None,
         gpu_device: None,
@@ -447,6 +518,7 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
             || (guard.latest.sketch_plane_offset_mm - state.sketch_plane_offset_mm).abs() > 1e-6)
     {
         guard.latest = Arc::new(ViewportSnapshot::from_state(state));
+        guard.live_overrides = Arc::new(LiveOverridesOwned::default());
         guard.dirty = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -481,35 +553,39 @@ pub fn sync_bridge_live(
     let Ok(mut guard) = bridge.lock() else {
         return false;
     };
-    if guard.latest.live_revision == delta.live_revision {
+    if guard.live_overrides.live_revision == delta.live_revision {
         return false;
     }
-    let snap = Arc::make_mut(&mut guard.latest);
-    snap.live_revision = delta.live_revision;
-    if delta.camera.is_some() || delta.hover.is_some() || delta.preview_bodies.is_some() {
-        let scene = Arc::make_mut(&mut snap.scene);
+    let next_hovered_faces = delta.hover.map(|hover| {
+        if !guard.latest.in_drawing_workspace
+            && guard.latest.in_sim_workspace
+            && let (Some(bid), Some(fid)) = (hover.body_id, hover.face_id)
+        {
+            collect_coplanar_extremal_faces(guard.latest.scene.as_ref(), bid, fid)
+        } else {
+            BTreeSet::new()
+        }
+    });
+    {
+        let live_ov = Arc::make_mut(&mut guard.live_overrides);
+        live_ov.live_revision = delta.live_revision;
         if let Some(cam) = delta.camera {
-            scene.camera = cam;
-            snap.render_frame_rgba = None;
+            live_ov.camera = Some(cam);
         }
         if let Some(hover) = delta.hover {
-            scene.hover = hover;
-            if !snap.in_drawing_workspace
-                && snap.in_sim_workspace
-                && let (Some(bid), Some(fid)) = (hover.body_id, hover.face_id)
-            {
-                scene.selection.hovered_faces = collect_coplanar_extremal_faces(scene, bid, fid);
-            } else {
-                scene.selection.hovered_faces.clear();
-            }
+            live_ov.hover = Some(hover);
+            live_ov.hovered_faces = next_hovered_faces;
         }
         if let Some(preview_bodies) = delta.preview_bodies {
-            for (bid, body) in preview_bodies {
-                scene.bodies.insert(bid, body);
-            }
+            live_ov.preview_bodies = Some(preview_bodies);
         }
     }
+    if delta.camera.is_some() && guard.latest.render_frame_rgba.is_some() {
+        Arc::make_mut(&mut guard.latest).render_frame_rgba = None;
+    }
+    Arc::make_mut(&mut guard.latest).live_revision = delta.live_revision;
     if let Some(sk) = delta.sketch_override {
+        let snap = Arc::make_mut(&mut guard.latest);
         if let Some(active) = sk.active_sketch {
             snap.active_sketch = Some(active);
         }
@@ -552,6 +628,24 @@ pub(crate) fn build_overlay_scene(
     dpi_scale: f32,
     include_sketch_preview: bool,
 ) -> OverlayScene {
+    build_overlay_scene_with_camera(
+        snap,
+        &snap.scene.camera,
+        vp_w,
+        vp_h,
+        dpi_scale,
+        include_sketch_preview,
+    )
+}
+
+fn build_overlay_scene_with_camera(
+    snap: &ViewportSnapshot,
+    cam: &OrbitCamera,
+    vp_w: u32,
+    vp_h: u32,
+    dpi_scale: f32,
+    include_sketch_preview: bool,
+) -> OverlayScene {
     if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
         return OverlayScene::new();
     }
@@ -575,10 +669,10 @@ pub(crate) fn build_overlay_scene(
         } else {
             16.0 / 9.0
         };
-        for (g_line, base_width) in build_sketch_plane_grid_lines(snap, aspect) {
+        for (g_line, base_width) in build_sketch_plane_grid_lines_with_camera(snap, cam, aspect) {
             if let (Some(pa), Some(pb)) = (
-                snap.scene.camera.project_point(g_line.start, vp_w, vp_h),
-                snap.scene.camera.project_point(g_line.end, vp_w, vp_h),
+                cam.project_point(g_line.start, vp_w, vp_h),
+                cam.project_point(g_line.end, vp_w, vp_h),
             ) {
                 combined.push(OverlayPrimitive::Line {
                     start: [pa[0], pa[1]],
@@ -590,10 +684,7 @@ pub(crate) fn build_overlay_scene(
             }
         }
         if let Some((ref sketch, _)) = snap.active_sketch
-            && let Some(op) = snap
-                .scene
-                .camera
-                .project_point(sketch.plane.origin, vp_w, vp_h)
+            && let Some(op) = cam.project_point(sketch.plane.origin, vp_w, vp_h)
         {
             let palette = ThemePalette::for_mode(snap.theme);
             combined.push(OverlayPrimitive::Circle {
@@ -612,15 +703,8 @@ pub(crate) fn build_overlay_scene(
     }
 
     if let Some((sketch, icon_cfg)) = &snap.active_sketch
-        && let Ok(sk_ov) = OverlayScene::from_sketch(
-            sketch,
-            &snap.scene.camera,
-            vp_w,
-            vp_h,
-            snap.theme,
-            1e-9,
-            icon_cfg,
-        )
+        && let Ok(sk_ov) =
+            OverlayScene::from_sketch(sketch, cam, vp_w, vp_h, snap.theme, 1e-9, icon_cfg)
     {
         let before = combined.primitives.len();
         combined.primitives.extend(sk_ov.primitives);
@@ -635,14 +719,10 @@ pub(crate) fn build_overlay_scene(
             (snap.selected_sketch_constraint, palette.select),
         ] {
             if let Some(cid) = cid_opt {
-                if let Some((_, pos)) = sketch_constraint_glyph_hits_parts(
-                    sketch,
-                    icon_cfg,
-                    &snap.scene.camera,
-                    (vp_w, vp_h),
-                )
-                .into_iter()
-                .find(|(id, _)| *id == cid)
+                if let Some((_, pos)) =
+                    sketch_constraint_glyph_hits_parts(sketch, icon_cfg, cam, (vp_w, vp_h))
+                        .into_iter()
+                        .find(|(id, _)| *id == cid)
                 {
                     combined.push(OverlayPrimitive::Circle {
                         center: [pos[0] as f32, pos[1] as f32],
@@ -652,7 +732,7 @@ pub(crate) fn build_overlay_scene(
                         filled: false,
                     });
                 } else if let Some((_, [x0, y0, x1, y1], _)) =
-                    sketch_dim_callout_hits_parts(sketch, &snap.scene.camera, (vp_w, vp_h))
+                    sketch_dim_callout_hits_parts(sketch, cam, (vp_w, vp_h))
                         .into_iter()
                         .find(|(id, _, _)| *id == cid)
                 {
@@ -671,7 +751,7 @@ pub(crate) fn build_overlay_scene(
 
     for &(res, prec) in &snap.active_measures {
         let before = combined.primitives.len();
-        combined.push_measure_callout(&res, prec, &snap.scene.camera, vp_w, vp_h, snap.theme);
+        combined.push_measure_callout(&res, prec, cam, vp_w, vp_h, snap.theme);
         for prim in combined.primitives.iter_mut().skip(before) {
             if res.center_distance_mm.is_some()
                 && let OverlayPrimitive::DimensionCallout { label, .. } = prim
@@ -685,15 +765,15 @@ pub(crate) fn build_overlay_scene(
     }
 
     if let Some(anchor) = snap.world_triad_anchor
-        && let Some(px) = snap.scene.camera.project_point(anchor, vp_w, vp_h)
+        && let Some(px) = cam.project_point(anchor, vp_w, vp_h)
     {
-        combined.push_triad(&snap.scene.camera, [px[0], px[1]], 44.0 * scale);
+        combined.push_triad(cam, [px[0], px[1]], 44.0 * scale);
     }
 
     for (wa, wb, col) in &snap.witness_lines {
         if let (Some(pa), Some(pb)) = (
-            snap.scene.camera.project_point(*wa, vp_w, vp_h),
-            snap.scene.camera.project_point(*wb, vp_w, vp_h),
+            cam.project_point(*wa, vp_w, vp_h),
+            cam.project_point(*wb, vp_w, vp_h),
         ) {
             combined.push(OverlayPrimitive::Line {
                 start: [pa[0], pa[1]],
@@ -707,8 +787,8 @@ pub(crate) fn build_overlay_scene(
 
     for g_line in gizmo_handles_to_overlay_lines(&snap.gizmo_handles) {
         if let (Some(pa), Some(pb)) = (
-            snap.scene.camera.project_point(g_line.start, vp_w, vp_h),
-            snap.scene.camera.project_point(g_line.end, vp_w, vp_h),
+            cam.project_point(g_line.start, vp_w, vp_h),
+            cam.project_point(g_line.end, vp_w, vp_h),
         ) {
             combined.push(OverlayPrimitive::Line {
                 start: [pa[0], pa[1]],
@@ -722,8 +802,8 @@ pub(crate) fn build_overlay_scene(
 
     for o_line in &snap.overlay_3d_lines {
         if let (Some(pa), Some(pb)) = (
-            snap.scene.camera.project_point(o_line.start, vp_w, vp_h),
-            snap.scene.camera.project_point(o_line.end, vp_w, vp_h),
+            cam.project_point(o_line.start, vp_w, vp_h),
+            cam.project_point(o_line.end, vp_w, vp_h),
         ) {
             combined.push(OverlayPrimitive::Line {
                 start: [pa[0], pa[1]],
@@ -736,10 +816,10 @@ pub(crate) fn build_overlay_scene(
     }
 
     if include_sketch_preview {
-        for p_line in build_sketch_preview_3d_lines(snap) {
+        for p_line in build_sketch_preview_3d_lines_with_camera(snap, cam) {
             if let (Some(pa), Some(pb)) = (
-                snap.scene.camera.project_point(p_line.start, vp_w, vp_h),
-                snap.scene.camera.project_point(p_line.end, vp_w, vp_h),
+                cam.project_point(p_line.start, vp_w, vp_h),
+                cam.project_point(p_line.end, vp_w, vp_h),
             ) {
                 combined.push(OverlayPrimitive::Line {
                     start: [pa[0], pa[1]],
@@ -758,9 +838,9 @@ pub(crate) fn build_overlay_scene(
     };
     for (wa, wb, wt, label) in &snap.world_callouts {
         if let (Some(pa), Some(pb), Some(pt)) = (
-            snap.scene.camera.project_point(*wa, vp_w, vp_h),
-            snap.scene.camera.project_point(*wb, vp_w, vp_h),
-            snap.scene.camera.project_point(*wt, vp_w, vp_h),
+            cam.project_point(*wa, vp_w, vp_h),
+            cam.project_point(*wb, vp_w, vp_h),
+            cam.project_point(*wt, vp_w, vp_h),
         ) {
             combined.push(OverlayPrimitive::DimensionCallout {
                 anchor_a: [pa[0], pa[1]],
@@ -774,9 +854,9 @@ pub(crate) fn build_overlay_scene(
 
     for ((wa, wb, wt, label), col) in &snap.colored_callouts {
         if let (Some(pa), Some(pb), Some(pt)) = (
-            snap.scene.camera.project_point(*wa, vp_w, vp_h),
-            snap.scene.camera.project_point(*wb, vp_w, vp_h),
-            snap.scene.camera.project_point(*wt, vp_w, vp_h),
+            cam.project_point(*wa, vp_w, vp_h),
+            cam.project_point(*wb, vp_w, vp_h),
+            cam.project_point(*wt, vp_w, vp_h),
         ) {
             combined.push(OverlayPrimitive::DimensionCallout {
                 anchor_a: [pa[0], pa[1]],
@@ -792,7 +872,7 @@ pub(crate) fn build_overlay_scene(
         for spec in datum_plane_specs(snap) {
             let mut projected = Vec::with_capacity(4);
             for corner in spec.corners {
-                if let Some(p) = snap.scene.camera.project_point(corner, vp_w, vp_h) {
+                if let Some(p) = cam.project_point(corner, vp_w, vp_h) {
                     projected.push([p[0], p[1]]);
                 }
             }
@@ -810,7 +890,7 @@ pub(crate) fn build_overlay_scene(
                     dashed: false,
                 });
             }
-            if let Some(lbl_pt) = snap.scene.camera.project_point(spec.label_pos, vp_w, vp_h) {
+            if let Some(lbl_pt) = cam.project_point(spec.label_pos, vp_w, vp_h) {
                 combined.push(OverlayPrimitive::DimensionCallout {
                     anchor_a: [lbl_pt[0], lbl_pt[1]],
                     anchor_b: [lbl_pt[0], lbl_pt[1]],
@@ -968,7 +1048,15 @@ fn push_sketch_polyline_3d_lines(
 }
 
 /// Builds 3D world-space sketch tool hover crosshair and rubber-band preview line segments.
+#[cfg(test)]
 pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
+    build_sketch_preview_3d_lines_with_camera(snap, &snap.scene.camera)
+}
+
+fn build_sketch_preview_3d_lines_with_camera(
+    snap: &ViewportSnapshot,
+    cam: &OrbitCamera,
+) -> Vec<GpuOverlayLine3d> {
     let mut lines = Vec::new();
     let Some((ref sketch, _)) = snap.active_sketch else {
         return lines;
@@ -991,9 +1079,9 @@ pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuO
     }
 
     if let Some(hover) = snap.sketch_hover_point {
-        let dx = snap.scene.camera.eye[0] - snap.scene.camera.target[0];
-        let dy = snap.scene.camera.eye[1] - snap.scene.camera.target[1];
-        let dz = snap.scene.camera.eye[2] - snap.scene.camera.target[2];
+        let dx = cam.eye[0] - cam.target[0];
+        let dy = cam.eye[1] - cam.target[1];
+        let dz = cam.eye[2] - cam.target[2];
         let cam_dist = (dx * dx + dy * dy + dz * dz).sqrt();
         let arm = (cam_dist * 0.015).clamp(1.2, 6.0);
         let cross_col = match snap.theme {
@@ -1174,8 +1262,17 @@ fn sketch_axis_color(axis: [f64; 3]) -> [f32; 4] {
     ]
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_sketch_plane_grid_lines(
     snap: &ViewportSnapshot,
+    aspect: f64,
+) -> Vec<(GpuOverlayLine3d, f32)> {
+    build_sketch_plane_grid_lines_with_camera(snap, &snap.scene.camera, aspect)
+}
+
+fn build_sketch_plane_grid_lines_with_camera(
+    snap: &ViewportSnapshot,
+    cam: &OrbitCamera,
     aspect: f64,
 ) -> Vec<(GpuOverlayLine3d, f32)> {
     if !snap.show_sketch_grid {
@@ -1184,7 +1281,6 @@ fn build_sketch_plane_grid_lines(
     let Some((ref sketch, _)) = snap.active_sketch else {
         return Vec::new();
     };
-    let cam = &snap.scene.camera;
     let half_h = if cam.projection == ProjectionMode::Orthographic {
         cam.ortho_half_height.max(5.0)
     } else {
@@ -1305,14 +1401,21 @@ fn build_sketch_plane_grid_lines(
 }
 
 /// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
-/// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overlay`.
+/// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overrides`.
 pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
+    build_overlay_3d_lines_with_camera(snap, &snap.scene.camera)
+}
+
+fn build_overlay_3d_lines_with_camera(
+    snap: &ViewportSnapshot,
+    cam: &OrbitCamera,
+) -> Vec<GpuOverlayLine3d> {
     if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
         return Vec::new();
     }
     let mut lines = Vec::new();
     if snap.show_sketch_grid {
-        for (line, _) in build_sketch_plane_grid_lines(snap, 16.0 / 9.0) {
+        for (line, _) in build_sketch_plane_grid_lines_with_camera(snap, cam, 16.0 / 9.0) {
             lines.push(line);
         }
     }
@@ -1410,7 +1513,7 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
         }
     }
 
-    lines.extend(build_sketch_preview_3d_lines(snap));
+    lines.extend(build_sketch_preview_3d_lines_with_camera(snap, cam));
 
     if snap.pending_sketch_plane_pick {
         for spec in datum_plane_specs(snap) {
@@ -1460,23 +1563,43 @@ fn render_snapshot_rgba8_with_overlay_scaled(
     supersample: u8,
     dpi_scale: f32,
 ) -> Option<Vec<u8>> {
+    render_snapshot_rgba8_with_overlay_scaled_and_overrides(
+        snap,
+        None,
+        overlay,
+        width,
+        height,
+        supersample,
+        dpi_scale,
+    )
+}
+
+fn render_snapshot_rgba8_with_overlay_scaled_and_overrides(
+    snap: &ViewportSnapshot,
+    live_overrides: Option<&LiveOverridesOwned>,
+    overlay: &OverlayScene,
+    width: u32,
+    height: u32,
+    supersample: u8,
+    dpi_scale: f32,
+) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
     }
     if snap.in_drawing_workspace && snap.scene.drawing_sheet.is_none() {
         return Some(vec![255_u8; (width as usize) * (height as usize) * 4]);
     }
-    let frame = render_scene(
-        snap.scene.as_ref(),
-        Some(overlay),
-        &RenderConfig {
-            width,
-            height,
-            supersample: supersample.clamp(1, 2),
-            dpi_scale: sanitize_scale(f64::from(dpi_scale)) as f32,
-        },
-    )
-    .ok()?;
+    let config = RenderConfig {
+        width,
+        height,
+        supersample: supersample.clamp(1, 2),
+        dpi_scale: sanitize_scale(f64::from(dpi_scale)) as f32,
+    };
+    let overridden_scene = live_overrides
+        .filter(|ov| ov.has_scene_overrides())
+        .map(|ov| ov.apply_to_scene(snap.scene.as_ref()));
+    let scene_ref = overridden_scene.as_ref().unwrap_or(snap.scene.as_ref());
+    let frame = render_scene(scene_ref, Some(overlay), &config).ok()?;
     Some(frame.rgba)
 }
 
@@ -1639,6 +1762,7 @@ impl CalibrViewportWidget {
     fn is_cache_valid(
         &self,
         snap: &ViewportSnapshot,
+        live_revision: u64,
         width: u32,
         height: u32,
         scale_bits: u32,
@@ -1647,7 +1771,7 @@ impl CalibrViewportWidget {
         self.cached_blob.is_some()
             && self.last_frame_revision == snap.scene_revision
             && self.last_sketch_revision == snap.sketch_revision
-            && self.last_live_revision == snap.live_revision
+            && self.last_live_revision == live_revision
             && self.last_frame_size == (width, height)
             && self.last_frame_scale_bits == scale_bits
             && self.last_frame_theme == snap.theme
@@ -1659,27 +1783,36 @@ impl CalibrViewportWidget {
     fn get_or_build_overlay(
         &mut self,
         snap: &ViewportSnapshot,
+        live_overrides: &LiveOverridesOwned,
         width: u32,
         height: u32,
         dpi_scale: f32,
         include_sketch_preview: bool,
     ) -> OverlayScene {
         let scale_bits = dpi_scale.to_bits();
+        let live_revision = live_overrides.live_revision;
         let valid = self.cached_overlay.as_ref().is_some_and(|c| {
             c.sketch_revision == snap.sketch_revision
                 && c.scene_revision == snap.scene_revision
-                && c.live_revision == snap.live_revision
+                && c.live_revision == live_revision
                 && c.size == (width, height)
                 && c.scale_bits == scale_bits
                 && c.include_sketch_preview == include_sketch_preview
         });
         if !valid {
-            let overlay =
-                build_overlay_scene(snap, width, height, dpi_scale, include_sketch_preview);
+            let cam = live_overrides.effective_camera(&snap.scene.camera);
+            let overlay = build_overlay_scene_with_camera(
+                snap,
+                cam,
+                width,
+                height,
+                dpi_scale,
+                include_sketch_preview,
+            );
             self.cached_overlay = Some(CachedOverlay {
                 sketch_revision: snap.sketch_revision,
                 scene_revision: snap.scene_revision,
-                live_revision: snap.live_revision,
+                live_revision,
                 size: (width, height),
                 scale_bits,
                 include_sketch_preview,
@@ -1696,6 +1829,7 @@ impl CalibrViewportWidget {
         &mut self,
         render_ctx: &mut dyn RenderContext,
         snap: &ViewportSnapshot,
+        live_overrides: &LiveOverridesOwned,
         width: u32,
         height: u32,
         dpi_scale: f32,
@@ -1717,17 +1851,19 @@ impl CalibrViewportWidget {
         }
 
         let scale_bits = dpi_scale.to_bits();
+        let live_revision = live_overrides.live_revision;
         let needs_gpu_render = self.gpu_target.as_ref().is_some_and(|t| {
             t.rendered_revision != snap.scene_revision
                 || t.rendered_sketch_revision != snap.sketch_revision
-                || t.rendered_live_revision != snap.live_revision
+                || t.rendered_live_revision != live_revision
                 || t.rendered_theme != snap.theme
                 || t.rendered_scale_bits != scale_bits
         });
         let gpu_overlay = if needs_gpu_render {
+            let cam = live_overrides.effective_camera(&snap.scene.camera);
             Some((
-                self.get_or_build_overlay(snap, width, height, dpi_scale, false),
-                build_overlay_3d_lines(snap),
+                self.get_or_build_overlay(snap, live_overrides, width, height, dpi_scale, false),
+                build_overlay_3d_lines_with_camera(snap, cam),
             ))
         } else {
             None
@@ -1737,31 +1873,33 @@ impl CalibrViewportWidget {
         let mut measured_ms = None;
         if let Some((overlay, overlay_3d)) = gpu_overlay {
             let t0 = Instant::now();
-            target.pipeline.set_dpi_scale(dpi_scale);
+            let overrides = live_overrides.as_frame_overrides();
             target
                 .pipeline
-                .render_to_texture_view_with_overlay(
+                .render_to_texture_view_with_overrides(
                     &target.handle.device,
                     &target.handle.queue,
                     &target.render_view,
                     width,
                     height,
                     snap.scene.as_ref(),
+                    &overrides,
                     snap.theme,
                     Some(&overlay),
                     &overlay_3d,
+                    dpi_scale,
                 )
                 .ok()?;
             target.rendered_revision = snap.scene_revision;
             target.rendered_sketch_revision = snap.sketch_revision;
-            target.rendered_live_revision = snap.live_revision;
+            target.rendered_live_revision = live_revision;
             target.rendered_theme = snap.theme;
             target.rendered_scale_bits = scale_bits;
             measured_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
         }
         self.last_frame_revision = snap.scene_revision;
         self.last_sketch_revision = snap.sketch_revision;
-        self.last_live_revision = snap.live_revision;
+        self.last_live_revision = live_revision;
         self.last_frame_size = (width, height);
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
@@ -1771,9 +1909,27 @@ impl CalibrViewportWidget {
         Some((target.resource_id, measured_ms))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn render_cpu_frame(
         &mut self,
         snap: &ViewportSnapshot,
+        width: u32,
+        height: u32,
+        dpi_scale: f32,
+    ) -> Option<(Blob<u8>, Option<f64>)> {
+        self.render_cpu_frame_with_overrides(
+            snap,
+            &LiveOverridesOwned::default(),
+            width,
+            height,
+            dpi_scale,
+        )
+    }
+
+    fn render_cpu_frame_with_overrides(
+        &mut self,
+        snap: &ViewportSnapshot,
+        live_overrides: &LiveOverridesOwned,
         width: u32,
         height: u32,
         dpi_scale: f32,
@@ -1787,13 +1943,23 @@ impl CalibrViewportWidget {
             .map(|guard| guard.cpu_supersample.clamp(1, 4) as u8)
             .unwrap_or(2);
         let scale_bits = dpi_scale.to_bits();
-        if self.is_cache_valid(snap, width, height, scale_bits, cpu_supersample) {
+        let live_revision = live_overrides.live_revision;
+        if self.is_cache_valid(
+            snap,
+            live_revision,
+            width,
+            height,
+            scale_bits,
+            cpu_supersample,
+        ) {
             return self.cached_blob.clone().map(|b| (b, None));
         }
         let t0 = Instant::now();
-        let overlay_clone = self.get_or_build_overlay(snap, width, height, dpi_scale, true);
-        let rgba = render_snapshot_rgba8_with_overlay_scaled(
+        let overlay_clone =
+            self.get_or_build_overlay(snap, live_overrides, width, height, dpi_scale, true);
+        let rgba = render_snapshot_rgba8_with_overlay_scaled_and_overrides(
             snap,
+            Some(live_overrides),
             &overlay_clone,
             width,
             height,
@@ -1805,7 +1971,7 @@ impl CalibrViewportWidget {
         self.cached_blob = Some(blob.clone());
         self.last_frame_revision = snap.scene_revision;
         self.last_sketch_revision = snap.sketch_revision;
-        self.last_live_revision = snap.live_revision;
+        self.last_live_revision = live_revision;
         self.last_frame_size = (width, height);
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
@@ -1880,7 +2046,7 @@ impl Widget for CalibrViewportWidget {
             guard.dirty
                 || guard.latest.scene_revision != self.last_frame_revision
                 || guard.latest.sketch_revision != self.last_sketch_revision
-                || guard.latest.live_revision != self.last_live_revision
+                || guard.live_overrides.live_revision != self.last_live_revision
                 || guard.latest.theme != self.last_frame_theme
                 || guard.latest.scene.drawing_sheet.is_some() != self.last_frame_is_drawing
                 || guard.latest.in_drawing_workspace != self.last_frame_in_drawing_workspace
@@ -1911,14 +2077,18 @@ impl Widget for CalibrViewportWidget {
         let logical_size = physical_to_logical_size(width, height, scale_f);
         let dpi_scale = scale_f as f32;
 
-        // O(1) Arc clone instead of cloning the full CadScene on every paint.
-        let (snap, solid_bg_override) = match self.bridge.lock() {
+        // O(1) Arc clones instead of cloning the full CadScene on every paint.
+        let (snap, live_overrides, solid_bg_override) = match self.bridge.lock() {
             Ok(mut guard) => {
                 guard.last_size = logical_size;
                 guard.last_phys_size = (width, height);
                 guard.last_scale = scale_f;
                 guard.dirty = false;
-                (Arc::clone(&guard.latest), guard.solid_bg_override)
+                (
+                    Arc::clone(&guard.latest),
+                    Arc::clone(&guard.live_overrides),
+                    guard.solid_bg_override,
+                )
             }
             Err(_) => return out,
         };
@@ -1940,7 +2110,7 @@ impl Widget for CalibrViewportWidget {
         if snap.in_drawing_workspace && snap.scene.drawing_sheet.is_none() {
             self.last_frame_revision = snap.scene_revision;
             self.last_sketch_revision = snap.sketch_revision;
-            self.last_live_revision = snap.live_revision;
+            self.last_live_revision = live_overrides.live_revision;
             self.last_frame_size = (width, height);
             self.last_frame_scale_bits = dpi_scale.to_bits();
             self.last_frame_theme = snap.theme;
@@ -1963,7 +2133,7 @@ impl Widget for CalibrViewportWidget {
         {
             self.last_frame_revision = snap.scene_revision;
             self.last_sketch_revision = snap.sketch_revision;
-            self.last_live_revision = snap.live_revision;
+            self.last_live_revision = live_overrides.live_revision;
             self.last_frame_size = (width, height);
             self.last_frame_scale_bits = dpi_scale.to_bits();
             self.last_frame_theme = snap.theme;
@@ -1976,8 +2146,14 @@ impl Widget for CalibrViewportWidget {
 
         let use_gpu = snap.scene.drawing_sheet.is_none();
         if use_gpu
-            && let Some((resource_id, measured_ms)) =
-                self.render_gpu_resource(render_ctx, &snap, width, height, dpi_scale)
+            && let Some((resource_id, measured_ms)) = self.render_gpu_resource(
+                render_ctx,
+                &snap,
+                &live_overrides,
+                width,
+                height,
+                dpi_scale,
+            )
         {
             if let Some(ms) = measured_ms
                 && let Ok(mut guard) = self.bridge.lock()
@@ -1999,7 +2175,9 @@ impl Widget for CalibrViewportWidget {
         }
 
         // Headless CPU fallback (used only when `renderer_specific_context()` is `None`).
-        if let Some((data, measured_ms)) = self.render_cpu_frame(&snap, width, height, dpi_scale) {
+        if let Some((data, measured_ms)) =
+            self.render_cpu_frame_with_overrides(&snap, &live_overrides, width, height, dpi_scale)
+        {
             if let Some(ms) = measured_ms
                 && let Ok(mut guard) = self.bridge.lock()
             {
@@ -2457,6 +2635,46 @@ mod tests {
                 "projected sketch grid lines must disappear after sketch_finish() ({plane})"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_bridge_live_preserves_scene_arc_and_clears_on_full_sync() -> Result<(), String> {
+        let mut state = StudioState::default();
+        let bridge = new_shared_bridge(&state);
+        let scene_before = bridge
+            .lock()
+            .map_err(|e| e.to_string())?
+            .latest
+            .scene
+            .clone();
+
+        let live = crate::state::ViewportLiveSlice::new(&state);
+        live.orbit_by_live(12.0, -4.0);
+        assert!(sync_bridge_live(&bridge, &live));
+
+        let (scene_after, has_cam_override, live_rev) = {
+            let g = bridge.lock().map_err(|e| e.to_string())?;
+            (
+                Arc::clone(&g.latest.scene),
+                g.live_overrides.camera.is_some(),
+                g.live_overrides.live_revision,
+            )
+        };
+
+        assert!(
+            Arc::ptr_eq(&scene_before, &scene_after),
+            "sync_bridge_live must not clone Arc<CadScene>"
+        );
+        assert!(has_cam_override);
+        assert!(live_rev > 0);
+
+        state.bump_scene_revision();
+        sync_bridge(&bridge, &state);
+        let cleared = bridge.lock().map_err(|e| e.to_string()).map(|g| {
+            !g.live_overrides.has_scene_overrides() && g.live_overrides.live_revision == 0
+        })?;
+        assert!(cleared, "full sync_bridge must clear live overrides");
         Ok(())
     }
 }

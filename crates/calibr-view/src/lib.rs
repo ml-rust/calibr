@@ -27,6 +27,8 @@ pub use camera::{
 pub use error::ViewError;
 pub use gizmo::{GizmoHandle, GizmoKind, gizmo_handles_to_overlay_lines, pick_gizmo_handle};
 #[cfg(feature = "wgpu")]
+pub use gpu::types::LiveFrameOverrides;
+#[cfg(feature = "wgpu")]
 pub use gpu::{
     CAD_WGSL_SHADER, ComputeTilePlan, DynamicVertexBuffer, GpuBvhNode, GpuBvhTri, GpuEdgeVertex,
     GpuOverlayLine3d, GpuOverlayMeshVertex3d, GpuOverlayVertex2d, GpuOverlayVertex3d,

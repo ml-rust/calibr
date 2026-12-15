@@ -1,17 +1,20 @@
 //! GPU vertex record definitions, `wgpu` vertex buffer layouts, and CPU-side geometry
 //! builders for analytical section caps and 2D/3D viewport overlays.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::offset_of;
 
 use bytemuck::{Pod, Zeroable};
+use cadr::brep::FaceId;
+use calibr_model::BodyId;
 
 use crate::camera::{
     OrbitCamera, ProjectionMode, dot3, normalize_or, orthonormal_basis, scale3, sub3,
 };
 use crate::overlay::{OverlayPrimitive, OverlayScene};
 use crate::scene::{
-    CadScene, FeaPlotMode, FeaPostConfig, OverlayLine3d, ScalarColorbar, eval_fea_scalar_srgb,
+    CadScene, FeaPlotMode, FeaPostConfig, HoverState, OverlayLine3d, ScalarColorbar, SceneBody,
+    eval_fea_scalar_srgb,
 };
 use crate::section::{
     collect_section_scalar_samples, compute_section_cap_segments, sample_section_scalar_idw,
@@ -110,6 +113,19 @@ const _: () = assert!(std::mem::size_of::<GpuOverlayVertex2d>() == 28);
 
 /// 3D world-space colored line segment for GPU overlay rendering (sketch/measure/load arrows).
 pub type GpuOverlayLine3d = OverlayLine3d;
+
+/// Zero-copy per-frame overrides applied during GPU rendering without cloning [`CadScene`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveFrameOverrides<'a> {
+    /// Optional camera override replacing `scene.camera` for this frame.
+    pub camera: Option<&'a OrbitCamera>,
+    /// Optional hover pre-selection state replacing `scene.hover` for this frame.
+    pub hover: Option<HoverState>,
+    /// Optional multi-face hover expansion set replacing `scene.selection.hovered_faces` for this frame.
+    pub hovered_faces: Option<&'a BTreeSet<(BodyId, FaceId)>>,
+    /// Optional preview/live-drag bodies overlaid on top of `scene.bodies` (replacing matching IDs).
+    pub preview_bodies: Option<&'a BTreeMap<BodyId, SceneBody>>,
+}
 
 pub(crate) const SURFACE_VERTEX_ATTRS: [wgpu::VertexAttribute; 6] = [
     wgpu::VertexAttribute {
@@ -240,6 +256,16 @@ pub fn build_section_cap_geometry(
     rte_origin: [f64; 3],
     theme: ThemeMode,
 ) -> (Vec<GpuSectionCapVertex>, Vec<GpuSectionCapVertex>) {
+    build_section_cap_geometry_with_preview(scene, None, rte_origin, theme)
+}
+
+#[must_use]
+pub(crate) fn build_section_cap_geometry_with_preview(
+    scene: &CadScene,
+    preview_bodies: Option<&BTreeMap<BodyId, SceneBody>>,
+    rte_origin: [f64; 3],
+    theme: ThemeMode,
+) -> (Vec<GpuSectionCapVertex>, Vec<GpuSectionCapVertex>) {
     let active_planes = scene.section.active_planes();
     if active_planes.is_empty() {
         return (Vec::new(), Vec::new());
@@ -247,6 +273,23 @@ pub fn build_section_cap_geometry(
     let palette = ThemePalette::for_mode(theme);
     let mut cap_tris = Vec::new();
     let mut outline_lines = Vec::new();
+
+    let mut bodies: Vec<&SceneBody> =
+        Vec::with_capacity(scene.bodies.len() + preview_bodies.map_or(0, BTreeMap::len));
+    for (bid, body) in &scene.bodies {
+        if let Some(ov) = preview_bodies.and_then(|pb| pb.get(bid)) {
+            bodies.push(ov);
+        } else {
+            bodies.push(body);
+        }
+    }
+    if let Some(pb) = preview_bodies {
+        for (bid, body) in pb {
+            if !scene.bodies.contains_key(bid) {
+                bodies.push(body);
+            }
+        }
+    }
 
     for (plane_idx, plane) in active_planes.iter().enumerate() {
         let plane_n = normalize_or(plane.normal, [0.0, 0.0, 1.0]);
@@ -266,7 +309,7 @@ pub fn build_section_cap_geometry(
         let n_f32 = [plane_n[0] as f32, plane_n[1] as f32, plane_n[2] as f32];
         let p_idx_u32 = plane_idx as u32;
 
-        for body in scene.bodies.values() {
+        for &body in &bodies {
             if !body.visible || (scene.section.exclude_fasteners && body.is_fastener) {
                 continue;
             }
@@ -413,12 +456,36 @@ pub fn build_overlay_2d_geometry_scaled(
     theme: ThemeMode,
     dpi_scale: f32,
 ) -> (Vec<GpuOverlayVertex2d>, Vec<GpuOverlayVertex2d>) {
+    build_overlay_2d_geometry_scaled_with_camera(
+        scene,
+        &scene.camera,
+        overlay,
+        width,
+        height,
+        theme,
+        dpi_scale,
+    )
+}
+
+#[must_use]
+pub(crate) fn build_overlay_2d_geometry_scaled_with_camera(
+    scene: &CadScene,
+    camera: &OrbitCamera,
+    overlay: Option<&OverlayScene>,
+    width: u32,
+    height: u32,
+    theme: ThemeMode,
+    dpi_scale: f32,
+) -> (Vec<GpuOverlayVertex2d>, Vec<GpuOverlayVertex2d>) {
     let scale = sanitize_dpi_scale(dpi_scale);
     let mut quads = Vec::new();
     let mut lines = Vec::new();
 
     // 1. Retained 2D overlay primitives (sketch lines, polylines, circles, callout witness lines).
     if let Some(ov) = overlay {
+        let resolved_callouts =
+            resolve_gpu_callout_positions(&ov.primitives, width as f32, height as f32, scale);
+        let mut callout_idx = 0usize;
         for prim in &ov.primitives {
             match prim {
                 OverlayPrimitive::Line {
@@ -477,20 +544,18 @@ pub fn build_overlay_2d_geometry_scaled(
                         }
                     }
                 }
-                OverlayPrimitive::PolygonFill { outer, color, .. } => {
-                    if outer.len() >= 3 {
-                        let uv: Vec<[f64; 2]> = outer
-                            .iter()
-                            .map(|p| [f64::from(p[0]), f64::from(p[1])])
-                            .collect();
-                        for [i0, i1, i2] in ear_clip_polygon_2d(&uv) {
-                            for idx in [i0, i1, i2] {
-                                quads.push(GpuOverlayVertex2d {
-                                    pos_px: outer[idx],
-                                    color: *color,
-                                    scalar_t: -1.0,
-                                });
-                            }
+                OverlayPrimitive::PolygonFill {
+                    outer,
+                    holes,
+                    color,
+                } => {
+                    for tri in triangulate_polygon_with_holes_2d(outer, holes) {
+                        for pos_px in tri {
+                            quads.push(GpuOverlayVertex2d {
+                                pos_px,
+                                color: *color,
+                                scalar_t: -1.0,
+                            });
                         }
                     }
                 }
@@ -502,21 +567,26 @@ pub fn build_overlay_2d_geometry_scaled(
                     color,
                 } => {
                     push_2d_line(&mut lines, *anchor_a, *anchor_b, *color);
+                    let pos = resolved_callouts
+                        .get(callout_idx)
+                        .copied()
+                        .unwrap_or(*text_pos);
+                    callout_idx += 1;
                     if !label.is_empty() {
                         let font_size_px = 13.0 * scale;
                         let (txt_w, txt_h) =
                             crate::bitmap_font::measure_orlo_mono(label, font_size_px);
                         let pad_x = (0.55 * font_size_px).max(6.0);
                         let pad_y = (0.32 * font_size_px).max(4.0);
-                        let x0 = text_pos[0] - pad_x;
-                        let y0 = text_pos[1] - pad_y;
-                        let x1 = text_pos[0] + txt_w + pad_x;
-                        let y1 = text_pos[1] + txt_h + pad_y;
+                        let x0 = pos[0] - pad_x;
+                        let y0 = pos[1] - pad_y;
+                        let x1 = pos[0] + txt_w + pad_x;
+                        let y1 = pos[1] + txt_h + pad_y;
                         let (pill_bg, pill_border, text_col) =
                             crate::theme::callout_pill_colors(theme, *color);
                         push_2d_rect_quad(&mut quads, x0, y0, x1, y1, pill_bg);
                         push_2d_quad_outline(&mut quads, x0, y0, x1, y1, 1.0 * scale, pill_border);
-                        push_2d_orlo_text(&mut quads, label, *text_pos, text_col, font_size_px);
+                        push_2d_orlo_text(&mut quads, label, pos, text_col, font_size_px);
                     }
                 }
                 OverlayPrimitive::TriadGizmo {
@@ -545,15 +615,7 @@ pub fn build_overlay_2d_geometry_scaled(
     }
 
     // 2. Corner triad, ViewCube wireframe badge, and FEA Scalar Colorbar Legend with 5x7 text.
-    append_scene_hud_2d(
-        &mut quads,
-        scene,
-        &scene.camera,
-        width,
-        height,
-        theme,
-        scale,
-    );
+    append_scene_hud_2d(&mut quads, scene, camera, width, height, theme, scale);
 
     (quads, lines)
 }
@@ -1178,18 +1240,406 @@ fn chain_directed_segments(segs: &[([f64; 3], [f64; 3])]) -> Vec<Vec<[f64; 3]>> 
     loops
 }
 
-fn ear_clip_polygon_2d(pts: &[[f64; 2]]) -> Vec<[usize; 3]> {
+fn resolve_gpu_callout_positions(
+    primitives: &[OverlayPrimitive],
+    vp_w: f32,
+    vp_h: f32,
+    dpi_scale: f32,
+) -> Vec<[f32; 2]> {
+    let hud_scale = dpi_scale.clamp(0.5, 4.0);
+    let font_size_px = 13.0 * hud_scale;
+    let pad_x = (0.55 * font_size_px).max(6.0);
+    let pad_y = (0.32 * font_size_px).max(4.0);
+    let margin_x = 12.0 * hud_scale;
+    let margin_top = 56.0 * hud_scale;
+    let margin_bottom = 14.0 * hud_scale;
+    let gap_x = 2.0 * hud_scale;
+    let gap_y = 4.0 * hud_scale;
+
+    struct Item {
+        idx: usize,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        h: f32,
+        min_y: f32,
+        max_y: f32,
+    }
+
+    let mut out = Vec::new();
+    let mut items = Vec::new();
+    for prim in primitives {
+        if let OverlayPrimitive::DimensionCallout {
+            text_pos, label, ..
+        } = prim
+        {
+            let idx = out.len();
+            out.push(*text_pos);
+            if label.is_empty() || vp_w <= 0.0 || vp_h <= 0.0 {
+                continue;
+            }
+            let (txt_w, txt_h) = crate::bitmap_font::measure_orlo_mono(label, font_size_px);
+            let pill_w = txt_w + 2.0 * pad_x;
+            let pill_h = txt_h + 2.0 * pad_y;
+            let max_x = vp_w - pill_w - margin_x;
+            let x0 = if max_x >= margin_x {
+                (text_pos[0] - pad_x).clamp(margin_x, max_x)
+            } else {
+                (text_pos[0] - pad_x).clamp(0.0, (vp_w - pill_w).max(0.0))
+            };
+            let max_y_raw = vp_h - pill_h - margin_bottom;
+            let (min_y, max_y) = if max_y_raw >= margin_top {
+                (margin_top, max_y_raw)
+            } else {
+                (0.0, (vp_h - pill_h).max(0.0))
+            };
+            let y0 = (text_pos[1] - pad_y).clamp(min_y, max_y);
+            items.push(Item {
+                idx,
+                x0,
+                y0,
+                w: pill_w,
+                h: pill_h,
+                min_y,
+                max_y,
+            });
+        }
+    }
+
+    if items.is_empty() {
+        return out;
+    }
+
+    items.sort_by(|a, b| a.y0.total_cmp(&b.y0).then_with(|| a.x0.total_cmp(&b.x0)));
+    let mut placed: Vec<[f32; 4]> = Vec::with_capacity(items.len());
+    for item in items {
+        let mut y0 = item.y0;
+        let orig_y0 = y0;
+        let x0 = item.x0;
+        let x1 = x0 + item.w;
+
+        let mut pushed_down = false;
+        for _ in 0..=placed.len() {
+            let y1 = y0 + item.h;
+            let mut max_overlap_y1: Option<f32> = None;
+            for p in &placed {
+                let h_ov = x0 < p[2] + gap_x && x1 + gap_x > p[0];
+                let v_ov = y0 < p[3] + gap_y && y1 + gap_y > p[1];
+                if h_ov && v_ov {
+                    max_overlap_y1 = Some(max_overlap_y1.map_or(p[3], |cur| cur.max(p[3])));
+                }
+            }
+            if let Some(oy1) = max_overlap_y1 {
+                y0 = oy1 + gap_y;
+                pushed_down = true;
+            } else {
+                break;
+            }
+        }
+
+        if pushed_down && y0 > item.max_y {
+            let mut up_y0 = orig_y0;
+            for _ in 0..=placed.len() {
+                let up_y1 = up_y0 + item.h;
+                let mut min_overlap_y0: Option<f32> = None;
+                for p in &placed {
+                    let h_ov = x0 < p[2] + gap_x && x1 + gap_x > p[0];
+                    let v_ov = up_y0 < p[3] + gap_y && up_y1 + gap_y > p[1];
+                    if h_ov && v_ov {
+                        min_overlap_y0 = Some(min_overlap_y0.map_or(p[1], |cur| cur.min(p[1])));
+                    }
+                }
+                if let Some(oy0) = min_overlap_y0 {
+                    up_y0 = oy0 - item.h - gap_y;
+                } else {
+                    break;
+                }
+            }
+            if up_y0 >= item.min_y {
+                y0 = up_y0;
+            } else {
+                y0 = y0.clamp(item.min_y, item.max_y);
+            }
+        } else {
+            y0 = y0.clamp(item.min_y, item.max_y);
+        }
+
+        placed.push([x0, y0, x1, y0 + item.h]);
+        out[item.idx] = [x0 + pad_x, y0 + pad_y];
+    }
+
+    out
+}
+
+fn signed_area2_2d(pts: &[[f64; 2]]) -> f64 {
     let n = pts.len();
     if n < 3 {
-        return Vec::new();
+        return 0.0;
     }
-    // Compute signed area to determine winding order.
     let mut area2 = 0.0_f64;
     for i in 0..n {
         let a = pts[i];
         let b = pts[(i + 1) % n];
         area2 += a[0] * b[1] - b[0] * a[1];
     }
+    area2
+}
+
+fn clean_ring_2d(ring: &[[f32; 2]]) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+    for p in ring {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        let q = [f64::from(p[0]), f64::from(p[1])];
+        if pts
+            .last()
+            .is_some_and(|prev| (prev[0] - q[0]).abs() <= 1e-9 && (prev[1] - q[1]).abs() <= 1e-9)
+        {
+            continue;
+        }
+        pts.push(q);
+    }
+    while pts.len() >= 2
+        && let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+        && (first[0] - last[0]).abs() <= 1e-9
+        && (first[1] - last[1]).abs() <= 1e-9
+    {
+        pts.pop();
+    }
+    pts
+}
+
+fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if (a[1] > pt[1]) != (b[1] > pt[1]) {
+            let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn is_in_ccw_cone(prev: [f64; 2], curr: [f64; 2], next: [f64; 2], target: [f64; 2]) -> bool {
+    let e_in = [prev[0] - curr[0], prev[1] - curr[1]];
+    let e_out = [next[0] - curr[0], next[1] - curr[1]];
+    let d = [target[0] - curr[0], target[1] - curr[1]];
+    let c_corner = e_out[0] * e_in[1] - e_out[1] * e_in[0];
+    let c_out = e_out[0] * d[1] - e_out[1] * d[0];
+    let c_in = d[0] * e_in[1] - d[1] * e_in[0];
+    if c_corner >= -1e-12 {
+        c_out >= -1e-12 && c_in >= -1e-12
+    } else {
+        c_out >= -1e-12 || c_in >= -1e-12
+    }
+}
+
+fn resolve_cone_vertex(poly: &[[f64; 2]], candidate: usize, m: [f64; 2]) -> usize {
+    let n = poly.len();
+    let pt = poly[candidate];
+    let prev = poly[(candidate + n - 1) % n];
+    let next = poly[(candidate + 1) % n];
+    if is_in_ccw_cone(prev, pt, next, m) {
+        return candidate;
+    }
+    for (idx, &v) in poly.iter().enumerate() {
+        if (v[0] - pt[0]).abs() <= 1e-12 && (v[1] - pt[1]).abs() <= 1e-12 {
+            let p = poly[(idx + n - 1) % n];
+            let nx = poly[(idx + 1) % n];
+            if is_in_ccw_cone(p, v, nx, m) {
+                return idx;
+            }
+        }
+    }
+    candidate
+}
+
+fn find_hole_bridge_vertex(poly: &[[f64; 2]], m: [f64; 2]) -> Option<usize> {
+    let n = poly.len();
+    if n < 3 {
+        return None;
+    }
+
+    // Cast +X horizontal ray from M to find the closest intersection I on an edge of `poly`.
+    let mut best_ix = f64::INFINITY;
+    let mut best_edge: Option<(usize, usize)> = None;
+    let mut exact_vertex: Option<usize> = None;
+
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let a = poly[i];
+        let b = poly[j];
+        let ay_eq = (a[1] - m[1]).abs() <= 1e-12;
+        let by_eq = (b[1] - m[1]).abs() <= 1e-12;
+
+        if ay_eq && by_eq {
+            if a[0].max(b[0]) >= m[0] - 1e-12 {
+                let (v_idx, vx) = if a[0] >= m[0] - 1e-12 && b[0] >= m[0] - 1e-12 {
+                    if a[0] <= b[0] { (i, a[0]) } else { (j, b[0]) }
+                } else if a[0] >= m[0] - 1e-12 {
+                    (i, a[0])
+                } else {
+                    (j, b[0])
+                };
+                if vx < best_ix - 1e-12 {
+                    best_ix = vx;
+                    best_edge = Some((i, j));
+                    exact_vertex = Some(v_idx);
+                }
+            }
+            continue;
+        }
+
+        if (a[1] <= m[1] && b[1] > m[1]) || (b[1] <= m[1] && a[1] > m[1]) {
+            let t = (m[1] - a[1]) / (b[1] - a[1]);
+            let ix = a[0] + t * (b[0] - a[0]);
+            if ix >= m[0] - 1e-12 && ix < best_ix - 1e-12 {
+                best_ix = ix;
+                best_edge = Some((i, j));
+                if (ix - a[0]).abs() <= 1e-12 && ay_eq {
+                    exact_vertex = Some(i);
+                } else if (ix - b[0]).abs() <= 1e-12 && by_eq {
+                    exact_vertex = Some(j);
+                } else {
+                    exact_vertex = None;
+                }
+            }
+        }
+    }
+
+    let (ei, ej) = best_edge?;
+    if let Some(v_idx) = exact_vertex {
+        return Some(resolve_cone_vertex(poly, v_idx, m));
+    }
+
+    let p_idx = if poly[ei][0] >= poly[ej][0] { ei } else { ej };
+    let p_pt = poly[p_idx];
+    let i_pt = [best_ix, m[1]];
+
+    // Check if any vertex of `poly` lies inside triangle (M, I, P); if so, select the one
+    // with minimum angle from the +X ray (breaking ties by distance to M).
+    let mut best_v = p_idx;
+    let mut best_slope = f64::INFINITY;
+    let mut best_dist_sq = f64::INFINITY;
+
+    for (idx, &v) in poly.iter().enumerate() {
+        if idx == p_idx {
+            continue;
+        }
+        if (v[0] - m[0]).abs() <= 1e-12 && (v[1] - m[1]).abs() <= 1e-12 {
+            continue;
+        }
+        if (v[0] - p_pt[0]).abs() <= 1e-12 && (v[1] - p_pt[1]).abs() <= 1e-12 {
+            continue;
+        }
+        if point_in_tri_2d(v, m, i_pt, p_pt) {
+            let dx = (v[0] - m[0]).max(0.0);
+            let dy = (v[1] - m[1]).abs();
+            let slope = if dx > 1e-12 { dy / dx } else { f64::INFINITY };
+            let dist_sq = dx * dx + dy * dy;
+            if slope < best_slope - 1e-12
+                || ((slope - best_slope).abs() <= 1e-12 && dist_sq < best_dist_sq)
+            {
+                best_slope = slope;
+                best_dist_sq = dist_sq;
+                best_v = idx;
+            }
+        }
+    }
+
+    Some(resolve_cone_vertex(poly, best_v, m))
+}
+
+/// Triangulates a 2D polygon with optional cutout holes via Eberly hole bridging and ear clipping.
+///
+/// Each hole's rightmost vertex is connected to a mutually visible outer-ring vertex via a
+/// zero-width bridge edge (in descending rightmost-`x` order) before ear-clipping the resulting
+/// simple polygon. Degenerate polygons fall back safely to triangle fan emission.
+fn triangulate_polygon_with_holes_2d(
+    outer: &[[f32; 2]],
+    holes: &[Vec<[f32; 2]>],
+) -> Vec<[[f32; 2]; 3]> {
+    let mut poly = clean_ring_2d(outer);
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let outer_area2 = signed_area2_2d(&poly);
+    if outer_area2.abs() <= 1e-12 {
+        return Vec::new();
+    }
+    if outer_area2 < 0.0 {
+        poly.reverse();
+    }
+
+    // Normalize valid holes to CW winding (opposite of CCW outer) and sort by rightmost X descending.
+    let mut prepared_holes: Vec<(f64, usize, Vec<[f64; 2]>)> = Vec::new();
+    for raw_hole in holes {
+        let mut h = clean_ring_2d(raw_hole);
+        if h.len() < 3 {
+            continue;
+        }
+        let h_area2 = signed_area2_2d(&h);
+        if h_area2.abs() <= 1e-12 {
+            continue;
+        }
+        if h_area2 > 0.0 {
+            h.reverse();
+        }
+        let mut m_idx = 0usize;
+        for (i, p) in h.iter().enumerate().skip(1) {
+            if p[0] > h[m_idx][0] || ((p[0] - h[m_idx][0]).abs() <= 1e-12 && p[1] > h[m_idx][1]) {
+                m_idx = i;
+            }
+        }
+        prepared_holes.push((h[m_idx][0], m_idx, h));
+    }
+
+    prepared_holes.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, m_idx, hole) in prepared_holes {
+        let m = hole[m_idx];
+        if !point_in_ring_2d(m, &poly) {
+            continue;
+        }
+        let Some(bridge_idx) = find_hole_bridge_vertex(&poly, m) else {
+            continue;
+        };
+        let mut merged = Vec::with_capacity(poly.len() + hole.len() + 2);
+        merged.extend_from_slice(&poly[..=bridge_idx]);
+        merged.extend_from_slice(&hole[m_idx..]);
+        merged.extend_from_slice(&hole[..=m_idx]);
+        merged.extend_from_slice(&poly[bridge_idx..]);
+        poly = merged;
+    }
+
+    ear_clip_polygon_2d(&poly)
+        .into_iter()
+        .map(|[i0, i1, i2]| {
+            [
+                [poly[i0][0] as f32, poly[i0][1] as f32],
+                [poly[i1][0] as f32, poly[i1][1] as f32],
+                [poly[i2][0] as f32, poly[i2][1] as f32],
+            ]
+        })
+        .collect()
+}
+
+fn ear_clip_polygon_2d(pts: &[[f64; 2]]) -> Vec<[usize; 3]> {
+    let n = pts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    // Compute signed area to determine winding order.
+    let area2 = signed_area2_2d(pts);
     let ccw = area2 >= 0.0;
 
     let mut rem: Vec<usize> = (0..n).collect();
@@ -1200,34 +1650,59 @@ fn ear_clip_polygon_2d(pts: &[[f64; 2]]) -> Vec<[usize; 3]> {
         guard -= 1;
         let m = rem.len();
         let mut clipped = false;
-        for i in 0..m {
-            let i_prev = rem[(i + m - 1) % m];
-            let i_curr = rem[i];
-            let i_next = rem[(i + 1) % m];
-            let a = pts[i_prev];
-            let b = pts[i_curr];
-            let c = pts[i_next];
+        for pass in 0..2 {
+            let allow_collinear = pass == 1;
+            for i in 0..m {
+                let i_prev = rem[(i + m - 1) % m];
+                let i_curr = rem[i];
+                let i_next = rem[(i + 1) % m];
+                let a = pts[i_prev];
+                let b = pts[i_curr];
+                let c = pts[i_next];
 
-            let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            let is_convex = if ccw { cross > 1e-12 } else { cross < -1e-12 };
-            if !is_convex {
-                continue;
-            }
-
-            let mut has_inside = false;
-            for &idx in &rem {
-                if idx == i_prev || idx == i_curr || idx == i_next {
+                let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                let is_convex = if allow_collinear {
+                    if ccw { cross >= -1e-12 } else { cross <= 1e-12 }
+                } else if ccw {
+                    cross > 1e-12
+                } else {
+                    cross < -1e-12
+                };
+                if !is_convex {
                     continue;
                 }
-                if point_in_tri_2d(pts[idx], a, b, c) {
-                    has_inside = true;
+
+                let mut has_inside = false;
+                if cross.abs() > 1e-12 {
+                    for &idx in &rem {
+                        if idx == i_prev || idx == i_curr || idx == i_next {
+                            continue;
+                        }
+                        let p = pts[idx];
+                        // Bridge-merged polygons duplicate vertices at different indices; skip
+                        // duplicates that coincide with the candidate ear's own corners.
+                        if ((p[0] - a[0]).abs() <= 1e-12 && (p[1] - a[1]).abs() <= 1e-12)
+                            || ((p[0] - b[0]).abs() <= 1e-12 && (p[1] - b[1]).abs() <= 1e-12)
+                            || ((p[0] - c[0]).abs() <= 1e-12 && (p[1] - c[1]).abs() <= 1e-12)
+                        {
+                            continue;
+                        }
+                        if point_in_tri_2d(p, a, b, c) {
+                            has_inside = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_inside {
+                    if cross.abs() > 1e-12 {
+                        tris.push([i_prev, i_curr, i_next]);
+                    }
+                    rem.remove(i);
+                    clipped = true;
                     break;
                 }
             }
-            if !has_inside {
-                tris.push([i_prev, i_curr, i_next]);
-                rem.remove(i);
-                clipped = true;
+            if clipped {
                 break;
             }
         }
@@ -1237,7 +1712,13 @@ fn ear_clip_polygon_2d(pts: &[[f64; 2]]) -> Vec<[usize; 3]> {
     }
 
     if rem.len() == 3 {
-        tris.push([rem[0], rem[1], rem[2]]);
+        let a = pts[rem[0]];
+        let b = pts[rem[1]];
+        let c = pts[rem[2]];
+        let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if cross.abs() > 1e-12 {
+            tris.push([rem[0], rem[1], rem[2]]);
+        }
     } else if rem.len() > 3 {
         // Fallback triangle fan if polygon is degenerate.
         let v0 = rem[0];
@@ -1316,5 +1797,50 @@ mod tests {
         let (tr_w2, tr_h2) = quad_span(&tr_2x);
         assert!(tr_w2 > tr_w1 * 1.8);
         assert!(tr_h2 > tr_h1 * 1.8);
+    }
+
+    #[test]
+    fn polygon_fill_hole_triangulation_cuts_out_interior_and_preserves_area() {
+        let mut scene = CadScene::new();
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+
+        let outer = vec![[40.0, 40.0], [200.0, 40.0], [200.0, 140.0], [40.0, 140.0]];
+        let hole_a = vec![[70.0, 65.0], [70.0, 115.0], [110.0, 115.0], [110.0, 65.0]];
+        let hole_b = vec![[135.0, 70.0], [175.0, 70.0], [175.0, 110.0], [135.0, 110.0]];
+        let mut ov = OverlayScene::new();
+        ov.push(OverlayPrimitive::PolygonFill {
+            outer,
+            holes: vec![hole_a, hole_b],
+            color: [0.1, 0.7, 0.9, 0.35],
+        });
+
+        let (quads, _) =
+            build_overlay_2d_geometry_scaled(&scene, Some(&ov), 320, 240, ThemeMode::Dark, 1.0);
+        assert_eq!(quads.len() % 3, 0);
+        assert!(quads.len() >= 18);
+
+        let mut total_area = 0.0_f64;
+        for tri in quads.as_chunks::<3>().0 {
+            let a = [f64::from(tri[0].pos_px[0]), f64::from(tri[0].pos_px[1])];
+            let b = [f64::from(tri[1].pos_px[0]), f64::from(tri[1].pos_px[1])];
+            let c = [f64::from(tri[2].pos_px[0]), f64::from(tri[2].pos_px[1])];
+            let area = 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+            total_area += area;
+            assert!(
+                !point_in_tri_2d([90.0, 90.0], a, b, c),
+                "hole_a center must not be covered by any triangle"
+            );
+            assert!(
+                !point_in_tri_2d([155.0, 90.0], a, b, c),
+                "hole_b center must not be covered by any triangle"
+            );
+        }
+
+        // Expected area = 160*100 - 40*50 - 40*40 = 16000 - 2000 - 1600 = 12400.
+        assert!(
+            (total_area - 12_400.0).abs() < 1e-3,
+            "expected net area 12400.0, got {total_area}"
+        );
     }
 }

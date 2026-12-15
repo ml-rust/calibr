@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+
 use calibr::model::{
-    ConfigId, Configuration, CstDocument, CstPatch, FeatureDecl, FeatureId, LifecycleState, PatchOp,
+    BodyId, ConfigId, Configuration, CstDocument, CstPatch, FeatureDecl, FeatureId, LifecycleState,
+    PatchOp,
 };
 use calibr::view::{DiffHighlight, DiffTag};
 
@@ -253,13 +256,13 @@ fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(
     // 2. Changing active_config_id after staging triggers a conflict until re-previewed.
     let patch = upsert_param_patch("height", "22 mm");
     state.copilot_stage_dry_run_patch("Raise height", "16 → 22 mm", patch, "OK", "SF +10%")?;
-    // Param modification should tag affected body as Modified (not blindly Added).
+    // Growing height tags the modified body with Modified + Added ghost highlight.
     assert!(
         state
             .scene
             .bodies
             .values()
-            .any(|b| b.diff_tag == DiffTag::Modified && b.diff_highlight == DiffHighlight::None)
+            .any(|b| b.diff_tag == DiffTag::Modified && b.diff_highlight == DiffHighlight::Added)
     );
 
     let next_cfg = match state.active_config_id {
@@ -300,6 +303,69 @@ fn pending_patch_rejects_empty_hash_doc_mutation_and_config_change() -> Result<(
     );
     assert!(state.copilot_approve_pending_patch()?);
     assert!(state.copilot.pending_patch.is_none());
+    assert!(
+        state
+            .scene
+            .bodies
+            .values()
+            .all(|b| b.diff_highlight == DiffHighlight::None && b.diff_tag == DiffTag::Unchanged)
+    );
+    Ok(())
+}
+
+#[test]
+fn staging_added_body_patch_creates_ghost_preview_and_discard_cleans_up() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let baseline_count = state.scene.bodies.len();
+    assert!(baseline_count >= 1);
+
+    let ghost_bid = BodyId(99);
+    let fid = state.next_feature_id();
+    let mut params = BTreeMap::new();
+    params.insert("plane".to_owned(), "xy".to_owned());
+    params.insert(
+        "points".to_owned(),
+        "[[0 mm, 0 mm], [20 mm, 0 mm], [20 mm, 20 mm], [0 mm, 20 mm]]".to_owned(),
+    );
+    params.insert("distance".to_owned(), "12 mm".to_owned());
+    let mut decl = FeatureDecl::new(fid, "extrude", "Boss Extrude").with_params(params);
+    decl.body = Some(ghost_bid);
+
+    let patch = CstPatch {
+        ops: vec![
+            PatchOp::UpsertBody {
+                id: ghost_bid,
+                name: "Preview Boss".to_owned(),
+            },
+            PatchOp::InsertFeature {
+                before: None,
+                feature: Box::new(decl),
+            },
+        ],
+    };
+
+    state.copilot_stage_dry_run_patch(
+        "Add boss body",
+        "Create 20x20x12 mm boss body",
+        patch,
+        "DFM PASS",
+        "SF +5%",
+    )?;
+
+    let ghost = state.scene.bodies.get(&ghost_bid).ok_or_else(|| {
+        AppError::Render("expected temporary ghost preview body in scene".to_owned())
+    })?;
+    assert_eq!(ghost.diff_tag, DiffTag::Added);
+    assert_eq!(ghost.diff_highlight, DiffHighlight::Added);
+    assert!(ghost.local_aabb.is_some());
+    assert_eq!(state.scene.bodies.len(), baseline_count + 1);
+
+    state.copilot_discard_pending_patch();
+
+    assert!(state.copilot.pending_patch.is_none());
+    assert!(!state.scene.bodies.contains_key(&ghost_bid));
+    assert_eq!(state.scene.bodies.len(), baseline_count);
     assert!(
         state
             .scene

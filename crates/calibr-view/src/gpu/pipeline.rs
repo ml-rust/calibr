@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 use calibr_model::BodyId;
 
-use crate::camera::{norm3, sub3};
+use crate::camera::{OrbitCamera, norm3, sub3};
 use crate::error::ViewError;
 use crate::overlay::OverlayScene;
 use crate::scene::{
@@ -24,10 +24,10 @@ use crate::uniforms::{
 use super::types::build_overlay_2d_geometry;
 use super::types::{
     EDGE_VERTEX_ATTRS, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayMeshVertex3d, GpuOverlayVertex2d,
-    GpuOverlayVertex3d, GpuSectionCapVertex, GpuVertex, OVERLAY_2D_VERTEX_ATTRS,
-    OVERLAY_3D_VERTEX_ATTRS, OVERLAY_MESH_3D_VERTEX_ATTRS, SECTION_CAP_VERTEX_ATTRS,
-    SURFACE_VERTEX_ATTRS, build_overlay_2d_geometry_scaled, build_section_cap_geometry,
-    sanitize_dpi_scale,
+    GpuOverlayVertex3d, GpuSectionCapVertex, GpuVertex, LiveFrameOverrides,
+    OVERLAY_2D_VERTEX_ATTRS, OVERLAY_3D_VERTEX_ATTRS, OVERLAY_MESH_3D_VERTEX_ATTRS,
+    SECTION_CAP_VERTEX_ATTRS, SURFACE_VERTEX_ATTRS, build_overlay_2d_geometry_scaled_with_camera,
+    build_section_cap_geometry_with_preview, sanitize_dpi_scale,
 };
 
 /// Main CAD surface, sharp B-Rep crease edge, and infinite metric grid WGSL shader source.
@@ -310,6 +310,28 @@ pub const fn normalize_sample_count(sample_count: u32) -> u32 {
     if sample_count >= 4 { 4 } else { 1 }
 }
 
+fn effective_bodies<'a>(
+    scene: &'a CadScene,
+    preview_bodies: Option<&'a BTreeMap<BodyId, SceneBody>>,
+) -> Vec<(BodyId, &'a SceneBody)> {
+    let mut out = Vec::with_capacity(scene.bodies.len() + preview_bodies.map_or(0, BTreeMap::len));
+    for (&bid, body) in &scene.bodies {
+        if let Some(ov) = preview_bodies.and_then(|pb| pb.get(&bid)) {
+            out.push((bid, ov));
+        } else {
+            out.push((bid, body));
+        }
+    }
+    if let Some(pb) = preview_bodies {
+        for (&bid, body) in pb {
+            if !scene.bodies.contains_key(&bid) {
+                out.push((bid, body));
+            }
+        }
+    }
+    out
+}
+
 /// Partitions visible bodies in `scene` into `(opaque_ids, translucent_ids)` for two-pass
 /// depth-writing opaque + alpha-blended translucent rendering (`alpha < 0.99` or X-ray selected).
 ///
@@ -317,10 +339,18 @@ pub const fn normalize_sample_count(sample_count: u32) -> u32 {
 /// eye, tie-broken deterministically by [`BodyId`].
 #[must_use]
 pub fn partition_visible_bodies(scene: &CadScene) -> (Vec<BodyId>, Vec<BodyId>) {
+    partition_visible_bodies_with_overrides(scene, &LiveFrameOverrides::default())
+}
+
+fn partition_visible_bodies_with_overrides(
+    scene: &CadScene,
+    overrides: &LiveFrameOverrides<'_>,
+) -> (Vec<BodyId>, Vec<BodyId>) {
+    let camera = overrides.camera.unwrap_or(&scene.camera);
     let mut opaque = Vec::new();
     let mut translucent: Vec<(f64, BodyId)> = Vec::new();
 
-    for (&body_id, body) in &scene.bodies {
+    for (body_id, body) in effective_bodies(scene, overrides.preview_bodies) {
         if !body.visible {
             continue;
         }
@@ -335,7 +365,7 @@ pub fn partition_visible_bodies(scene: &CadScene) -> (Vec<BodyId>, Vec<BodyId>) 
             || body.diff_highlight != DiffHighlight::None
         {
             let center = body_aabb_center(body);
-            let d = sub3(center, scene.camera.eye);
+            let d = sub3(center, camera.eye);
             let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             translucent.push((dist_sq, body_id));
         } else {
@@ -362,18 +392,29 @@ fn body_aabb_center(body: &SceneBody) -> [f64; 3] {
     ]
 }
 
+#[cfg(test)]
 fn pack_body_styles(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<GpuBodyStyle> {
+    pack_body_styles_with_overrides(scene, &LiveFrameOverrides::default(), uniform_limit)
+}
+
+fn pack_body_styles_with_overrides(
+    scene: &CadScene,
+    overrides: &LiveFrameOverrides<'_>,
+    uniform_limit: Option<usize>,
+) -> Vec<GpuBodyStyle> {
+    let hover = overrides.hover.unwrap_or(scene.hover);
+    let bodies = effective_bodies(scene, overrides.preview_bodies);
     let cap = uniform_limit
-        .map_or(scene.bodies.len(), |max| scene.bodies.len().min(max))
+        .map_or(bodies.len(), |max| bodies.len().min(max))
         .max(1);
     let mut styles = Vec::with_capacity(cap);
     let take_count = uniform_limit.unwrap_or(usize::MAX);
-    for (&body_id, body) in scene.bodies.iter().take(take_count) {
+    for (body_id, body) in bodies.into_iter().take(take_count) {
         let mut body_flags = 0_u32;
         if scene.selection.selected_bodies.contains(&body_id) {
             body_flags |= BODY_FLAG_SELECTED;
         }
-        if scene.hover.body_id == Some(body_id) {
+        if hover.body_id == Some(body_id) {
             body_flags |= BODY_FLAG_HOVERED;
         }
         if body.is_fastener {
@@ -436,16 +477,28 @@ fn pack_body_styles(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<GpuBo
     styles
 }
 
+#[cfg(test)]
 fn pack_selected_faces(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<GpuSelectedFace> {
+    pack_selected_faces_with_overrides(scene, &LiveFrameOverrides::default(), uniform_limit)
+}
+
+fn pack_selected_faces_with_overrides(
+    scene: &CadScene,
+    overrides: &LiveFrameOverrides<'_>,
+    uniform_limit: Option<usize>,
+) -> Vec<GpuSelectedFace> {
     if let Some(0) = uniform_limit {
         return Vec::new();
     }
+    let hovered_faces = overrides
+        .hovered_faces
+        .unwrap_or(&scene.selection.hovered_faces);
     let max_faces = uniform_limit.map_or(usize::MAX, |max| max.saturating_sub(1));
     let total_entries = scene
         .selection
         .selected_faces
         .len()
-        .saturating_add(scene.selection.hovered_faces.len())
+        .saturating_add(hovered_faces.len())
         .min(max_faces);
     let mut sel_faces = Vec::with_capacity(total_entries.max(1) + 1);
     for &(bid, fid) in scene.selection.selected_faces.iter().take(max_faces) {
@@ -455,7 +508,7 @@ fn pack_selected_faces(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<Gp
         });
     }
     let remaining = max_faces.saturating_sub(sel_faces.len());
-    for &(bid, fid) in scene.selection.hovered_faces.iter().take(remaining) {
+    for &(bid, fid) in hovered_faces.iter().take(remaining) {
         sel_faces.push(GpuSelectedFace {
             body_id: u32::try_from(bid.0).unwrap_or(NO_ENTITY_ID),
             face_id: fid.index() | HOVER_FACE_BIT,
@@ -1431,22 +1484,31 @@ impl WgpuViewportPipeline {
     }
 
     /// Synchronizes per-body vertex/index/edge buffers and style/selection storage buffers.
-    fn sync_scene_buffers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &CadScene) {
-        let eye_drift = norm3(sub3(scene.camera.eye, self.rte_origin));
+    fn sync_scene_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &CadScene,
+        overrides: &LiveFrameOverrides<'_>,
+    ) {
+        let camera = overrides.camera.unwrap_or(&scene.camera);
+        let eye_drift = norm3(sub3(camera.eye, self.rte_origin));
         if eye_drift > 10_000.0 {
-            self.rte_origin = scene.camera.target;
+            self.rte_origin = camera.target;
             self.body_buffers.clear();
         }
 
-        self.body_buffers
-            .retain(|id, _| scene.bodies.contains_key(id));
+        let preview_bodies = overrides.preview_bodies;
+        self.body_buffers.retain(|id, _| {
+            scene.bodies.contains_key(id) || preview_bodies.is_some_and(|pb| pb.contains_key(id))
+        });
 
         let legend_bits = scene.scalar_legend.as_ref().map_or((0_u32, 0_u32), |l| {
             (l.min_val.to_bits(), l.max_val.to_bits())
         });
         let fea_post_key = FeaPostCacheKey::from_config(&scene.fea_post);
 
-        for (&body_id, body) in &scene.bodies {
+        for (body_id, body) in effective_bodies(scene, preview_bodies) {
             let has_scalars = body.vertex_scalars.is_some();
             let needs_upload = self.body_buffers.get(&body_id).is_none_or(|buf| {
                 buf.geometry_revision != body.geometry_revision
@@ -1480,8 +1542,8 @@ impl WgpuViewportPipeline {
         } else {
             (Some(MAX_UNIFORM_BODIES), Some(MAX_UNIFORM_SELECTED_FACES))
         };
-        let styles = pack_body_styles(scene, style_limit);
-        let sel_faces = pack_selected_faces(scene, face_limit);
+        let styles = pack_body_styles_with_overrides(scene, overrides, style_limit);
+        let sel_faces = pack_selected_faces_with_overrides(scene, overrides, face_limit);
 
         if self.use_storage_buffers {
             let mut rebuild_bg = false;
@@ -1585,7 +1647,7 @@ impl WgpuViewportPipeline {
     /// # Errors
     ///
     /// Returns [`ViewError::InvalidViewport`] when `width` or `height` is zero.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_texture_view_with_overlay(
         &mut self,
         device: &wgpu::Device,
@@ -1598,17 +1660,67 @@ impl WgpuViewportPipeline {
         overlay: Option<&OverlayScene>,
         overlay_3d_lines: &[GpuOverlayLine3d],
     ) -> Result<(), ViewError> {
+        let dpi_scale = self.dpi_scale;
+        self.render_to_texture_view_with_overrides(
+            device,
+            queue,
+            target_view,
+            width,
+            height,
+            scene,
+            &LiveFrameOverrides::default(),
+            theme,
+            overlay,
+            overlay_3d_lines,
+            dpi_scale,
+        )
+    }
+
+    /// Encodes and submits the full multi-pass CAD viewport directly into `target_view`, applying
+    /// zero-copy [`LiveFrameOverrides`] (camera, hover, hovered faces, preview bodies) without
+    /// cloning [`CadScene`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewError::InvalidViewport`] when `width` or `height` is zero.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn render_to_texture_view_with_overrides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        scene: &CadScene,
+        overrides: &LiveFrameOverrides<'_>,
+        theme: ThemeMode,
+        overlay: Option<&OverlayScene>,
+        overlay_3d_lines: &[GpuOverlayLine3d],
+        dpi_scale: f32,
+    ) -> Result<(), ViewError> {
         if width == 0 || height == 0 {
             return Err(ViewError::InvalidViewport(width, height));
         }
 
+        let effective_dpi = sanitize_dpi_scale(dpi_scale);
+        let camera = overrides.camera.unwrap_or(&scene.camera);
+
         self.ensure_msaa_color_texture(device, width, height);
         self.ensure_depth_texture(device, width, height);
-        self.sync_scene_buffers(device, queue, scene);
+        self.sync_scene_buffers(device, queue, scene, overrides);
 
         let aspect = f64::from(width) / f64::from(height);
         let mut frame_uniforms =
             FrameUniforms::from_scene_state(scene, self.rte_origin, aspect, None);
+        if overrides.camera.is_some() {
+            frame_uniforms.view_proj = camera.view_proj_rte_f32(self.rte_origin, aspect);
+        }
+        if let Some(hover) = overrides.hover {
+            frame_uniforms.hover_select_ids[0] = hover
+                .body_id
+                .map_or(NO_ENTITY_ID, |b| u32::try_from(b.0).unwrap_or(NO_ENTITY_ID));
+            frame_uniforms.hover_select_ids[1] = hover.face_id.map_or(NO_ENTITY_ID, |f| f.index());
+        }
         let palette = ThemePalette::for_mode(theme);
         frame_uniforms.wire_color = palette.crease;
         if theme == ThemeMode::Light {
@@ -1620,14 +1732,19 @@ impl WgpuViewportPipeline {
         }
         self.write_uniforms(queue, &frame_uniforms);
 
-        let grid_uniforms = GridUniforms::from_scene_state(scene, self.rte_origin, aspect, theme);
+        let grid_uniforms = if overrides.camera.is_some() {
+            grid_uniforms_with_camera(camera, self.rte_origin, aspect, theme)
+        } else {
+            GridUniforms::from_scene_state(scene, self.rte_origin, aspect, theme)
+        };
         queue.write_buffer(
             &self.grid_uniform_buffer,
             0,
             bytemuck::bytes_of(&grid_uniforms),
         );
 
-        let shadow_uniforms = GroundShadowUniforms::from_scene_state(scene, self.rte_origin);
+        let shadow_uniforms =
+            ground_shadow_uniforms_with_preview(scene, overrides.preview_bodies, self.rte_origin);
         queue.write_buffer(
             &self.shadow_uniform_buffer,
             0,
@@ -1649,7 +1766,12 @@ impl WgpuViewportPipeline {
         );
 
         // Upload per-frame analytical section cap buffers into persistent dynamic VBOs.
-        let (cap_tris, cap_outlines) = build_section_cap_geometry(scene, self.rte_origin, theme);
+        let (cap_tris, cap_outlines) = build_section_cap_geometry_with_preview(
+            scene,
+            overrides.preview_bodies,
+            self.rte_origin,
+            theme,
+        );
         let cap_tri_count = if cap_tris.is_empty() {
             0
         } else {
@@ -1800,8 +1922,15 @@ impl WgpuViewportPipeline {
         let translucent_mesh_idx_count = self.overlay_mesh_translucent_idx_count;
 
         // Upload 2D HUD scalar colorbar legend and overlay primitive buffers.
-        let (hud_quads, hud_lines) =
-            build_overlay_2d_geometry_scaled(scene, overlay, width, height, theme, self.dpi_scale);
+        let (hud_quads, hud_lines) = build_overlay_2d_geometry_scaled_with_camera(
+            scene,
+            camera,
+            overlay,
+            width,
+            height,
+            theme,
+            effective_dpi,
+        );
         let hud_quad_count = if hud_quads.is_empty() {
             0
         } else {
@@ -1836,7 +1965,12 @@ impl WgpuViewportPipeline {
         let Some(depth_view) = self.depth_view.as_ref() else {
             return Err(ViewError::InvalidViewport(width, height));
         };
-        let (opaque_bodies, translucent_bodies) = partition_visible_bodies(scene);
+        let (opaque_bodies, translucent_bodies) =
+            partition_visible_bodies_with_overrides(scene, overrides);
+        let visible_body_ids: Vec<BodyId> = effective_bodies(scene, overrides.preview_bodies)
+            .into_iter()
+            .filter_map(|(bid, body)| body.visible.then_some(bid))
+            .collect();
         let run_ssao = scene.enable_ssao && self.ssao_bind_group.is_some();
         let run_hud = hud_quad_count > 0 || hud_line_count > 0;
         let run_post = run_ssao || run_hud;
@@ -1925,10 +2059,7 @@ impl WgpuViewportPipeline {
             // 1c. Dashed occluded back-edges (HiddenLine only) + crisp visible B-Rep crease edges.
             if scene.shading == ShadingMode::HiddenLine {
                 pass.set_pipeline(&self.hidden_edge_pipeline);
-                for (&body_id, body) in &scene.bodies {
-                    if !body.visible {
-                        continue;
-                    }
+                for &body_id in &visible_body_ids {
                     if let Some(gpu_buf) = self.body_buffers.get(&body_id)
                         && let Some(edge_buf) = gpu_buf.edge_buffer.as_ref()
                         && gpu_buf.edge_vertex_count > 0
@@ -1949,10 +2080,7 @@ impl WgpuViewportPipeline {
             );
             if draw_edges {
                 pass.set_pipeline(&self.edge_pipeline);
-                for (&body_id, body) in &scene.bodies {
-                    if !body.visible {
-                        continue;
-                    }
+                for &body_id in &visible_body_ids {
                     if let Some(gpu_buf) = self.body_buffers.get(&body_id)
                         && let Some(edge_buf) = gpu_buf.edge_buffer.as_ref()
                         && gpu_buf.edge_vertex_count > 0
@@ -1965,10 +2093,7 @@ impl WgpuViewportPipeline {
 
             // Bright magenta (#FF22DD) open-surface free-boundary edges across all shading modes.
             let mut drew_open_edges = false;
-            for (&body_id, body) in &scene.bodies {
-                if !body.visible {
-                    continue;
-                }
+            for &body_id in &visible_body_ids {
                 if let Some(gpu_buf) = self.body_buffers.get(&body_id)
                     && let Some(open_buf) = gpu_buf.open_boundary_buffer.as_ref()
                     && gpu_buf.open_boundary_vertex_count > 0
@@ -2109,6 +2234,172 @@ impl WgpuViewportPipeline {
         queue.submit(std::iter::once(encoder.finish()));
         Ok(())
     }
+}
+
+fn invert_mat4_f32(m: [[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
+    let mut a = [0.0_f64; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            a[col * 4 + row] = f64::from(m[col][row]);
+        }
+    }
+    let mut inv = [0.0_f64; 16];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15]
+        + a[9] * a[7] * a[14]
+        + a[13] * a[6] * a[11]
+        - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15]
+        - a[8] * a[7] * a[14]
+        - a[12] * a[6] * a[11]
+        + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15]
+        + a[8] * a[7] * a[13]
+        + a[12] * a[5] * a[11]
+        - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14]
+        - a[8] * a[6] * a[13]
+        - a[12] * a[5] * a[10]
+        + a[12] * a[6] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15]
+        - a[9] * a[3] * a[14]
+        - a[13] * a[2] * a[11]
+        + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15]
+        + a[8] * a[3] * a[14]
+        + a[12] * a[2] * a[11]
+        - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15]
+        - a[8] * a[3] * a[13]
+        - a[12] * a[1] * a[11]
+        + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14]
+        + a[8] * a[2] * a[13]
+        + a[12] * a[1] * a[10]
+        - a[12] * a[2] * a[9];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15]
+        + a[5] * a[3] * a[14]
+        + a[13] * a[2] * a[7]
+        - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15]
+        - a[4] * a[3] * a[14]
+        - a[12] * a[2] * a[7]
+        + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15]
+        + a[4] * a[3] * a[13]
+        + a[12] * a[1] * a[7]
+        - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14]
+        - a[4] * a[2] * a[13]
+        - a[12] * a[1] * a[6]
+        + a[12] * a[2] * a[5];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11]
+        - a[5] * a[3] * a[10]
+        - a[9] * a[2] * a[7]
+        + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11]
+        + a[4] * a[3] * a[10]
+        + a[8] * a[2] * a[7]
+        - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11]
+        - a[4] * a[3] * a[9]
+        - a[8] * a[1] * a[7]
+        + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10]
+        + a[4] * a[2] * a[9]
+        + a[8] * a[1] * a[6]
+        - a[8] * a[2] * a[5];
+
+    let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if !det.is_finite() || det.abs() < 1e-18 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let mut out = [[0.0_f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = (inv[col * 4 + row] * inv_det) as f32;
+        }
+    }
+    Some(out)
+}
+
+fn grid_uniforms_with_camera(
+    camera: &OrbitCamera,
+    rte_origin: [f64; 3],
+    aspect: f64,
+    theme: ThemeMode,
+) -> GridUniforms {
+    let palette = ThemePalette::for_mode(theme);
+    let view_proj = camera.view_proj_rte_f32(rte_origin, aspect);
+    let inv_view_proj = invert_mat4_f32(view_proj).unwrap_or([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let eye_dx = camera.eye[0] - rte_origin[0];
+    let eye_dy = camera.eye[1] - rte_origin[1];
+    let eye_dz = camera.eye[2] - rte_origin[2];
+    let cam_dist = (camera.eye[0] - camera.target[0])
+        .hypot(camera.eye[1] - camera.target[1])
+        .hypot(camera.eye[2] - camera.target[2])
+        .max(1.0);
+    let raw_step = (cam_dist * 0.08).max(0.1);
+    let exp = raw_step.log10().floor();
+    let minor_step = 10.0_f64.powf(exp).clamp(0.1, 1000.0) as f32;
+    let fade_radius = (cam_dist * 4.5).clamp(40.0, 50_000.0) as f32;
+
+    GridUniforms {
+        inv_view_proj,
+        eye_offset_step: [eye_dx as f32, eye_dy as f32, eye_dz as f32, minor_step],
+        rte_origin_fade: [
+            rte_origin[0] as f32,
+            rte_origin[1] as f32,
+            rte_origin[2] as f32,
+            fade_radius,
+        ],
+        grid_minor_color: palette.grid_minor,
+        grid_major_color: palette.grid_major,
+    }
+}
+
+fn ground_shadow_uniforms_with_preview(
+    scene: &CadScene,
+    preview_bodies: Option<&BTreeMap<BodyId, SceneBody>>,
+    rte_origin: [f64; 3],
+) -> GroundShadowUniforms {
+    let mut u = GroundShadowUniforms::from_scene_state(scene, rte_origin);
+    let Some(pb) = preview_bodies else {
+        return u;
+    };
+    if pb.is_empty() {
+        return u;
+    }
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for (_, body) in effective_bodies(scene, Some(pb)) {
+        if !body.visible {
+            continue;
+        }
+        if let Some((mn, mx)) = body.local_aabb {
+            any = true;
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(mn[k]);
+                bmax[k] = bmax[k].max(mx[k]);
+            }
+        }
+    }
+    if any {
+        u.bounds_min_ground_z = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32, 0.0];
+        u.bounds_max_enabled = [
+            bmax[0] as f32,
+            bmax[1] as f32,
+            bmax[2] as f32,
+            if scene.enable_ground_shadow { 1.0 } else { 0.0 },
+        ];
+    }
+    u
 }
 
 fn uniform_bgl_entry(
@@ -2421,471 +2712,5 @@ fn create_buffer_with_data(
 }
 
 #[cfg(test)]
-mod tests {
-    use cadr::brep::{BrepModel, TessellationLod};
-
-    use super::super::types::{build_scene_overlays_gpu, build_section_cap_geometry};
-    use super::*;
-    use crate::scene::{DisplayMaterial, ScalarColorbar};
-    use crate::section::SectionPlane;
-
-    fn validate_wgsl_module_with_caps(
-        name: &str,
-        source: &str,
-        caps: wgpu::naga::valid::Capabilities,
-    ) -> Result<(), String> {
-        let module = wgpu::naga::front::wgsl::parse_str(source)
-            .map_err(|e| format!("{name} WGSL parse error: {}", e.emit_to_string(source)))?;
-        let mut validator =
-            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps);
-        validator
-            .validate(&module)
-            .map_err(|e| format!("{name} WGSL validation error: {e:?}"))?;
-        Ok(())
-    }
-
-    #[test]
-    fn all_wgsl_shaders_parse_and_validate_with_naga() -> Result<(), String> {
-        let shaders = [
-            ("pbr.wgsl", CAD_WGSL_SHADER),
-            ("ssao.wgsl", SSAO_WGSL_SHADER),
-            ("shadow.wgsl", SHADOW_WGSL_SHADER),
-            ("section_cap.wgsl", SECTION_CAP_WGSL_SHADER),
-            ("overlay.wgsl", OVERLAY_WGSL_SHADER),
-            ("hidden_edge.wgsl", HIDDEN_EDGE_WGSL_SHADER),
-        ];
-        for (name, src) in shaders {
-            validate_wgsl_module_with_caps(name, src, wgpu::naga::valid::Capabilities::all())?;
-        }
-        let webgl2_src = cad_wgsl_shader_for_limits(&wgpu::Limits::downlevel_webgl2_defaults());
-        assert!(
-            !webgl2_src.contains("var<storage"),
-            "WebGL2 fallback shader must not declare storage buffers"
-        );
-        assert!(webgl2_src.contains("var<uniform> body_styles_ubo"));
-        assert!(webgl2_src.contains("var<uniform> selected_faces_ubo"));
-        validate_wgsl_module_with_caps(
-            "pbr.wgsl (uniform fallback)",
-            &webgl2_src,
-            wgpu::naga::valid::Capabilities::empty(),
-        )?;
-        Ok(())
-    }
-
-    #[test]
-    fn adapter_supports_storage_in_fragment_detects_downlevel_webgl2_limits() {
-        assert!(adapter_supports_storage_in_fragment(
-            &wgpu::Limits::default()
-        ));
-        assert!(adapter_supports_storage_in_fragment(
-            &wgpu::Limits::downlevel_defaults()
-        ));
-        assert!(!adapter_supports_storage_in_fragment(
-            &wgpu::Limits::downlevel_webgl2_defaults()
-        ));
-
-        let single_storage = wgpu::Limits {
-            max_storage_buffers_per_shader_stage: 1,
-            ..wgpu::Limits::default()
-        };
-        assert!(!adapter_supports_storage_in_fragment(&single_storage));
-
-        let two_storage = wgpu::Limits {
-            max_storage_buffers_per_shader_stage: 2,
-            ..wgpu::Limits::default()
-        };
-        assert!(adapter_supports_storage_in_fragment(&two_storage));
-
-        // Both uniform fallback blocks fit within the 16 KiB WebGL2 / GLES 3.0 UBO limit.
-        const { assert!(BODY_STYLE_UNIFORM_BLOCK_BYTES <= 16_384) };
-        const { assert!(SELECTED_FACE_UNIFORM_BLOCK_BYTES <= 16_384) };
-    }
-
-    #[test]
-    fn dynamic_vertex_buffer_capacity_growth_is_monotonic_power_of_two() {
-        assert_eq!(next_dynamic_capacity(0, 0), 0);
-        assert_eq!(next_dynamic_capacity(1, 0), 4096);
-        assert_eq!(next_dynamic_capacity(4096, 0), 4096);
-
-        // Requests within existing capacity avoid reallocation.
-        assert_eq!(next_dynamic_capacity(0, 4096), 4096);
-        assert_eq!(next_dynamic_capacity(1024, 4096), 4096);
-        assert_eq!(next_dynamic_capacity(4096, 4096), 4096);
-
-        // Overflow grows to the next power of two monotonically.
-        assert_eq!(next_dynamic_capacity(4097, 4096), 8192);
-        assert_eq!(next_dynamic_capacity(8192, 8192), 8192);
-        assert_eq!(next_dynamic_capacity(12_000, 8192), 16_384);
-
-        let mut cap = 0_u64;
-        for req in [64_u64, 512, 4096, 4097, 5000, 9000, 32_768, 32_769] {
-            let next = next_dynamic_capacity(req, cap);
-            assert!(next >= req);
-            assert!(next >= cap);
-            assert!(next.is_power_of_two());
-            cap = next;
-        }
-
-        // Huge requests above 2^63 must not overflow u64.
-        assert_eq!(next_dynamic_capacity(1_u64 << 63, 0), 1_u64 << 63);
-        assert_eq!(
-            next_dynamic_capacity((1_u64 << 63) + 1, 0),
-            (1_u64 << 63) + 1
-        );
-        assert_eq!(next_dynamic_capacity(u64::MAX, 0), u64::MAX);
-        assert_eq!(next_dynamic_capacity(u64::MAX, u64::MAX), u64::MAX);
-    }
-
-    #[test]
-    fn uniform_fallback_truncates_excess_bodies_and_selected_faces_safely() -> Result<(), ViewError>
-    {
-        let mut model = BrepModel::new();
-        let solid = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
-        let mut scene = CadScene::new();
-        scene.add_solid(
-            BodyId(0),
-            "Seed",
-            &model,
-            solid,
-            TessellationLod::Drag,
-            DisplayMaterial::aluminum(),
-        )?;
-        let template = scene
-            .bodies
-            .get(&BodyId(0))
-            .ok_or(ViewError::EmptyScene)?
-            .clone();
-        let fid = template
-            .mesh
-            .triangle_faces
-            .first()
-            .copied()
-            .ok_or(ViewError::EmptyScene)?;
-
-        for i in 1..(MAX_UNIFORM_BODIES + 20) {
-            let mut body = template.clone();
-            body.id = BodyId(i as u64);
-            scene.bodies.insert(body.id, body);
-        }
-        let styles = pack_body_styles(&scene, Some(MAX_UNIFORM_BODIES));
-        assert_eq!(styles.len(), MAX_UNIFORM_BODIES);
-        assert_eq!(
-            16 + (styles.len() as u64) * (std::mem::size_of::<GpuBodyStyle>() as u64),
-            BODY_STYLE_UNIFORM_BLOCK_BYTES
-        );
-
-        let empty_faces = pack_selected_faces(&scene, Some(MAX_UNIFORM_SELECTED_FACES));
-        assert_eq!(empty_faces.len(), 2);
-        assert_eq!(empty_faces[0].body_id, NO_ENTITY_ID);
-
-        for i in 0..(MAX_UNIFORM_SELECTED_FACES + 20) {
-            scene
-                .selection
-                .selected_faces
-                .insert((BodyId(i as u64), fid));
-        }
-        let capped_faces = pack_selected_faces(&scene, Some(MAX_UNIFORM_SELECTED_FACES));
-        assert_eq!(capped_faces.len(), MAX_UNIFORM_SELECTED_FACES);
-        assert!(capped_faces.len().is_multiple_of(2));
-        let last = capped_faces.last().ok_or(ViewError::EmptyScene)?;
-        assert_eq!(last.body_id, NO_ENTITY_ID);
-        assert_eq!(last.face_id, NO_ENTITY_ID);
-        assert_eq!(
-            (capped_faces.len() as u64) * (std::mem::size_of::<GpuSelectedFace>() as u64),
-            SELECTED_FACE_UNIFORM_BLOCK_BYTES
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn gpu_vertex_layouts_strides_offsets_and_uniform_alignment() {
-        assert_eq!(std::mem::size_of::<GpuVertex>(), 48);
-        assert_eq!(std::mem::align_of::<GpuVertex>(), 4);
-        assert_eq!(std::mem::size_of::<GpuEdgeVertex>(), 12);
-        assert_eq!(std::mem::align_of::<GpuEdgeVertex>(), 4);
-        assert_eq!(std::mem::size_of::<GpuSectionCapVertex>(), 56);
-        assert_eq!(std::mem::align_of::<GpuSectionCapVertex>(), 4);
-        assert_eq!(std::mem::size_of::<GpuOverlayVertex3d>(), 28);
-        assert_eq!(std::mem::size_of::<GpuOverlayVertex2d>(), 28);
-
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 256);
-        assert_eq!(std::mem::size_of::<GpuBodyStyle>(), 48);
-        assert_eq!(std::mem::size_of::<GpuSelectedFace>(), 8);
-        assert_eq!(std::mem::size_of::<GridUniforms>(), 128);
-        assert_eq!(std::mem::size_of::<GroundShadowUniforms>(), 64);
-        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 32);
-        assert_eq!(std::mem::size_of::<OverlayUniforms>(), 16);
-
-        let v = GpuVertex {
-            position: [1.0, 2.0, 3.0],
-            normal: [0.0, 0.0, 1.0],
-            body_id: 1,
-            face_id: 2,
-            barycentric: [1.0, 0.0, 0.0],
-            scalar_t: 0.75,
-        };
-        assert_eq!(bytemuck::bytes_of(&v).len(), 48);
-
-        let cap_v = GpuSectionCapVertex {
-            position: [0.0, 0.0, 5.0],
-            normal: [0.0, 0.0, 1.0],
-            uv_plane: [1.0, 2.0],
-            color: [0.95, 0.62, 0.05, 1.0],
-            plane_idx: 0,
-            hatch_pitch: 2.0,
-        };
-        assert_eq!(bytemuck::bytes_of(&cap_v).len(), 56);
-
-        let surf_layout = WgpuViewportPipeline::vertex_layout();
-        assert_eq!(surf_layout.array_stride, 48);
-        assert_eq!(surf_layout.attributes.len(), 6);
-        assert_eq!(surf_layout.attributes[5].shader_location, 5);
-        assert_eq!(surf_layout.attributes[5].offset, 44);
-
-        let edge_layout = WgpuViewportPipeline::edge_vertex_layout();
-        assert_eq!(edge_layout.array_stride, 12);
-        assert_eq!(edge_layout.attributes.len(), 1);
-
-        let cap_layout = WgpuViewportPipeline::section_cap_vertex_layout();
-        assert_eq!(cap_layout.array_stride, 56);
-        assert_eq!(cap_layout.attributes.len(), 6);
-
-        let ov3d_layout = WgpuViewportPipeline::overlay_3d_vertex_layout();
-        assert_eq!(ov3d_layout.array_stride, 28);
-        assert_eq!(ov3d_layout.attributes.len(), 2);
-
-        let ov2d_layout = WgpuViewportPipeline::overlay_2d_vertex_layout();
-        assert_eq!(ov2d_layout.array_stride, 28);
-        assert_eq!(ov2d_layout.attributes.len(), 3);
-
-        let shadow_u = GroundShadowUniforms::from_scene_state(&CadScene::new(), [0.0; 3]);
-        assert_eq!(bytemuck::bytes_of(&shadow_u).len(), 64);
-
-        let ssao_u = SsaoUniforms::new(1280, 720, 4.0, 0.42, true);
-        assert_eq!(bytemuck::bytes_of(&ssao_u).len(), 32);
-
-        let ov_u = OverlayUniforms::new(1280, 720);
-        assert_eq!(bytemuck::bytes_of(&ov_u).len(), 16);
-    }
-
-    #[test]
-    fn section_cap_and_colorbar_geometry_builders_produce_valid_primitives() -> Result<(), ViewError>
-    {
-        let mut model = BrepModel::new();
-        let solid = model.make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0])?;
-        let mut scene = CadScene::new();
-        scene.add_solid(
-            BodyId(1),
-            "Block",
-            &model,
-            solid,
-            TessellationLod::Fine,
-            DisplayMaterial::aluminum(),
-        )?;
-        scene
-            .section
-            .planes
-            .push(SectionPlane::new([0.0, 0.0, 10.0], [0.0, 0.0, 1.0])?);
-        scene.scalar_legend = Some(ScalarColorbar {
-            title: "VON MISES".to_string(),
-            unit: "MPa".to_string(),
-            min_val: 0.0,
-            max_val: 185.0,
-            safety_factor: Some(1.48),
-        });
-
-        let (cap_tris, cap_outlines) =
-            build_section_cap_geometry(&scene, [0.0; 3], ThemeMode::Dark);
-        // Box cut at z=10 yields a square -> 2 triangles (6 vertices) and 4 outline segments (8 vertices).
-        assert_eq!(cap_tris.len(), 6);
-        assert_eq!(cap_outlines.len(), 8);
-
-        let (hud_quads, hud_lines) =
-            build_overlay_2d_geometry(&scene, None, 1280, 720, ThemeMode::Dark);
-        // Includes corner triad, ViewCube, colorbar card + gradient + ticks + 5x7 bitmap-quad text.
-        assert!(hud_quads.len() > 200);
-        assert_eq!(hud_quads.len() % 3, 0);
-        assert!(hud_quads.iter().any(|v| (v.scalar_t - 1.0).abs() < 1e-6));
-        assert!(hud_quads.iter().any(|v| v.scalar_t.abs() < 1e-6));
-        assert_eq!(hud_lines.len() % 2, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn build_scene_overlays_gpu_emits_3d_lines_triad_viewcube_and_colorbar_text() {
-        let mut scene = CadScene::new();
-        scene.show_triad = true;
-        scene.show_viewcube = true;
-        scene.scalar_legend = Some(ScalarColorbar {
-            title: "VON MISES".to_string(),
-            unit: "MPa".to_string(),
-            min_val: 0.0,
-            max_val: 240.0,
-            safety_factor: Some(1.65),
-        });
-        scene.overlays.push(GpuOverlayLine3d {
-            start: [0.0, 0.0, 0.0],
-            end: [0.0, 0.0, 25.0],
-            color: [0.98, 0.32, 0.24, 1.0],
-        });
-        scene.overlays.push(GpuOverlayLine3d {
-            start: [10.0, 0.0, 0.0],
-            end: [10.0, 15.0, 0.0],
-            color: [0.18, 0.78, 0.45, 1.0],
-        });
-
-        let cam = scene.camera;
-        let (verts_3d, verts_2d) = build_scene_overlays_gpu(&scene, &cam, 1280, 720);
-
-        // 2 3D line segments -> 4 vertices.
-        assert_eq!(verts_3d.len(), 4);
-        assert_eq!(verts_3d[1].position, [0.0, 0.0, 25.0]);
-        assert_eq!(verts_3d[3].position, [10.0, 15.0, 0.0]);
-
-        // 2D vertices must be triangles (multiple of 3) and contain:
-        // - RGB triad vertices near bottom-left (x < 100, y > 620)
-        // - ViewCube vertices near top-right (x > 1180, y < 100)
-        // - Colorbar gradient (scalar_t == 1.0 and 0.0) + bitmap-quad text labels (MAX/MIN/SF)
-        assert_eq!(verts_2d.len() % 3, 0);
-        assert!(verts_2d.len() > 400);
-
-        let has_red_triad = verts_2d.iter().any(|v| {
-            v.pos_px[0] < 100.0 && v.pos_px[1] > 620.0 && v.color[0] > 0.8 && v.color[1] < 0.4
-        });
-        let has_green_triad = verts_2d.iter().any(|v| {
-            v.pos_px[0] < 100.0 && v.pos_px[1] > 620.0 && v.color[1] > 0.7 && v.color[0] < 0.4
-        });
-        let has_blue_triad = verts_2d.iter().any(|v| {
-            v.pos_px[0] < 100.0 && v.pos_px[1] > 620.0 && v.color[2] > 0.8 && v.color[0] < 0.4
-        });
-        assert!(has_red_triad, "expected red X triad vertices");
-        assert!(has_green_triad, "expected green Y triad vertices");
-        assert!(has_blue_triad, "expected blue Z triad vertices");
-
-        let has_viewcube = verts_2d
-            .iter()
-            .any(|v| v.pos_px[0] > 1180.0 && v.pos_px[1] < 100.0);
-        assert!(has_viewcube, "expected top-right ViewCube vertices");
-
-        assert!(verts_2d.iter().any(|v| (v.scalar_t - 1.0).abs() < 1e-6));
-        assert!(verts_2d.iter().any(|v| v.scalar_t.abs() < 1e-6));
-
-        // Compare colorbar vertex count with vs without legend to confirm text quads are emitted.
-        let mut scene_no_legend = scene.clone();
-        scene_no_legend.scalar_legend = None;
-        let (_, verts_2d_no_legend) = build_scene_overlays_gpu(&scene_no_legend, &cam, 1280, 720);
-        // Colorbar card + gradient + borders + ticks + 5x7 text ("VON MISES (MPa)", MAX, MIN, SF)
-        // must contribute well over 200 vertices beyond the 18 base card/bar/badge quad vertices.
-        assert!(verts_2d.len() > verts_2d_no_legend.len() + 200);
-    }
-
-    #[test]
-    fn msaa_sample_count_and_opaque_translucent_body_partitioning() -> Result<(), ViewError> {
-        // MSAA sample count normalization supports 1x and 4x.
-        assert_eq!(normalize_sample_count(0), 1);
-        assert_eq!(normalize_sample_count(1), 1);
-        assert_eq!(normalize_sample_count(2), 1);
-        assert_eq!(normalize_sample_count(4), 4);
-        assert_eq!(normalize_sample_count(8), 4);
-
-        let mut model = BrepModel::new();
-        let s1 = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
-        let s2 = model.make_box([20.0, 0.0, 0.0], [30.0, 10.0, 10.0])?;
-        let s3 = model.make_box([50.0, 0.0, 0.0], [60.0, 10.0, 10.0])?;
-        let s4 = model.make_box([80.0, 0.0, 0.0], [90.0, 10.0, 10.0])?;
-
-        let mut scene = CadScene::new();
-        scene.camera.eye = [0.0, 0.0, 100.0];
-        scene.add_solid(
-            BodyId(1),
-            "OpaqueSteel",
-            &model,
-            s1,
-            TessellationLod::Fine,
-            DisplayMaterial::steel(),
-        )?;
-        scene.add_solid(
-            BodyId(2),
-            "NearGlass",
-            &model,
-            s2,
-            TessellationLod::Fine,
-            DisplayMaterial::translucent_xray(),
-        )?;
-        scene.add_solid(
-            BodyId(3),
-            "FarGlass",
-            &model,
-            s3,
-            TessellationLod::Fine,
-            DisplayMaterial::translucent_xray(),
-        )?;
-        scene.add_solid(
-            BodyId(4),
-            "XraySelected",
-            &model,
-            s4,
-            TessellationLod::Fine,
-            DisplayMaterial::aluminum(),
-        )?;
-        scene.selection.selected_bodies.insert(BodyId(4));
-        scene.selection.xray_selected = true;
-
-        let (opaque, translucent) = partition_visible_bodies(&scene);
-        assert_eq!(opaque, vec![BodyId(1)]);
-        // Back-to-front order from eye at [0, 0, 100]: Body 4 (x~85), Body 3 (x~55), Body 2 (x~25).
-        assert_eq!(translucent, vec![BodyId(4), BodyId(3), BodyId(2)]);
-
-        // Hidden bodies are excluded from both passes.
-        if let Some(b) = scene.bodies.get_mut(&BodyId(1)) {
-            b.visible = false;
-        }
-        let (opaque_after, _) = partition_visible_bodies(&scene);
-        assert!(opaque_after.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn pack_body_styles_encodes_all_eight_bsdf_params_and_routes_transmission()
-    -> Result<(), ViewError> {
-        let mut model = cadr::brep::BrepModel::new();
-        let solid = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
-        let mut scene = CadScene::new();
-        scene.shading = ShadingMode::RealisticPbr;
-        let mat = DisplayMaterial {
-            base_rgb: [0.9, 0.2, 0.1],
-            metallic: 0.0,
-            roughness: 0.15,
-            opacity: 1.0,
-            ior: 1.52,
-            transmission: 0.9,
-            clearcoat: 0.85,
-            clearcoat_roughness: 0.05,
-            anisotropy: 0.6,
-        };
-        scene.add_solid(
-            BodyId(1),
-            "GlassCoat",
-            &model,
-            solid,
-            TessellationLod::Fine,
-            mat,
-        )?;
-
-        let styles = pack_body_styles(&scene, None);
-        assert_eq!(styles.len(), 1);
-        let s = styles[0];
-        assert_eq!(s.base_color, [0.9, 0.2, 0.1, 1.0]);
-        assert!((s.pbr_ext[0] - 1.52).abs() < 1e-6);
-        assert!((s.pbr_ext[1] - 0.9).abs() < 1e-6);
-        assert!((s.pbr_ext[2] - 0.85).abs() < 1e-6);
-        assert!((s.pbr_ext[3] - 0.05).abs() < 1e-6);
-        let aniso_i16 = ((s.meta[2] >> 16) & 0xFFFF) as u16 as i16;
-        assert!((f32::from(aniso_i16) / 32767.0 - 0.6).abs() < 1e-3);
-
-        let (opaque, translucent) = partition_visible_bodies(&scene);
-        assert!(opaque.is_empty());
-        assert_eq!(translucent, vec![BodyId(1)]);
-        Ok(())
-    }
-}
+#[path = "pipeline_tests.rs"]
+mod tests;

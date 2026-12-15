@@ -183,6 +183,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
         detached_endpoint,
         dragging_item,
         review_snapshot,
+        has_docked_inspector,
     ) = {
         let app = state.read();
         let review_snapshot = app
@@ -197,6 +198,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
             app.copilot.detached_endpoint.clone(),
             app.sidebar_drag_item.clone(),
             review_snapshot,
+            app.has_docked_inspector(),
         )
     };
 
@@ -389,6 +391,34 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                 div {
                     class: "assistant-title-actions",
                     onmousedown: move |evt| evt.stop_propagation(),
+                    if !props.detached && has_docked_inspector {
+                        button {
+                            id: "assistant.back_to_properties",
+                            class: "assistant-hdr-btn",
+                            style: "white-space: nowrap;",
+                            title: "Close Assistant and return to Properties inspector",
+                            onmounted: move |evt| {
+                                if let Some(mounted) = mounted_nodes {
+                                    register_mounted_node(
+                                        mounted,
+                                        state,
+                                        "assistant.back_to_properties",
+                                        evt.data(),
+                                    );
+                                }
+                            },
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.copilot.open = false;
+                                app.copilot.popup.open = false;
+                                app.inspector_dismissed = false;
+                                app.text_input_focused = false;
+                                app.assistant_save_popup_geometry();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Back to properties"
+                        }
+                    }
                     button {
                         id: "assistant.new",
                         class: "assistant-icon-btn",

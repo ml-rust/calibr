@@ -123,16 +123,26 @@ pub(super) fn rasterize_ground_grid(
     }
 }
 
-pub(super) fn draw_corner_triad(scene: &CadScene, fb: &mut FrameBuffer) {
+#[inline]
+fn sanitize_hud_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+pub(super) fn draw_corner_triad_scaled(scene: &CadScene, dpi_scale: f32, fb: &mut FrameBuffer) {
     let ss = fb.ss;
+    let scale = sanitize_hud_scale(dpi_scale);
     let logical_w = (fb.sw as f32) / ss;
     let logical_h = (fb.sh as f32) / ss;
-    if logical_w < 96.0 || logical_h < 96.0 {
+    if logical_w < 96.0 * scale || logical_h < 96.0 * scale {
         return;
     }
 
-    let origin = [46.0_f32, logical_h - 46.0];
-    let axis_len_px = 28.0_f32;
+    let origin = [46.0_f32 * scale, logical_h - 46.0 * scale];
+    let axis_len_px = 28.0_f32 * scale;
     let (s, u, f) = scene.camera.basis();
     let (col_x, col_y, col_z, center_col) = match scene.theme {
         ThemeMode::Dark => (
@@ -163,7 +173,8 @@ pub(super) fn draw_corner_triad(scene: &CadScene, fb: &mut FrameBuffer) {
         let dx = sx * axis_len_px;
         let dy = -sy * axis_len_px;
         let proj_len = dx.hypot(dy);
-        if is_z && scene.camera.projection == ProjectionMode::Orthographic && proj_len < 4.0 {
+        if is_z && scene.camera.projection == ProjectionMode::Orthographic && proj_len < 4.0 * scale
+        {
             continue;
         }
         let depth = dot3(axis, scale3(f, -1.0));
@@ -171,7 +182,7 @@ pub(super) fn draw_corner_triad(scene: &CadScene, fb: &mut FrameBuffer) {
     }
     axes.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    draw_overlay_circle(origin, 2.2, center_col, 1.0, true, fb);
+    draw_overlay_circle(origin, 2.2 * scale, center_col, 1.0 * scale, true, fb);
     for (_, dx, dy, proj_len, col, lbl) in axes {
         let tip = [origin[0] + dx, origin[1] + dy];
         fb.draw_aa_line(AaLineArgs {
@@ -180,20 +191,23 @@ pub(super) fn draw_corner_triad(scene: &CadScene, fb: &mut FrameBuffer) {
             za: None,
             zb: None,
             color: col,
-            width: 2.0,
+            width: 2.0 * scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
             depth_mode: DepthTestMode::None,
         });
-        let (lx, ly) = if proj_len > 0.5 {
+        let (lx, ly) = if proj_len > 0.5 * scale {
             let ux = dx / proj_len;
             let uy = dy / proj_len;
-            (tip[0] + ux * 6.5 - 2.5, tip[1] + uy * 6.5 - 3.5)
+            (
+                tip[0] + ux * (6.5 * scale) - 2.5 * scale,
+                tip[1] + uy * (6.5 * scale) - 3.5 * scale,
+            )
         } else {
-            (origin[0] + 5.0, origin[1] - 11.0)
+            (origin[0] + 5.0 * scale, origin[1] - 11.0 * scale)
         };
-        draw_bitmap_text(lbl, [lx, ly], col, 1.0, fb);
+        draw_bitmap_text(lbl, [lx, ly], col, scale, fb);
     }
 }
 
@@ -495,6 +509,146 @@ fn lerp4(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
     ]
 }
 
+/// Clamps every [`OverlayPrimitive::DimensionCallout`] pill rect against all four viewport
+/// edges (`[12, w - pill_w - 12]`, `[56, h - pill_h - 14]` scaled by `dpi_scale`) and runs a
+/// greedy vertical separation pass so overlapping callout pills never collide.
+///
+/// Returns `(resolved_text_pos, [x0, y0, x1, y1])` for each `DimensionCallout` in input order.
+pub(super) fn resolve_callout_pill_rects(
+    primitives: &[OverlayPrimitive],
+    vp_w: f32,
+    vp_h: f32,
+    dpi_scale: f32,
+) -> Vec<([f32; 2], [f32; 4])> {
+    let hud_scale = sanitize_hud_scale(dpi_scale);
+    let font_size_px = 13.0 * hud_scale;
+    let pad_x = (0.55 * font_size_px).max(6.0);
+    let pad_y = (0.32 * font_size_px).max(4.0);
+    let margin_x = 12.0 * hud_scale;
+    let margin_top = 56.0 * hud_scale;
+    let margin_bottom = 14.0 * hud_scale;
+    let gap_x = 2.0 * hud_scale;
+    let gap_y = 4.0 * hud_scale;
+
+    struct CalloutItem {
+        idx: usize,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        h: f32,
+        min_y: f32,
+        max_y: f32,
+    }
+
+    let mut out = Vec::new();
+    let mut items = Vec::new();
+    for prim in primitives {
+        if let OverlayPrimitive::DimensionCallout {
+            text_pos, label, ..
+        } = prim
+        {
+            let idx = out.len();
+            out.push((
+                *text_pos,
+                [text_pos[0], text_pos[1], text_pos[0], text_pos[1]],
+            ));
+            if label.is_empty() || vp_w <= 0.0 || vp_h <= 0.0 {
+                continue;
+            }
+            let (txt_w, txt_h) = measure_orlo_mono(label, font_size_px);
+            let pill_w = txt_w + 2.0 * pad_x;
+            let pill_h = txt_h + 2.0 * pad_y;
+            let max_x = vp_w - pill_w - margin_x;
+            let x0 = if max_x >= margin_x {
+                (text_pos[0] - pad_x).clamp(margin_x, max_x)
+            } else {
+                (text_pos[0] - pad_x).clamp(0.0, (vp_w - pill_w).max(0.0))
+            };
+            let max_y_raw = vp_h - pill_h - margin_bottom;
+            let (min_y, max_y) = if max_y_raw >= margin_top {
+                (margin_top, max_y_raw)
+            } else {
+                (0.0, (vp_h - pill_h).max(0.0))
+            };
+            let y0 = (text_pos[1] - pad_y).clamp(min_y, max_y);
+            items.push(CalloutItem {
+                idx,
+                x0,
+                y0,
+                w: pill_w,
+                h: pill_h,
+                min_y,
+                max_y,
+            });
+        }
+    }
+
+    if items.is_empty() {
+        return out;
+    }
+
+    items.sort_by(|a, b| a.y0.total_cmp(&b.y0).then_with(|| a.x0.total_cmp(&b.x0)));
+    let mut placed: Vec<[f32; 4]> = Vec::with_capacity(items.len());
+    for item in items {
+        let mut y0 = item.y0;
+        let orig_y0 = y0;
+        let x0 = item.x0;
+        let x1 = x0 + item.w;
+
+        let mut pushed_down = false;
+        for _ in 0..=placed.len() {
+            let y1 = y0 + item.h;
+            let mut max_overlap_y1: Option<f32> = None;
+            for p in &placed {
+                let h_ov = x0 < p[2] + gap_x && x1 + gap_x > p[0];
+                let v_ov = y0 < p[3] + gap_y && y1 + gap_y > p[1];
+                if h_ov && v_ov {
+                    max_overlap_y1 = Some(max_overlap_y1.map_or(p[3], |cur| cur.max(p[3])));
+                }
+            }
+            if let Some(oy1) = max_overlap_y1 {
+                y0 = oy1 + gap_y;
+                pushed_down = true;
+            } else {
+                break;
+            }
+        }
+
+        if pushed_down && y0 > item.max_y {
+            let mut up_y0 = orig_y0;
+            for _ in 0..=placed.len() {
+                let up_y1 = up_y0 + item.h;
+                let mut min_overlap_y0: Option<f32> = None;
+                for p in &placed {
+                    let h_ov = x0 < p[2] + gap_x && x1 + gap_x > p[0];
+                    let v_ov = up_y0 < p[3] + gap_y && up_y1 + gap_y > p[1];
+                    if h_ov && v_ov {
+                        min_overlap_y0 = Some(min_overlap_y0.map_or(p[1], |cur| cur.min(p[1])));
+                    }
+                }
+                if let Some(oy0) = min_overlap_y0 {
+                    up_y0 = oy0 - item.h - gap_y;
+                } else {
+                    break;
+                }
+            }
+            if up_y0 >= item.min_y {
+                y0 = up_y0;
+            } else {
+                y0 = y0.clamp(item.min_y, item.max_y);
+            }
+        } else {
+            y0 = y0.clamp(item.min_y, item.max_y);
+        }
+
+        let rect = [x0, y0, x1, y0 + item.h];
+        placed.push(rect);
+        out[item.idx] = ([x0 + pad_x, y0 + pad_y], rect);
+    }
+
+    out
+}
+
 pub(super) fn draw_overlay_scene(
     overlay: &OverlayScene,
     theme: ThemeMode,
@@ -502,6 +656,11 @@ pub(super) fn draw_overlay_scene(
     fb: &mut FrameBuffer,
 ) {
     let ss = fb.ss;
+    let vp_w = (fb.sw as f32) / ss.max(1.0);
+    let vp_h = (fb.sh as f32) / ss.max(1.0);
+    let resolved_callouts = resolve_callout_pill_rects(&overlay.primitives, vp_w, vp_h, dpi_scale);
+    let mut callout_idx = 0usize;
+
     for prim in &overlay.primitives {
         match prim {
             OverlayPrimitive::PolygonFill {
@@ -600,8 +759,12 @@ pub(super) fn draw_overlay_scene(
                     depth_bias: 0.0,
                     depth_mode: DepthTestMode::None,
                 });
-                let hud_scale = dpi_scale.clamp(0.5, 4.0);
-                draw_callout_pill_text(label, *text_pos, *color, 13.0 * hud_scale, theme, fb);
+                let hud_scale = sanitize_hud_scale(dpi_scale);
+                let resolved_pos = resolved_callouts
+                    .get(callout_idx)
+                    .map_or(*text_pos, |&(pos, _)| pos);
+                callout_idx += 1;
+                draw_callout_pill_text(label, resolved_pos, *color, 13.0 * hud_scale, theme, fb);
             }
             OverlayPrimitive::TriadGizmo {
                 origin,
@@ -783,12 +946,14 @@ fn draw_badge(
     draw_overlay_circle(pos, r, color, 1.4 * hud_scale, false, fb);
 }
 
-pub(super) fn draw_viewcube(scene: &CadScene, fb: &mut FrameBuffer) {
+pub(super) fn draw_viewcube_scaled(scene: &CadScene, dpi_scale: f32, fb: &mut FrameBuffer) {
     let ss = fb.ss;
-    let size = 76.0_f32;
-    let margin = 12.0_f32;
+    let scale = sanitize_hud_scale(dpi_scale);
+    let size = 76.0_f32 * scale;
+    let margin = 12.0_f32 * scale;
     let logical_w = (fb.sw as f32) / ss;
-    if logical_w < size + margin * 2.0 {
+    let logical_h = (fb.sh as f32) / ss;
+    if logical_w < size + margin * 2.0 || logical_h < size + margin * 2.0 {
         return;
     }
 
@@ -860,7 +1025,7 @@ pub(super) fn draw_viewcube(scene: &CadScene, fb: &mut FrameBuffer) {
                 za: None,
                 zb: None,
                 color: border_col,
-                width: 1.0,
+                width: 1.0 * scale,
                 dashed: false,
                 dash_offset_px: 0.0,
                 depth_bias: 0.0,
@@ -882,10 +1047,11 @@ pub(super) fn draw_viewcube(scene: &CadScene, fb: &mut FrameBuffer) {
                 .map(|p| p[1])
                 .fold(f32::NEG_INFINITY, f32::max);
 
-            let font_px = 14.0_f32;
+            let font_px = 14.0_f32 * scale;
             let (glyph_w, line_h) = crate::bitmap_font::measure_orlo_mono(lbl, font_px);
-            let glyph_h = (font_px * 0.72).max(7.0);
-            let face_margin = 1.5_f32;
+            let glyph_h = (font_px * 0.72).max(7.0 * scale);
+            let face_margin = 1.5_f32 * scale;
+            let pad = 1.0_f32 * scale;
             let min_gx = f_min_x + face_margin;
             let max_gx = f_max_x - glyph_w - face_margin;
             let min_gy = f_min_y + face_margin;
@@ -893,15 +1059,15 @@ pub(super) fn draw_viewcube(scene: &CadScene, fb: &mut FrameBuffer) {
             if min_gx <= max_gx && min_gy <= max_gy {
                 let gx = (q_cx - 0.5 * glyph_w)
                     .clamp(min_gx, max_gx)
-                    .clamp(vc_x0 + 1.0, vc_x1 - glyph_w - 1.0);
+                    .clamp(vc_x0 + pad, vc_x1 - glyph_w - pad);
                 let gy = (q_cy - 0.5 * glyph_h)
                     .clamp(min_gy, max_gy)
-                    .clamp(vc_y0 + 1.0, vc_y1 - glyph_h - 1.0);
+                    .clamp(vc_y0 + pad, vc_y1 - glyph_h - pad);
                 let padded_corners = [
-                    [gx - 1.0, gy - 1.0],
-                    [gx + glyph_w + 1.0, gy - 1.0],
-                    [gx + glyph_w + 1.0, gy + glyph_h + 1.0],
-                    [gx - 1.0, gy + glyph_h + 1.0],
+                    [gx - pad, gy - pad],
+                    [gx + glyph_w + pad, gy - pad],
+                    [gx + glyph_w + pad, gy + glyph_h + pad],
+                    [gx - pad, gy + glyph_h + pad],
                 ];
                 if padded_corners
                     .iter()

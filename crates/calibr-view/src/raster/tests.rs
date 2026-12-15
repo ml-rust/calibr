@@ -1240,3 +1240,268 @@ fn drawing_sheet_a3_outer_frame_is_symmetric_without_right_clipping() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn drawing_sheet_title_block_and_dimensions_legible_across_1x_2x_4k() -> Result<(), ViewError> {
+    let mut scene = CadScene::default();
+    scene.drawing_sheet = Some(DrawingSheetRender {
+        views: vec![DrawingViewRender {
+            label: "FRONT".to_string(),
+            rect_norm: [0.05, 0.06, 0.90, 0.76],
+            bounds_mm: ([0.0, 0.0], [100.0, 50.0]),
+            visible_segments: vec![
+                ([0.0, 0.0], [100.0, 0.0]),
+                ([100.0, 0.0], [100.0, 50.0]),
+                ([100.0, 50.0], [0.0, 50.0]),
+                ([0.0, 50.0], [0.0, 0.0]),
+            ],
+            hidden_segments: Vec::new(),
+            center_segments: vec![([50.0, -5.0], [50.0, 55.0])],
+            hatch_segments: Vec::new(),
+            dimensions: vec![
+                DrawingDim2d {
+                    a_mm: [0.0, 0.0],
+                    b_mm: [100.0, 0.0],
+                    dim_pt_mm: [50.0, -12.0],
+                    label: "100.0".to_string(),
+                    is_leader: false,
+                },
+                DrawingDim2d {
+                    a_mm: [100.0, 0.0],
+                    b_mm: [100.0, 50.0],
+                    dim_pt_mm: [114.0, 25.0],
+                    label: "50.0".to_string(),
+                    is_leader: false,
+                },
+                DrawingDim2d {
+                    a_mm: [50.0, 25.0],
+                    b_mm: [50.0, 25.0],
+                    dim_pt_mm: [70.0, 38.0],
+                    label: "D20.0".to_string(),
+                    is_leader: true,
+                },
+            ],
+            section_markers: Vec::new(),
+            detail_markers: Vec::new(),
+            gdt_frames: Vec::new(),
+            datum_tags: Vec::new(),
+            balloons: Vec::new(),
+            use_shared_scale: true,
+        }],
+        title_block: crate::scene::DrawingTitleBlock {
+            title: "FLANGE ADAPTER".to_string(),
+            material: "AL 6061-T6".to_string(),
+            scale: "1:1".to_string(),
+            units: "MM".to_string(),
+            rev: "A".to_string(),
+            sheet: "1/1".to_string(),
+            third_angle: true,
+        },
+        bottom_inset_px: 0.0,
+        bom_table: None,
+        sheet_size_label: "A3".to_string(),
+    });
+
+    let presets = [
+        ("1x", 1280_u32, 720_u32, 1.0_f32),
+        ("2x", 2560_u32, 1440_u32, 2.0_f32),
+        ("4K", 3840_u32, 2160_u32, 2.0_f32),
+    ];
+
+    let mut prev_dim_blue = 0usize;
+    let mut prev_tb_ink = 0usize;
+    for (tag, width, height, dpi_scale) in presets {
+        let cfg = RenderConfig {
+            width,
+            height,
+            supersample: 1,
+            dpi_scale,
+        };
+        let frame = render_scene(&scene, None, &cfg)?;
+        let w = width as usize;
+        let h = height as usize;
+        assert_eq!(frame.rgba.len(), w * h * 4);
+
+        let mut white_count = 0usize;
+        let mut dim_blue_count = 0usize;
+        let mut title_block_ink = 0usize;
+        let tb_x0 = (w * 55) / 100;
+        let tb_y0 = (h * 72) / 100;
+
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let idx = (row + x) * 4;
+                let r = frame.rgba[idx];
+                let g = frame.rgba[idx + 1];
+                let b = frame.rgba[idx + 2];
+                if r == 255 && g == 255 && b == 255 {
+                    white_count += 1;
+                }
+                if b > r.saturating_add(40) {
+                    dim_blue_count += 1;
+                }
+                if x >= tb_x0 && y >= tb_y0 && r < 140 && g < 140 && b < 140 {
+                    title_block_ink += 1;
+                }
+            }
+        }
+
+        assert!(
+            white_count > (w * h) / 2,
+            "{tag}: expected white paper sheet, got {white_count} white pixels"
+        );
+        assert!(
+            dim_blue_count > 120,
+            "{tag}: expected legible blue dimension lines/text, got {dim_blue_count} pixels"
+        );
+        assert!(
+            title_block_ink > 400,
+            "{tag}: expected legible dark title block lines/text, got {title_block_ink} pixels"
+        );
+        if prev_dim_blue > 0 {
+            assert!(
+                dim_blue_count >= prev_dim_blue,
+                "{tag}: expected dimension ink ({dim_blue_count}) >= previous preset ({prev_dim_blue})"
+            );
+            assert!(
+                title_block_ink >= prev_tb_ink,
+                "{tag}: expected title block ink ({title_block_ink}) >= previous preset ({prev_tb_ink})"
+            );
+        }
+        prev_dim_blue = dim_blue_count;
+        prev_tb_ink = title_block_ink;
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_colored_callouts_separate_and_clamp_within_viewport_edges() -> Result<(), ViewError>
+{
+    let width = 320_u32;
+    let height = 240_u32;
+    let mut ov = OverlayScene::new();
+    ov.push(OverlayPrimitive::DimensionCallout {
+        anchor_a: [160.0, 110.0],
+        anchor_b: [160.0, 110.0],
+        text_pos: [140.0, 110.0],
+        label: "LOAD 1200 N".to_string(),
+        color: [0.95, 0.30, 0.25, 1.0],
+    });
+    ov.push(OverlayPrimitive::DimensionCallout {
+        anchor_a: [160.0, 110.0],
+        anchor_b: [160.0, 110.0],
+        text_pos: [140.0, 110.0],
+        label: "FIXED BASE".to_string(),
+        color: [0.22, 0.85, 0.45, 1.0],
+    });
+    ov.push(OverlayPrimitive::DimensionCallout {
+        anchor_a: [4.0, 10.0],
+        anchor_b: [4.0, 10.0],
+        text_pos: [2.0, 10.0],
+        label: "TOP EDGE".to_string(),
+        color: [0.30, 0.72, 1.0, 1.0],
+    });
+    ov.push(OverlayPrimitive::DimensionCallout {
+        anchor_a: [315.0, 236.0],
+        anchor_b: [315.0, 236.0],
+        text_pos: [315.0, 236.0],
+        label: "BOT EDGE".to_string(),
+        color: [0.98, 0.74, 0.20, 1.0],
+    });
+
+    let resolved = super::overlays::resolve_callout_pill_rects(
+        &ov.primitives,
+        width as f32,
+        height as f32,
+        1.0,
+    );
+    assert_eq!(resolved.len(), 4);
+
+    for (i, &(_, rect)) in resolved.iter().enumerate() {
+        assert!(
+            rect[0] >= 12.0 - 1e-3 && rect[2] <= (width as f32) - 12.0 + 1e-3,
+            "callout {i} horizontal bounds clipped viewport edge: {rect:?}"
+        );
+        assert!(
+            rect[1] >= 56.0 - 1e-3 && rect[3] <= (height as f32) - 14.0 + 1e-3,
+            "callout {i} vertical bounds clipped viewport edge: {rect:?}"
+        );
+    }
+
+    for i in 0..resolved.len() {
+        for j in (i + 1)..resolved.len() {
+            let a = resolved[i].1;
+            let b = resolved[j].1;
+            let separated = a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+            assert!(
+                separated,
+                "callouts {i} ({a:?}) and {j} ({b:?}) must not overlap"
+            );
+        }
+    }
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    scene.show_grid = false;
+    scene.show_viewcube = false;
+    scene.show_triad = false;
+    let cfg = RenderConfig {
+        width,
+        height,
+        supersample: 1,
+        dpi_scale: 1.0,
+    };
+    let bg = render_scene(&scene, None, &cfg)?;
+    let frame = render_scene(&scene, Some(&ov), &cfg)?;
+
+    // Verify no pill pixels bleed into the outer clamped border strips (excluding 1px degenerate anchors).
+    let mut top_strip_diff = 0usize;
+    let mut bot_strip_diff = 0usize;
+    for y in 0..54usize {
+        for x in 10..(width as usize - 10) {
+            let idx = (y * (width as usize) + x) * 4;
+            if frame.rgba[idx..idx + 3] != bg.rgba[idx..idx + 3] {
+                top_strip_diff += 1;
+            }
+        }
+    }
+    for y in 228..(height as usize) {
+        for x in 10..(width as usize - 10) {
+            let idx = (y * (width as usize) + x) * 4;
+            if frame.rgba[idx..idx + 3] != bg.rgba[idx..idx + 3] {
+                bot_strip_diff += 1;
+            }
+        }
+    }
+    assert_eq!(
+        top_strip_diff, 0,
+        "expected zero callout pill pixels in top clamped strip"
+    );
+    assert_eq!(
+        bot_strip_diff, 0,
+        "expected zero callout pill pixels in bottom clamped strip"
+    );
+
+    // Verify both initially-overlapping callouts rendered crisp bright text inside their separated rects.
+    for (idx_c, &(_, r)) in resolved.iter().enumerate().take(2) {
+        let x0 = (r[0].floor() as usize).min(width as usize);
+        let x1 = (r[2].ceil() as usize).min(width as usize);
+        let y0 = (r[1].floor() as usize).min(height as usize);
+        let y1 = (r[3].ceil() as usize).min(height as usize);
+        let mut bright_px = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = (y * (width as usize) + x) * 4;
+                if frame.rgba[idx] > 180 || frame.rgba[idx + 1] > 180 || frame.rgba[idx + 2] > 180 {
+                    bright_px += 1;
+                }
+            }
+        }
+        assert!(
+            bright_px > 25,
+            "expected legible glyph ink in separated callout {idx_c} ({r:?}), found {bright_px}"
+        );
+    }
+    Ok(())
+}

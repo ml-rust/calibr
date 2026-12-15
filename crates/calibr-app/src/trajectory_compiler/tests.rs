@@ -538,6 +538,7 @@ fn mounting_bracket_1440p60_tutorial_validates_and_replays_cleanly()
         out_dir: out_dir.clone(),
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
+        strict_demo: true,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(
@@ -622,6 +623,7 @@ fn compile_trajectory_light_theme_renders_brighter_than_dark_theme()
             out_dir: out_light.clone(),
             video: TrajectoryVideoMode::None,
             reference_frames_dir: None,
+            strict_demo: false,
         },
     )?;
     let dark_report = compile_trajectory(
@@ -630,6 +632,7 @@ fn compile_trajectory_light_theme_renders_brighter_than_dark_theme()
             out_dir: out_dark.clone(),
             video: TrajectoryVideoMode::None,
             reference_frames_dir: None,
+            strict_demo: false,
         },
     )?;
 
@@ -689,6 +692,7 @@ fn public_trajectories_compile_cleanly_for_ci_docs_and_tutorial()
             out_dir: out_dir.clone(),
             video: video_mode,
             reference_frames_dir: None,
+            strict_demo: false,
         };
         let report = compile_trajectory_file(&traj_path, &opts)
             .map_err(|err| format!("compile `{}` failed: {err}", traj_path.display()))?;
@@ -1641,6 +1645,7 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
         out_dir: guard.0.clone(),
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
+        strict_demo: false,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(
@@ -1796,6 +1801,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         out_dir: guard.0.clone(),
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
+        strict_demo: false,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(
@@ -1838,5 +1844,100 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         explode_half_png, explode_full_png,
         "50% vs 100% exploded PNG frames must differ"
     );
+    Ok(())
+}
+
+#[test]
+fn validate_no_magic_demo_steps_rejects_headless_shortcuts_and_accepts_mounting_bracket_tutorial()
+-> Result<(), Box<dyn std::error::Error>> {
+    use calibr_axp::{TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+    let traj_path =
+        repo_root().join("scenarios/tutorials/mounting_bracket_1440p60.trajectory.json");
+    let raw = fs::read_to_string(&traj_path)?;
+    let tutorial_traj = Trajectory::from_json_str(&raw)?;
+    validate_no_magic_demo_steps(&tutorial_traj)?;
+
+    let make_single =
+        |action: StudioAction, target: Option<&str>, initial_cst: Option<&str>| Trajectory {
+            schema_version: TRAJECTORY_SCHEMA_VERSION,
+            id: "anti_magic_test".to_owned(),
+            title: "Anti-Magic Gate".to_owned(),
+            description: "Reject headless shortcuts.".to_owned(),
+            resolution: Some([1280, 720]),
+            ui_scale: Some(1.0),
+            motion_fps: Some(60),
+            pace_wpm: None,
+            theme: Some("light".to_owned()),
+            initial_cst: initial_cst.map(str::to_owned),
+            steps: vec![TrajectoryStep {
+                chapter: "01 Test".to_owned(),
+                title: "Step One".to_owned(),
+                narration: "Execute test step.".to_owned(),
+                action,
+                target_semantic_id: target.map(str::to_owned),
+                camera: None,
+                duration_ms: 1000,
+                motion: Some(false),
+                transition: None,
+                assert: None,
+            }],
+        };
+
+    for (label, traj) in [
+        (
+            "DocApplyCst",
+            make_single(
+                StudioAction::DocApplyCst {
+                    cst_source: "calibr 1\n".to_owned(),
+                },
+                Some("rail.part"),
+                None,
+            ),
+        ),
+        (
+            "AssemblyInsert",
+            make_single(StudioAction::AssemblyInsert, Some("tool_setup.apply"), None),
+        ),
+        (
+            "AssemblyAddMate",
+            make_single(
+                StudioAction::AssemblyAddMate {
+                    part_a: Some("1".to_owned()),
+                    part_b: Some("2".to_owned()),
+                    mate_kind: Some("concentric".to_owned()),
+                    offset_mm: None,
+                },
+                Some("tool_setup.apply"),
+                None,
+            ),
+        ),
+        (
+            "initial_cst",
+            make_single(
+                StudioAction::WorkspaceSet {
+                    workspace: "part".to_owned(),
+                },
+                Some("rail.part"),
+                Some("calibr 1\n"),
+            ),
+        ),
+        (
+            "missing_target_semantic_id",
+            make_single(
+                StudioAction::WorkspaceSet {
+                    workspace: "part".to_owned(),
+                },
+                None,
+                None,
+            ),
+        ),
+    ] {
+        let res = validate_no_magic_demo_steps(&traj);
+        assert!(
+            res.is_err(),
+            "expected validate_no_magic_demo_steps to reject {label}"
+        );
+    }
     Ok(())
 }

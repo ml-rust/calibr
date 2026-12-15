@@ -16,14 +16,14 @@ use super::choreography::project_sketch_uv_to_physical;
 #[cfg(feature = "video-export")]
 use super::choreography::{
     camera_changed, ease_in_out_cubic_f64, effective_glide_ticks, emit_click_frames,
-    emit_glide_frames, interpolate_camera_spherical, run_dropdown_select_choreography,
-    run_material_library_choreography, run_sim_face_pick_choreography,
-    run_sketch_rect_drag_choreography, run_sketch_start_choreography,
-    split_glide_travel_and_settle_ticks, viewport_center_physical,
+    emit_glide_frames, interpolate_camera_spherical, run_assistant_optimize_choreography,
+    run_dropdown_select_choreography, run_material_library_choreography,
+    run_sim_face_pick_choreography, run_sketch_rect_drag_choreography,
+    run_sketch_start_choreography, split_glide_travel_and_settle_ticks, viewport_center_physical,
 };
 use super::choreography::{
     dropdown_choreography_targets, resolve_beat4_settled_pointer, resolve_step_pointer_pos,
-    sim_face_pick_targets,
+    sim_face_pick_targets, stage_assistant_optimize_prompt,
 };
 use super::schedule::{DEFAULT_HEIGHT, DEFAULT_UI_SCALE, DEFAULT_WIDTH, build_step_schedules};
 #[cfg(feature = "video-export")]
@@ -57,6 +57,86 @@ pub struct CompileTrajectoryOptions {
     pub video: TrajectoryVideoMode,
     /// Optional directory containing reference `step-XX.png` frames for SSIM assertions.
     pub reference_frames_dir: Option<PathBuf>,
+    /// Enforces [`validate_no_magic_demo_steps`] and requires every `target_semantic_id` to resolve.
+    pub strict_demo: bool,
+}
+
+impl Default for CompileTrajectoryOptions {
+    fn default() -> Self {
+        Self {
+            out_dir: PathBuf::from("."),
+            video: TrajectoryVideoMode::default(),
+            reference_frames_dir: None,
+            strict_demo: true,
+        }
+    }
+}
+
+/// Checks that `trajectory` drives every demo step through interactive UI controls rather than
+/// bypassing Studio workflows with headless shortcuts.
+///
+/// # Errors
+///
+/// Returns an error string naming the offending step when `initial_cst` is present, a step lacks
+/// a non-empty `target_semantic_id`, or a step dispatches a disallowed headless/shortcut action.
+pub fn validate_no_magic_demo_steps(trajectory: &Trajectory) -> Result<(), String> {
+    if trajectory.initial_cst.is_some() {
+        return Err(
+            "demo trajectory must not set initial_cst; build geometry through interactive UI steps"
+                .to_owned(),
+        );
+    }
+    for (idx, step) in trajectory.steps.iter().enumerate() {
+        let step_num = idx + 1;
+        let has_target = step
+            .target_semantic_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        if !has_target {
+            return Err(format!(
+                "step {step_num} (`{}`) is missing a non-empty target_semantic_id",
+                step.title
+            ));
+        }
+        let disallowed = matches!(
+            step.action,
+            StudioAction::DocApplyCst { .. }
+                | StudioAction::FeatureInsert { .. }
+                | StudioAction::AssemblyInsert
+                | StudioAction::AssemblyAddMate { .. }
+                | StudioAction::AssemblyCheckInterference
+                | StudioAction::ParamSet { .. }
+                | StudioAction::ParamRemove { .. }
+                | StudioAction::MaterialAssign { .. }
+                | StudioAction::ExportExecute { .. }
+                | StudioAction::ViewCamera { .. }
+                | StudioAction::SelectBody { .. }
+                | StudioAction::SelectFace { .. }
+                | StudioAction::SelectEdge { .. }
+                | StudioAction::DraftingCommand { .. }
+                | StudioAction::PaletteExecute { .. }
+        );
+        if disallowed {
+            let hint = match &step.action {
+                StudioAction::AssemblyCheckInterference => {
+                    "; use tool_invoke with label \"Interference\""
+                }
+                StudioAction::AssemblyInsert => {
+                    "; open Insert with tool_invoke and use tool_setup_set_param/tool_setup_apply"
+                }
+                StudioAction::AssemblyAddMate { .. } => {
+                    "; open Mate with tool_invoke and use tool_setup_set_param/tool_setup_apply"
+                }
+                _ => "",
+            };
+            return Err(format!(
+                "step {step_num} (`{}`) uses disallowed headless action `{}` in strict demo mode{hint}",
+                step.title,
+                step.action.action_name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Deterministic CI evaluation summary for a single [`Trajectory`] step.
@@ -148,6 +228,9 @@ pub fn compile_trajectory(
     opts: &CompileTrajectoryOptions,
 ) -> Result<TrajectoryReport, String> {
     trajectory.validate()?;
+    if opts.strict_demo {
+        validate_no_magic_demo_steps(trajectory)?;
+    }
     ensure_video_support(opts.video)?;
 
     let frames_dir = opts.out_dir.join("frames");
@@ -217,6 +300,14 @@ pub fn compile_trajectory(
         let pre_target_pos = step.target_semantic_id.as_deref().and_then(|target_id| {
             resolve_step_pointer_pos(&renderer, &state, phys_w, phys_h, scale, target_id)
         });
+        if opts.strict_demo && pre_target_pos.is_none() {
+            let tid = step.target_semantic_id.as_deref().unwrap_or("");
+            return Err(format!(
+                "step {} (`{}`) target_semantic_id `{tid}` did not resolve in DOM or UI tree",
+                idx + 1,
+                step.title
+            ));
+        }
 
         let is_animated_sketch_rect = matches!(step.action, StudioAction::SketchDrawRect { .. })
             && (step.motion == Some(true)
@@ -407,6 +498,69 @@ pub fn compile_trajectory(
             }
             #[cfg(not(feature = "video-export"))]
             let _ = (collector_id, target_kind, face_set);
+        } else if has_step_motion
+            && let StudioAction::AssistantOptimizeDesign {
+                min_fos,
+                max_disp_mm,
+                max_mass_g,
+                target_param,
+                ..
+            } = &step.action
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_assistant_optimize_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    *min_fos,
+                    *max_disp_mm,
+                    *max_mass_g,
+                    target_param.as_deref(),
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("optimize frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                stage_assistant_optimize_prompt(
+                    &mut state,
+                    *min_fos,
+                    *max_disp_mm,
+                    *max_mass_g,
+                    target_param.as_deref(),
+                );
+            }
+            #[cfg(not(feature = "video-export"))]
+            {
+                stage_assistant_optimize_prompt(
+                    &mut state,
+                    *min_fos,
+                    *max_disp_mm,
+                    *max_mass_g,
+                    target_param.as_deref(),
+                );
+                let _ = renderer.render_frame(&state, false, None)?;
+                drag_end_pointer = resolve_step_pointer_pos(
+                    &renderer,
+                    &state,
+                    phys_w,
+                    phys_h,
+                    scale,
+                    "assistant.send",
+                );
+            }
         } else {
             // Beat 1: Fast-to-slow eased pointer glide with distance-based duration and 220 ms VFR hover pause.
             #[cfg(feature = "video-export")]
@@ -472,7 +626,9 @@ pub fn compile_trajectory(
         // Beat 3: Action dispatch + focus tracking + optional post-action camera + spherical orbit.
         if matches!(
             step.action,
-            StudioAction::FeatureBuilderSetParam { .. } | StudioAction::ParamSet { .. }
+            StudioAction::FeatureBuilderSetParam { .. }
+                | StudioAction::ParamSet { .. }
+                | StudioAction::ToolSetupSetParam { .. }
         ) {
             state.focused_semantic_id = step.target_semantic_id.clone();
         } else {

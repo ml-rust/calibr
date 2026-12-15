@@ -10,12 +10,13 @@ use super::schedule::{
 use crate::automation::compute_ui_tree;
 #[cfg(any(test, feature = "video-export"))]
 use crate::components::CadIcon;
+use crate::state::{CopilotTab, LayoutMetrics, StudioState};
 #[cfg(any(test, feature = "video-export"))]
 use crate::state::{
-    InspectorPanel, SimBrowserSelection, SimCollectorTarget, SimSetupState, SimSetupTab,
-    compute_layout, face_anchor_and_normal,
+    InspectorPanel, SimBrowserSelection, SimCollectorTarget, SimLoadItem, SimLoadKind,
+    SimSetupState, SimSetupTab, SimSupportItem, SimSupportKind, compute_layout,
+    face_anchor_and_normal,
 };
-use crate::state::{LayoutMetrics, StudioState};
 #[cfg(any(test, feature = "video-export"))]
 use crate::studio_renderer::SyntheticPointer;
 use crate::studio_renderer::{PersistentStudioRenderer, resolve_pointer_from_ui_tree};
@@ -765,6 +766,227 @@ where
 
 #[cfg(any(test, feature = "video-export"))]
 #[allow(clippy::too_many_arguments)]
+fn glide_and_click_capped<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    metrics: &LayoutMetrics,
+    scale: f32,
+    cur_ptr: &mut Option<[f32; 2]>,
+    remaining: &mut u64,
+    spent_ticks: &mut u64,
+    frame_ticks: u64,
+    end_pos: [f32; 2],
+    max_glide_ms: u64,
+    max_click_ms: u64,
+    mut on_frame: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let start = cur_ptr.unwrap_or_else(|| viewport_center_physical(metrics, scale));
+    let raw_glide = max_glide_ms.saturating_mul(MIN_TICK_UNIT).min(*remaining);
+    let (travel, settle) = split_glide_travel_and_settle_ticks(raw_glide, frame_ticks);
+    let s = emit_glide_frames(
+        renderer,
+        state,
+        start,
+        end_pos,
+        travel,
+        settle,
+        frame_ticks,
+        |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+    )?;
+    *spent_ticks = spent_ticks.saturating_add(s);
+    *remaining = remaining.saturating_sub(s);
+    *cur_ptr = Some(end_pos);
+
+    if max_click_ms > 0 {
+        let click_ticks = max_click_ms.saturating_mul(MIN_TICK_UNIT).min(*remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            end_pos,
+            click_ticks,
+            frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        *spent_ticks = spent_ticks.saturating_add(c);
+        *remaining = remaining.saturating_sub(c);
+    }
+    Ok(())
+}
+
+pub(super) fn format_optimize_prompt(
+    min_fos: Option<f64>,
+    max_disp_mm: Option<f64>,
+    max_mass_g: Option<f64>,
+    target_param: Option<&str>,
+) -> String {
+    let mut goals = Vec::new();
+    if let Some(fos) = min_fos {
+        goals.push(format!("Min FOS >= {fos:.1}"));
+    }
+    if let Some(disp) = max_disp_mm {
+        goals.push(format!("Max disp <= {disp:.2} mm"));
+    }
+    if let Some(mass) = max_mass_g {
+        goals.push(format!("Max mass <= {mass:.0} g"));
+    }
+    if goals.is_empty() {
+        goals.push("Min FOS >= 2.5".to_owned());
+    }
+    let goal_str = goals.join(", ");
+    match target_param.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(param) => format!("Optimize {param} for {goal_str}"),
+        None => format!("Optimize for {goal_str}"),
+    }
+}
+
+pub(super) fn stage_assistant_optimize_prompt(
+    state: &mut StudioState,
+    min_fos: Option<f64>,
+    max_disp_mm: Option<f64>,
+    max_mass_g: Option<f64>,
+    target_param: Option<&str>,
+) {
+    let prompt = format_optimize_prompt(min_fos, max_disp_mm, max_mass_g, target_param);
+    state.copilot.open = true;
+    state.copilot.active_tab = CopilotTab::Chat;
+    state.copilot.mention_picker_open = false;
+    state.record_copilot_user_prompt(&prompt);
+}
+
+#[cfg(feature = "video-export")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_assistant_optimize_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    min_fos: Option<f64>,
+    max_disp_mm: Option<f64>,
+    max_mass_g: Option<f64>,
+    target_param: Option<&str>,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    let prompt = format_optimize_prompt(min_fos, max_disp_mm, max_mass_g, target_param);
+    state.copilot.open = true;
+    state.copilot.active_tab = CopilotTab::Chat;
+    state.copilot.prompt_input.clear();
+    state.copilot.mention_picker_open = false;
+    let _ = renderer.render_frame(state, false, None)?;
+
+    let send_reserve_ticks = 900 * MIN_TICK_UNIT;
+    if let Some(input_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "assistant.input")
+    {
+        let mut click_budget = remaining.saturating_sub(send_reserve_ticks);
+        let mut click_spent = 0u64;
+        glide_and_click_capped(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            &mut cur_ptr,
+            &mut click_budget,
+            &mut click_spent,
+            sched.frame_ticks,
+            input_pos,
+            340,
+            160,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(click_spent);
+        remaining = remaining.saturating_sub(click_spent);
+    }
+
+    state.focused_semantic_id = Some("assistant.input".to_owned());
+    state.text_input_focused = true;
+    let typing_budget_ticks = remaining.saturating_sub(send_reserve_ticks);
+    let chars: Vec<char> = prompt.chars().collect();
+    if !chars.is_empty() && typing_budget_ticks >= sched.frame_ticks {
+        let max_chunks = (typing_budget_ticks / sched.frame_ticks).max(1) as usize;
+        let per_chunk = chars.len().div_ceil(max_chunks).max(1);
+        let chunks: Vec<&[char]> = chars.chunks(per_chunk).collect();
+        let per_step_ms =
+            ((typing_budget_ticks / MIN_TICK_UNIT) / (chunks.len() as u64).max(1)).clamp(16, 48);
+        for chunk in chunks {
+            for &ch in chunk {
+                state.copilot.prompt_input.push(ch);
+            }
+            let _ = renderer.render_frame(state, false, None)?;
+            emit_hold_frames(
+                renderer,
+                state,
+                cur_ptr,
+                per_step_ms,
+                sched.frame_ticks,
+                &mut remaining,
+                &mut spent_ticks,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            180,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    } else {
+        state.copilot.prompt_input = prompt.clone();
+    }
+
+    state.text_input_focused = false;
+    state.focused_semantic_id = None;
+
+    if let Some(send_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "assistant.send")
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            send_pos,
+            320,
+            240,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.record_copilot_user_prompt(&prompt);
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_sim_face_pick_choreography<F>(
     renderer: &mut PersistentStudioRenderer,
     state: &mut StudioState,
@@ -791,6 +1013,101 @@ where
     state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
     let mut cur_ptr = initial_pointer;
 
+    let _ = renderer.render_frame(state, false, None)?;
+    let collector_and_pick_reserve = 2_000 * MIN_TICK_UNIT;
+    let plus_spec = match target_kind {
+        SimCollectorTarget::Fixed => {
+            Some(("sim.browser.supports.add", "sim.browser.supports.add.fixed"))
+        }
+        SimCollectorTarget::Load => Some((
+            "sim.browser.loads.add",
+            "sim.browser.loads.add.distributed_force",
+        )),
+        _ => None,
+    };
+    if let Some((add_btn_id, opt_id)) = plus_spec {
+        let mut phase_rem = remaining.saturating_sub(collector_and_pick_reserve);
+        let mut phase_spent = 0u64;
+        if phase_rem >= 300 * MIN_TICK_UNIT
+            && let Some(add_pos) =
+                resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, add_btn_id)
+        {
+            glide_and_click_capped(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                &mut cur_ptr,
+                &mut phase_rem,
+                &mut phase_spent,
+                sched.frame_ticks,
+                add_pos,
+                260,
+                160,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+            state.open_popover_id = Some(add_btn_id.to_owned());
+            let _ = renderer.render_frame(state, false, None)?;
+            emit_hold_frames(
+                renderer,
+                state,
+                cur_ptr,
+                120,
+                sched.frame_ticks,
+                &mut phase_rem,
+                &mut phase_spent,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+            if let Some(opt_pos) =
+                resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, opt_id)
+            {
+                glide_and_click_capped(
+                    renderer,
+                    state,
+                    &metrics,
+                    scale,
+                    &mut cur_ptr,
+                    &mut phase_rem,
+                    &mut phase_spent,
+                    sched.frame_ticks,
+                    opt_pos,
+                    240,
+                    160,
+                    |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+                )?;
+            }
+            state.open_popover_id = None;
+            spent_ticks = spent_ticks.saturating_add(phase_spent);
+            remaining = remaining.saturating_sub(phase_spent);
+        }
+    }
+
+    match target_kind {
+        SimCollectorTarget::Fixed if state.sim_setup.supports.is_empty() => {
+            let id = state.sim_setup.next_support_id();
+            state.sim_setup.supports.push(SimSupportItem {
+                id,
+                name: format!("Fixed {id}"),
+                kind: SimSupportKind::Fixed,
+                ..SimSupportItem::default()
+            });
+            state.sim_setup.active_support_idx = 0;
+            state.sim_setup.sync_items_to_legacy();
+        }
+        SimCollectorTarget::Load if state.sim_setup.loads.is_empty() => {
+            let id = state.sim_setup.next_load_id();
+            state.sim_setup.loads.push(SimLoadItem {
+                id,
+                name: format!("Distributed Force {id}"),
+                kind: SimLoadKind::DistributedForce,
+                ..SimLoadItem::default()
+            });
+            state.sim_setup.active_load_idx = 0;
+            state.sim_setup.sync_items_to_legacy();
+        }
+        _ => {}
+    }
+
     let desired_selection = match target_kind {
         SimCollectorTarget::Fixed => SimBrowserSelection::Support(0),
         SimCollectorTarget::Load => SimBrowserSelection::Load(0),
@@ -801,20 +1118,26 @@ where
     if let Some(collector_pos) =
         resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, collector_id)
     {
-        glide_and_click_pos(
+        let mut col_rem = remaining
+            .saturating_sub(1_100 * MIN_TICK_UNIT)
+            .min(remaining);
+        let mut col_spent = 0u64;
+        glide_and_click_capped(
             renderer,
             state,
             &metrics,
             scale,
-            sched,
             &mut cur_ptr,
-            &mut remaining,
-            &mut spent_ticks,
+            &mut col_rem,
+            &mut col_spent,
+            sched.frame_ticks,
             collector_pos,
-            380,
-            260,
+            340,
+            220,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
+        spent_ticks = spent_ticks.saturating_add(col_spent);
+        remaining = remaining.saturating_sub(col_spent);
     }
 
     state.active_sim_collector = Some(target_kind);
@@ -823,7 +1146,7 @@ where
         renderer,
         state,
         cur_ptr,
-        550,
+        420,
         sched.frame_ticks,
         &mut remaining,
         &mut spent_ticks,
@@ -842,20 +1165,25 @@ where
             })
             .or_else(|| project_world_to_physical(state, &metrics, scale, world_pt))
     {
-        glide_and_click_pos(
+        let mut face_glide_rem = remaining.saturating_sub(500 * MIN_TICK_UNIT);
+        let mut face_glide_spent = 0u64;
+        glide_and_click_capped(
             renderer,
             state,
             &metrics,
             scale,
-            sched,
             &mut cur_ptr,
-            &mut remaining,
-            &mut spent_ticks,
+            &mut face_glide_rem,
+            &mut face_glide_spent,
+            sched.frame_ticks,
             face_pos,
-            420,
+            380,
             0,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
+        spent_ticks = spent_ticks.saturating_add(face_glide_spent);
+        remaining = remaining.saturating_sub(face_glide_spent);
+
         let [vp_x, vp_y] = renderer
             .element_rect_physical("viewport.surface")
             .map_or_else(
@@ -874,13 +1202,13 @@ where
             renderer,
             state,
             Some(face_pos),
-            550,
+            350,
             sched.frame_ticks,
             &mut remaining,
             &mut spent_ticks,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
-        let click_ticks = 750_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
+        let click_ticks = 600_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
         let c = emit_click_frames(
             renderer,
             state,

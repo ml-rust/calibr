@@ -81,7 +81,7 @@ pub use study::{
 };
 pub use trajectory_compiler::{
     CompileTrajectoryOptions, StepReport, TrajectoryReport, TrajectoryVideoMode,
-    compile_trajectory, compile_trajectory_file,
+    compile_trajectory, compile_trajectory_file, validate_no_magic_demo_steps,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

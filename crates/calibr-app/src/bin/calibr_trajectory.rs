@@ -81,6 +81,7 @@ pub fn run() -> ExitCode {
                 out_dir: out,
                 video: video.into(),
                 reference_frames_dir: reference_frames,
+                strict_demo: true,
             };
             match compile_trajectory_file(&trajectory, &opts) {
                 Ok(report) => {

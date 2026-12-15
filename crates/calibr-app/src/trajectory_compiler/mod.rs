@@ -11,5 +11,5 @@ mod tests;
 pub use choreography::{project_sketch_uv_to_physical, project_world_to_physical};
 pub use compiler::{
     CompileTrajectoryOptions, StepReport, TrajectoryReport, TrajectoryVideoMode,
-    compile_trajectory, compile_trajectory_file,
+    compile_trajectory, compile_trajectory_file, validate_no_magic_demo_steps,
 };

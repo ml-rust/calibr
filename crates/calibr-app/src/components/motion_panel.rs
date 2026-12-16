@@ -16,7 +16,7 @@ fn flat_section_head(title: &str) -> Element {
     rsx! {
         div {
             class: "inspector-flat-section-head",
-            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;",
+            style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary);",
             span {
                 style: "display: inline-flex; align-items: center; color: var(--text-muted);",
                 CadIconSvg { icon: CadIcon::ChevronDown, size: 14 }
@@ -55,20 +55,22 @@ pub fn MotionPanel() -> Element {
     };
 
     rsx! {
-        {joints_and_drivers_card(state, &motion, &body_list)}
-        {fixed_bodies_card(state, bridge, &motion, &body_list)}
-        {solver_setup_card(state, &motion)}
-        {playback_timeline_card(state, bridge, lower_panel, &motion)}
+        div { class: "motion-inspector-stack",
+            {joints_and_drivers_card(state, &motion, &body_list)}
+            {fixed_bodies_card(state, bridge, &motion, &body_list)}
+            {solver_setup_card(state, &motion)}
+            {playback_timeline_card(state, bridge, lower_panel, &motion)}
 
-        if let Some(ref status) = motion.status {
-            div { class: "inspector-flat-section",
-                div { class: "field-label mono", "{status}" }
+            if let Some(ref status) = motion.status {
+                div { class: "inspector-flat-section",
+                    div { class: "field-label mono", "{status}" }
+                }
             }
-        }
-        if let Some(ref err) = motion.error {
-            div { class: "inspector-flat-section",
-                div { class: "error-box",
-                    div { class: "error-detail", "{err}" }
+            if let Some(ref err) = motion.error {
+                div { class: "inspector-flat-section",
+                    div { class: "error-box",
+                        div { class: "error-detail", "{err}" }
+                    }
                 }
             }
         }
@@ -80,19 +82,30 @@ fn joints_and_drivers_card(
     motion: &MotionWorkbenchState,
     body_list: &[(u64, String)],
 ) -> Element {
-    let first_child_id = body_list.first().map(|(id, _)| *id);
+    let first_child_id = body_list
+        .iter()
+        .find(|(id, _)| !motion.fixed_bodies.contains(&BodyId(*id)))
+        .or_else(|| body_list.first())
+        .map(|(id, _)| *id);
     let sel_idx = motion
         .selected_joint_idx
         .min(motion.joints.len().saturating_sub(1));
     let selected_joint = motion.joints.get(sel_idx).cloned();
 
-    let mut parent_options = vec![SelectOption::new("ground", "Ground")];
+    let mut parent_options =
+        vec![SelectOption::new("ground", "Ground").with_semantic_id("motion.joint_parent.ground")];
     for (id, name) in body_list {
-        parent_options.push(SelectOption::new(id.to_string(), format!("{name} (#{id})")));
+        parent_options.push(
+            SelectOption::new(id.to_string(), format!("{name} (#{id})"))
+                .with_semantic_id(format!("motion.joint_parent.{id}")),
+        );
     }
     let child_options: Vec<SelectOption> = body_list
         .iter()
-        .map(|(id, name)| SelectOption::new(id.to_string(), format!("{name} (#{id})")))
+        .map(|(id, name)| {
+            SelectOption::new(id.to_string(), format!("{name} (#{id})"))
+                .with_semantic_id(format!("motion.joint_child.{id}"))
+        })
         .collect();
 
     let row_cls = flat_row_class();
@@ -100,7 +113,7 @@ fn joints_and_drivers_card(
     rsx! {
         div { class: "inspector-flat-section", style: "border-top: none;",
             div {
-                style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 4px;",
+                style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 2px;",
                 div {
                     class: "inspector-flat-section-head",
                     style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary);",
@@ -116,7 +129,7 @@ fn joints_and_drivers_card(
                     "Sync Mates"
                 }
             }
-            div { style: "display: flex; flex-direction: row; flex-wrap: wrap; gap: 4px; margin-bottom: 6px;",
+            div { style: "display: flex; flex-direction: row; flex-wrap: wrap; gap: 4px; margin-bottom: 2px;",
                 for (btn_id, lbl, kind_slug) in [
                     ("motion.add_revolute", "+ Revolute", "revolute"),
                     ("motion.add_slider", "+ Slider", "slider"),
@@ -202,20 +215,14 @@ fn joints_and_drivers_card(
                         on_select: move |raw: String| {
                             let mut app = state.write();
                             if raw == "ground" {
-                                if let Some(j) = app.motion.joints.get_mut(sel_idx) {
-                                    j.parent_body = None;
-                                }
+                                app.retarget_motion_joint_parent(sel_idx, None);
                             } else if let Ok(v) = app.eval_inline_expr(
                                 &raw,
                                 Some(Dimension::DIMENSIONLESS),
                                 Unit::Dimensionless,
                             ) {
                                 let bid = BodyId(v.round().max(1.0) as u64);
-                                if let Some(j) = app.motion.joints.get_mut(sel_idx)
-                                    && j.child_body != bid
-                                {
-                                    j.parent_body = Some(bid);
-                                }
+                                app.retarget_motion_joint_parent(sel_idx, Some(bid));
                             }
                         },
                     }
@@ -238,35 +245,34 @@ fn joints_and_drivers_card(
                                     Unit::Dimensionless,
                                 ) {
                                     let bid = BodyId(v.round().max(1.0) as u64);
-                                    if let Some(j) = app.motion.joints.get_mut(sel_idx)
-                                        && j.parent_body != Some(bid)
-                                    {
-                                        j.child_body = bid;
-                                    }
+                                    app.retarget_motion_joint_child(sel_idx, bid);
                                 }
                             },
                         }
                     }
                 }
-                div { class: "segmented-control",
-                    for (axis_id, lbl, ax) in AXIS_PRESETS {
-                        button {
-                            id: "{axis_id}",
-                            key: "motion-axis-{lbl}",
-                            class: if (joint.axis[0] - ax[0]).abs() < 0.05
-                                && (joint.axis[1] - ax[1]).abs() < 0.05
-                                && (joint.axis[2] - ax[2]).abs() < 0.05
-                            {
-                                "seg-btn active"
-                            } else {
-                                "seg-btn"
-                            },
-                            onclick: move |_| {
-                                if let Some(j) = state.write().motion.joints.get_mut(sel_idx) {
-                                    j.axis = ax;
-                                }
-                            },
-                            "{lbl}"
+                div { class: "inspector-flat-row field-row",
+                    span { class: "field-label", "Axis" }
+                    div { class: "segmented-control",
+                        for (axis_id, lbl, ax) in AXIS_PRESETS {
+                            button {
+                                id: "{axis_id}",
+                                key: "motion-axis-{lbl}",
+                                class: if (joint.axis[0] - ax[0]).abs() < 0.05
+                                    && (joint.axis[1] - ax[1]).abs() < 0.05
+                                    && (joint.axis[2] - ax[2]).abs() < 0.05
+                                {
+                                    "seg-btn active"
+                                } else {
+                                    "seg-btn"
+                                },
+                                onclick: move |_| {
+                                    if let Some(j) = state.write().motion.joints.get_mut(sel_idx) {
+                                        j.axis = ax;
+                                    }
+                                },
+                                "{lbl}"
+                            }
                         }
                     }
                 }
@@ -385,7 +391,7 @@ fn fixed_bodies_card(
             if body_list.is_empty() {
                 div { class: "field-label", "No rigid bodies available." }
             } else {
-                div { class: "checkbox-group",
+                div { class: "motion-fixed-grid",
                     for (bid, name) in body_list {
                         {
                             let id = *bid;
@@ -487,7 +493,7 @@ fn solver_setup_card(mut state: Signal<StudioState>, motion: &MotionWorkbenchSta
 fn playback_timeline_header(lower_panel: Option<LowerPanelOpenSignal>) -> Element {
     rsx! {
         div {
-            style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 4px;",
+            style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 2px;",
             div {
                 class: "inspector-flat-section-head",
                 style: "display: flex; align-items: center; gap: 6px; font-size: 1.2rem; font-weight: 600; color: var(--text-primary);",

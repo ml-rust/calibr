@@ -6169,6 +6169,50 @@
   background: transparent;
 }
 
+.motion-inspector-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.motion-inspector-stack .inspector-flat-section {
+  padding: 7px 14px;
+  gap: 4px;
+}
+
+.motion-inspector-stack .inspector-flat-section-head {
+  margin-bottom: 2px;
+  min-height: 18px;
+  line-height: 18px;
+}
+
+.motion-inspector-stack .inspector-flat-row {
+  min-height: 24px;
+}
+
+.motion-fixed-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 8px;
+  padding: 1px 0;
+}
+
+.motion-fixed-grid .checkbox-row {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  min-height: 2.0rem;
+}
+
+.motion-fixed-grid .checkbox-label {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 /* Studio UI v0.2: 64px Vertical Icon-Over-Label ToolStrip & Model/Sketch Browser */
 .tool-strip {
   padding: 0 12px;

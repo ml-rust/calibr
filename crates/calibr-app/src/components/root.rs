@@ -678,11 +678,16 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         let prev = *prev_workspace.read();
         if ws != prev {
             prev_workspace.set(ws);
+            let job_key = active_background_job_key(&state.peek());
             if ws == WorkspaceMode::Motion {
-                let job_key = active_background_job_key(&state.peek());
                 if lower_panel.is_visible(job_key) {
                     lower_panel.tab.set(LOWER_PANEL_TAB_TIMELINE);
                 }
+            } else if prev == WorkspaceMode::Motion
+                && *lower_panel.tab.peek() == LOWER_PANEL_TAB_TIMELINE
+                && job_key.is_none()
+            {
+                lower_panel.open.set(false);
             }
         }
     });

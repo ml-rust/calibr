@@ -457,23 +457,8 @@ impl StudioState {
         let child_centroid = self
             .body_local_mass_summary(child_body)
             .map_or([0.0, 0.0, 0.0], |(_, c)| c);
-        let child_se3 = self
-            .assembly_instance_transforms
-            .get(&child_body)
-            .copied()
-            .unwrap_or_else(Se3::identity);
-        let world_anchor_mm = child_se3.apply_point(child_centroid);
-        let anchor_parent_mm = match parent_body {
-            Some(pbid) => {
-                let parent_se3 = self
-                    .assembly_instance_transforms
-                    .get(&pbid)
-                    .copied()
-                    .unwrap_or_else(Se3::identity);
-                parent_se3.inverse().apply_point(world_anchor_mm)
-            }
-            None => world_anchor_mm,
-        };
+        let anchor_parent_mm =
+            self.joint_anchor_in_parent_mm(parent_body, child_body, child_centroid);
         let anchor_child_mm = child_centroid;
 
         // Driven child bodies must be unpinned so joint actuators can move them.
@@ -508,6 +493,78 @@ impl StudioState {
         self.motion.joints.push(entry);
         self.motion.selected_joint_idx = self.motion.joints.len().saturating_sub(1);
         Ok(id)
+    }
+
+    fn joint_anchor_in_parent_mm(
+        &self,
+        parent: Option<BodyId>,
+        child: BodyId,
+        anchor_child_mm: [f64; 3],
+    ) -> [f64; 3] {
+        let child_se3 = self
+            .assembly_instance_transforms
+            .get(&child)
+            .copied()
+            .unwrap_or_else(Se3::identity);
+        let world_anchor_mm = child_se3.apply_point(anchor_child_mm);
+        match parent {
+            Some(pbid) => {
+                let parent_se3 = self
+                    .assembly_instance_transforms
+                    .get(&pbid)
+                    .copied()
+                    .unwrap_or_else(Se3::identity);
+                parent_se3.inverse().apply_point(world_anchor_mm)
+            }
+            None => world_anchor_mm,
+        }
+    }
+
+    /// Updates `parent_body` on joint `joint_idx` while keeping the joint anchor aligned in world space.
+    pub(crate) fn retarget_motion_joint_parent(
+        &mut self,
+        joint_idx: usize,
+        next_parent: Option<BodyId>,
+    ) {
+        let Some(&(child_body, anchor_child_mm)) = self
+            .motion
+            .joints
+            .get(joint_idx)
+            .map(|e| (e.child_body, e.anchor_child_mm))
+            .as_ref()
+        else {
+            return;
+        };
+        if next_parent == Some(child_body) {
+            return;
+        }
+        let next_anchor_parent_mm =
+            self.joint_anchor_in_parent_mm(next_parent, child_body, anchor_child_mm);
+        if let Some(entry_mut) = self.motion.joints.get_mut(joint_idx) {
+            entry_mut.parent_body = next_parent;
+            entry_mut.anchor_parent_mm = next_anchor_parent_mm;
+        }
+    }
+
+    /// Updates `child_body` on joint `joint_idx`, unpins it, and aligns anchors at the child's centroid.
+    pub(crate) fn retarget_motion_joint_child(&mut self, joint_idx: usize, next_child: BodyId) {
+        let Some(parent_body) = self.motion.joints.get(joint_idx).map(|e| e.parent_body) else {
+            return;
+        };
+        if parent_body == Some(next_child) {
+            return;
+        }
+        let child_centroid = self
+            .body_local_mass_summary(next_child)
+            .map_or([0.0, 0.0, 0.0], |(_, c)| c);
+        let next_anchor_parent_mm =
+            self.joint_anchor_in_parent_mm(parent_body, next_child, child_centroid);
+        self.motion.fixed_bodies.remove(&next_child);
+        if let Some(entry_mut) = self.motion.joints.get_mut(joint_idx) {
+            entry_mut.child_body = next_child;
+            entry_mut.anchor_child_mm = child_centroid;
+            entry_mut.anchor_parent_mm = next_anchor_parent_mm;
+        }
     }
 
     /// Runs `calibr-mbd` rigid-body simulation using exact B-Rep inertia tensors (`kg*mm^2 -> kg*m^2`),

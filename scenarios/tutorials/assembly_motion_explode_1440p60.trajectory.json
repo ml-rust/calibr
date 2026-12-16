@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "assembly_motion_explode_1440p60",
   "title": "Multi-Body Assembly, Rigid-Body Motion & Exploded View 1440p60",
-  "description": "Open the mounting bracket assembly, configure and insert an ISO 4762 M10 fastener, solve a clean distance mate and interference check, pin fasteners and drive a linear slider actuator on the Bearing Clamp in Motion without falling parts, and animate an exploded view.",
+  "description": "Open the mounting bracket assembly from the Start Hub, configure and insert an ISO 4762 M10 fastener via real UI controls, solve a distance mate and interference check, pin fasteners and build a slider actuator in the Motion UI with the Lower Panel timeline docked, and animate an exploded view.",
   "resolution": [
     2560,
     1440
@@ -10,19 +10,41 @@
   "ui_scale": 2.0,
   "motion_fps": 60,
   "pace_wpm": 130,
+  "tempo": 1.0,
   "theme": "light",
   "steps": [
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Open Mounting Bracket Sample",
-      "narration": "Load the four-body mounting bracket assembly sample.",
+      "title": "Open Home / Start Hub",
+      "narration": "Open the File menu and select Home / Start Hub to browse curated assembly samples.",
       "action": {
-        "action": "doc_open_sample",
-        "sample_id": "mounting-bracket"
+        "action": "ui_select_option",
+        "trigger_id": "topbar.file-menu",
+        "option_id": "topbar.home"
       },
       "target_semantic_id": "topbar.file-menu",
-      "duration_ms": 6000,
-      "motion": false,
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "body_count": 0
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Open Mounting Bracket Sample",
+      "narration": "Click the Mounting Bracket sample card in Start Hub to load the four-body assembly.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "hub.sample.mounting-bracket"
+      },
+      "target_semantic_id": "hub.sample.mounting-bracket",
+      "duration_ms": 5500,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -36,13 +58,13 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Switch to Assembly Workbench",
-      "narration": "Switch to the Assembly workbench for fasteners and mate constraints.",
+      "narration": "Click Assembly in the workspace rail for fasteners and mate constraints.",
       "action": {
-        "action": "workspace_set",
-        "workspace": "assembly"
+        "action": "ui_click",
+        "target_id": "rail.assembly"
       },
       "target_semantic_id": "rail.assembly",
-      "duration_ms": 6000,
+      "duration_ms": 5000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -57,10 +79,10 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Open Insert Part Panel",
-      "narration": "Open the Insert Part panel to configure a metric socket head cap screw.",
+      "narration": "Click Insert Part to configure a standard metric socket head cap screw.",
       "action": {
-        "action": "tool_invoke",
-        "label": "Insert Part"
+        "action": "ui_click",
+        "target_id": "tool.insert-part"
       },
       "target_semantic_id": "tool.insert-part",
       "camera": {
@@ -81,7 +103,7 @@
         ],
         "fov_y": 40.0
       },
-      "duration_ms": 6500,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -95,15 +117,59 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Select M10 Fastener Thread Size",
-      "narration": "Select the M10 ISO 4762 socket head cap screw size.",
+      "title": "Select ISO/ANSI Fastener Source",
+      "narration": "Choose ISO/ANSI Fastener from the Source dropdown.",
       "action": {
-        "action": "tool_setup_set_param",
-        "param": "hw_size",
-        "value": "M10"
+        "action": "ui_select_option",
+        "trigger_id": "tool_setup.assembly_source",
+        "option_id": "tool_setup.assembly_source.fastener"
+      },
+      "target_semantic_id": "tool_setup.assembly_source",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 4
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Select ISO 4762 SHCS Catalog",
+      "narration": "Choose ISO 4762 socket head cap screw from the standard catalog.",
+      "action": {
+        "action": "ui_select_option",
+        "trigger_id": "tool_setup.assembly_hw_kind",
+        "option_id": "tool_setup.assembly_hw_kind.iso_4762_shcs"
+      },
+      "target_semantic_id": "tool_setup.assembly_hw_kind",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "assembly",
+        "body_count": 4
+      }
+    },
+    {
+      "chapter": "01 Multi-Body Assembly",
+      "title": "Select M10 Fastener Thread Size",
+      "narration": "Select the M10 thread size from the Size dropdown.",
+      "action": {
+        "action": "ui_select_option",
+        "trigger_id": "tool_setup.assembly_hw_size",
+        "option_id": "tool_setup.assembly_hw_size.m10"
       },
       "target_semantic_id": "tool_setup.assembly_hw_size",
-      "duration_ms": 5500,
+      "duration_ms": 4500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -118,14 +184,15 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Set Fastener Length to 25 mm",
-      "narration": "Set the cap screw shank length to twenty-five millimeters.",
+      "narration": "Type 25 mm for the cap screw shank length.",
       "action": {
-        "action": "tool_setup_set_param",
-        "param": "fastener_length",
-        "value": "25"
+        "action": "ui_type",
+        "target_id": "tool_setup.assembly_hw_len",
+        "text": "25",
+        "submit": false
       },
       "target_semantic_id": "tool_setup.assembly_hw_len",
-      "duration_ms": 5500,
+      "duration_ms": 5000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -142,10 +209,11 @@
       "title": "Apply Insert Part Fastener",
       "narration": "Click Apply to insert the ISO 4762 M10 fastener into the assembly.",
       "action": {
-        "action": "tool_setup_apply"
+        "action": "ui_click",
+        "target_id": "tool_setup.apply"
       },
       "target_semantic_id": "tool_setup.apply",
-      "duration_ms": 6500,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -160,13 +228,13 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Open Assembly Mate Panel",
-      "narration": "Open the Assembly Mate panel to constrain the new fastener.",
+      "narration": "Click Mate in the Assembly toolbar to constrain the new fastener.",
       "action": {
-        "action": "tool_invoke",
-        "label": "Mate"
+        "action": "ui_click",
+        "target_id": "tool.mate"
       },
       "target_semantic_id": "tool.mate",
-      "duration_ms": 6000,
+      "duration_ms": 5500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -188,7 +256,7 @@
         "value": "1"
       },
       "target_semantic_id": "tool_setup.collector.mate_a",
-      "duration_ms": 5500,
+      "duration_ms": 4500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -210,7 +278,7 @@
         "value": "5"
       },
       "target_semantic_id": "tool_setup.collector.mate_b",
-      "duration_ms": 5500,
+      "duration_ms": 4500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -225,14 +293,14 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Choose Distance Mate Type",
-      "narration": "Select Distance mate to stage a clear axial offset outside the bracket.",
+      "narration": "Choose Distance from the Mate Type dropdown to position the fastener outboard.",
       "action": {
-        "action": "tool_setup_set_param",
-        "param": "mate_kind",
-        "value": "distance"
+        "action": "ui_select_option",
+        "trigger_id": "tool_setup.mate_kind",
+        "option_id": "tool_setup.mate_kind.distance"
       },
       "target_semantic_id": "tool_setup.mate_kind",
-      "duration_ms": 5500,
+      "duration_ms": 5000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -247,14 +315,15 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Set Distance Offset to 25 mm",
-      "narration": "Set the standoff offset distance to twenty-five millimeters.",
+      "narration": "Type 25 mm for the axial standoff offset distance.",
       "action": {
-        "action": "tool_setup_set_param",
-        "param": "value",
-        "value": "25"
+        "action": "ui_type",
+        "target_id": "tool_setup.primary",
+        "text": "25",
+        "submit": false
       },
       "target_semantic_id": "tool_setup.primary",
-      "duration_ms": 5500,
+      "duration_ms": 5000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -269,12 +338,13 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Apply Distance Assembly Mate",
-      "narration": "Solve the distance mate and position the M10 cap screw cleanly outboard.",
+      "narration": "Click Apply to solve the distance mate and position the M10 fastener outboard.",
       "action": {
-        "action": "tool_setup_apply"
+        "action": "ui_click",
+        "target_id": "tool_setup.apply"
       },
       "target_semantic_id": "tool_setup.apply",
-      "duration_ms": 6500,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -289,13 +359,13 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Inspect Assembly Interference",
-      "narration": "Open the exact B-Rep interference and clearance diagnostic panel.",
+      "narration": "Click Interference to open the exact B-Rep interference and clearance panel.",
       "action": {
-        "action": "tool_invoke",
-        "label": "Interference"
+        "action": "ui_click",
+        "target_id": "tool.interference"
       },
       "target_semantic_id": "tool.interference",
-      "duration_ms": 6500,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -310,172 +380,12 @@
     {
       "chapter": "02 Rigid-Body Motion",
       "title": "Switch to Motion Workbench",
-      "narration": "Switch to Motion to automatically ground the machined bracket.",
+      "narration": "Click Motion in the workspace rail to ground the machined bracket.",
       "action": {
-        "action": "workspace_set",
-        "workspace": "motion"
+        "action": "ui_click",
+        "target_id": "rail.motion"
       },
       "target_semantic_id": "rail.motion",
-      "duration_ms": 6000,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Ground M6 Bolt A",
-      "narration": "Pin mounting bolt A fixed to inertial ground.",
-      "action": {
-        "action": "motion_set_body_fixed",
-        "body_id": 3,
-        "fixed": true
-      },
-      "target_semantic_id": "motion.fixed.3",
-      "duration_ms": 5000,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Ground M6 Bolt B",
-      "narration": "Pin mounting bolt B fixed to inertial ground.",
-      "action": {
-        "action": "motion_set_body_fixed",
-        "body_id": 4,
-        "fixed": true
-      },
-      "target_semantic_id": "motion.fixed.4",
-      "duration_ms": 5000,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Ground ISO 4762 M10 Fastener",
-      "narration": "Pin the inserted M10 socket head cap screw fixed to ground.",
-      "action": {
-        "action": "motion_set_body_fixed",
-        "body_id": 5,
-        "fixed": true
-      },
-      "target_semantic_id": "motion.fixed.5",
-      "duration_ms": 5000,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Add Bearing Clamp Slider Actuator",
-      "narration": "Drive the bearing clamp forward along the positive X shaft bore with a linear slider actuator.",
-      "action": {
-        "action": "motion_add_joint",
-        "name": "Bearing Bore Slider",
-        "kind": "slider",
-        "parent_body": 1,
-        "child_body": 2,
-        "axis": [
-          1.0,
-          0.0,
-          0.0
-        ],
-        "force_n": 0.015
-      },
-      "target_semantic_id": "tool.add-joint",
-      "duration_ms": 6500,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Simulate Rigid-Body Dynamics",
-      "narration": "Simulate 0.6 seconds of constrained rigid-body motion under gravity.",
-      "action": {
-        "action": "motion_simulate",
-        "duration_s": 0.6,
-        "time_step_s": 0.02,
-        "gravity_m_s2": 9.80665
-      },
-      "target_semantic_id": "motion.run",
-      "duration_ms": 6500,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Play Motion Trajectory",
-      "narration": "Play back smooth positive-X bearing clamp sliding motion at 60 frames per second.",
-      "action": {
-        "action": "motion_toggle_play"
-      },
-      "target_semantic_id": "motion.play",
-      "duration_ms": 6500,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Scrub Motion to Step 20",
-      "narration": "Inspect Bearing Clamp displaced smoothly forward along the X shaft bore at step twenty.",
-      "action": {
-        "action": "motion_scrub",
-        "step": 20
-      },
-      "target_semantic_id": "motion.timeline",
       "duration_ms": 5500,
       "motion": true,
       "transition": {
@@ -490,13 +400,316 @@
     },
     {
       "chapter": "02 Rigid-Body Motion",
-      "title": "Reset Motion Timeline",
-      "narration": "Reset the motion timeline back to baseline assembled positions.",
+      "title": "Ground M6 Bolt A",
+      "narration": "Check M6 Bolt A to pin it fixed to inertial ground.",
       "action": {
-        "action": "motion_reset"
+        "action": "ui_click",
+        "target_id": "motion.fixed.3"
       },
-      "target_semantic_id": "motion.reset",
+      "target_semantic_id": "motion.fixed.3",
+      "duration_ms": 4000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Ground M6 Bolt B",
+      "narration": "Check M6 Bolt B to pin it fixed to inertial ground.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "motion.fixed.4"
+      },
+      "target_semantic_id": "motion.fixed.4",
+      "duration_ms": 4000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Ground ISO 4762 M10 Fastener",
+      "narration": "Check the inserted M10 fastener to pin it fixed to ground.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "motion.fixed.5"
+      },
+      "target_semantic_id": "motion.fixed.5",
+      "duration_ms": 4000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Add Slider Joint",
+      "narration": "Click + Slider in Joints & Drivers to create a prismatic actuator.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "motion.add_slider"
+      },
+      "target_semantic_id": "motion.add_slider",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Set Slider Parent to Machined Bracket",
+      "narration": "Select Machined Bracket (#1) as the slider joint parent body.",
+      "action": {
+        "action": "ui_select_option",
+        "trigger_id": "motion.joint_parent",
+        "option_id": "motion.joint_parent.1"
+      },
+      "target_semantic_id": "motion.joint_parent",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Set Slider Child to Bearing Clamp",
+      "narration": "Select Bearing Clamp (#2) as the driven slider child body.",
+      "action": {
+        "action": "ui_select_option",
+        "trigger_id": "motion.joint_child",
+        "option_id": "motion.joint_child.2"
+      },
+      "target_semantic_id": "motion.joint_child",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Select +X Slider Axis",
+      "narration": "Click +X to align the slider actuation vector along the shaft bore.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "motion.axis.x"
+      },
+      "target_semantic_id": "motion.axis.x",
+      "duration_ms": 4000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Set Slider Actuator Force",
+      "narration": "Enter 0.015 N axial drive force and press Enter to commit.",
+      "action": {
+        "action": "ui_type",
+        "target_id": "motion.joint_force",
+        "text": "0.015",
+        "submit": true
+      },
+      "target_semantic_id": "motion.joint_force",
+      "duration_ms": 5000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Set Simulation Duration to 0.60 s",
+      "narration": "Enter 0.60 s for total rigid-body simulation duration.",
+      "action": {
+        "action": "ui_type",
+        "target_id": "motion.duration",
+        "text": "0.60",
+        "submit": true
+      },
+      "target_semantic_id": "motion.duration",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Set Integration Time Step to 0.020 s",
+      "narration": "Enter 0.020 s for the rigid-body integration time step.",
+      "action": {
+        "action": "ui_type",
+        "target_id": "motion.timestep",
+        "text": "0.020",
+        "submit": true
+      },
+      "target_semantic_id": "motion.timestep",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Open Lower Panel Motion Timeline",
+      "narration": "Click Open Timeline to dock the playback scrubber in the Lower Panel.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "motion.open_timeline"
+      },
+      "target_semantic_id": "motion.open_timeline",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Run Rigid-Body Motion Solver",
+      "narration": "Click Run Motion to solve 0.6 seconds of constrained dynamics under gravity.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "motion.run"
+      },
+      "target_semantic_id": "motion.run",
       "duration_ms": 6000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Play Motion Trajectory",
+      "narration": "Click Play in the Lower Panel Timeline for 60 fps positive-X sliding motion.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "lower_panel.timeline.play"
+      },
+      "target_semantic_id": "lower_panel.timeline.play",
+      "duration_ms": 6500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Scrub Timeline to Step 20",
+      "narration": "Scrub the Lower Panel Timeline slider to frame 20 along the X shaft bore.",
+      "action": {
+        "action": "motion_scrub",
+        "step": 20
+      },
+      "target_semantic_id": "lower_panel.timeline.slider",
+      "duration_ms": 5000,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "motion",
+        "body_count": 5
+      }
+    },
+    {
+      "chapter": "02 Rigid-Body Motion",
+      "title": "Reset Motion Timeline",
+      "narration": "Click Reset in the Lower Panel Timeline to return to baseline assembled poses.",
+      "action": {
+        "action": "ui_click",
+        "target_id": "lower_panel.timeline.reset"
+      },
+      "target_semantic_id": "lower_panel.timeline.reset",
+      "duration_ms": 5500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -511,13 +724,13 @@
     {
       "chapter": "03 Exploded View",
       "title": "Return to Assembly Workbench",
-      "narration": "Return to the Assembly workbench for exploded presentation.",
+      "narration": "Click Assembly in the workspace rail for exploded presentation.",
       "action": {
-        "action": "workspace_set",
-        "workspace": "assembly"
+        "action": "ui_click",
+        "target_id": "rail.assembly"
       },
       "target_semantic_id": "rail.assembly",
-      "duration_ms": 6000,
+      "duration_ms": 5500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -532,13 +745,13 @@
     {
       "chapter": "03 Exploded View",
       "title": "Open Exploded View Panel",
-      "narration": "Open the Exploded View inspector panel at zero percent separation.",
+      "narration": "Click Explode to inspect the assembly at zero percent separation.",
       "action": {
-        "action": "tool_invoke",
-        "label": "Explode"
+        "action": "ui_click",
+        "target_id": "tool.explode"
       },
       "target_semantic_id": "tool.explode",
-      "duration_ms": 6500,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -554,9 +767,10 @@
     {
       "chapter": "03 Exploded View",
       "title": "Auto-Explode Multi-Body Assembly",
-      "narration": "Auto-explode every component and fastener along clear separation trails.",
+      "narration": "Click Auto Explode to separate every component and fastener along witness trails.",
       "action": {
-        "action": "explode_auto"
+        "action": "ui_click",
+        "target_id": "explode.auto"
       },
       "target_semantic_id": "explode.auto",
       "camera": {
@@ -599,7 +813,7 @@
         "factor": 0.5
       },
       "target_semantic_id": "explode.factor",
-      "duration_ms": 6500,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -621,7 +835,7 @@
         "factor": 1.0
       },
       "target_semantic_id": "explode.factor",
-      "duration_ms": 6500,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,

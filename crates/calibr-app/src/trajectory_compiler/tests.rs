@@ -1534,6 +1534,37 @@ fn evaluate_step_assertion_checks_min_fos_bounds_and_explode_factor() {
     assert_eq!(fail_reasons.len(), 3);
 }
 
+fn replay_action_via_renderer(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    action: &StudioAction,
+) -> Result<(), String> {
+    let metrics = compute_layout(state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let _ = renderer.render_frame(state, false, None)?;
+    match action {
+        StudioAction::UiClick { target_id } => renderer.ui_click_id(target_id, state).map(|_| ()),
+        StudioAction::UiType {
+            target_id,
+            text,
+            submit,
+        } => renderer
+            .ui_type_into_id(target_id, text, submit.unwrap_or(false), state)
+            .map(|_| ()),
+        StudioAction::UiSelectOption {
+            trigger_id,
+            option_id,
+        } => renderer
+            .ui_select_popover_option(trigger_id, option_id, state)
+            .map(|_| ()),
+        StudioAction::UiKeyPress { key } => renderer.ui_key_press(key, state),
+        _ => state
+            .dispatch_action(action)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+    }
+}
+
 #[test]
 fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1542,6 +1573,8 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
     let raw = fs::read_to_string(&traj_path)?;
     let traj = Trajectory::from_json_str(&raw)?;
     validate_no_magic_demo_steps(&traj)?;
+    assert_eq!(traj.doc_title.as_deref(), Some("cantilever-beam.calibr"));
+    assert_eq!(traj.tempo, Some(1.0));
     assert_eq!(traj.resolution, Some([2560, 1440]));
     assert_eq!(traj.ui_scale, Some(2.0));
     assert_eq!(traj.motion_fps, Some(60));
@@ -1597,6 +1630,9 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
             matches!(
                 &s.action,
                 StudioAction::WorkspaceSet { workspace } if workspace.eq_ignore_ascii_case("drawing")
+            ) || matches!(
+                &s.action,
+                StudioAction::UiClick { target_id } if target_id == "rail.drawing"
             )
         })
         .ok_or("missing Drawing workspace entry step")?;
@@ -1611,9 +1647,12 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
     let logical_w = 1280u32;
     let logical_h = 720u32;
     let scale = 2.0f32;
+    let init_metrics = compute_layout(&pick_state, logical_w, logical_h);
+    pick_state.set_viewport_size(init_metrics.viewport_rect[2], init_metrics.viewport_rect[3]);
+    let mut pick_renderer =
+        PersistentStudioRenderer::new(&pick_state, logical_w, logical_h, scale)?;
     for step in &traj.steps[..6] {
-        pick_state
-            .dispatch_action(&step.action)
+        replay_action_via_renderer(&mut pick_renderer, &mut pick_state, &step.action)
             .map_err(|e| format!("pick pre-step `{}` failed: {e}", step.title))?;
         if let Some(cam) = &step.camera {
             apply_trajectory_camera(&mut pick_state, cam)?;
@@ -1621,7 +1660,7 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
     }
     let metrics = compute_layout(&pick_state, logical_w, logical_h);
     pick_state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
-    let pick_renderer = PersistentStudioRenderer::new(&pick_state, logical_w, logical_h, scale)?;
+    let _ = pick_renderer.render_frame(&pick_state, false, None)?;
     let dom_vp = pick_renderer
         .element_rect_physical("viewport.surface")
         .ok_or("missing viewport.surface DOM rect")?;
@@ -1703,6 +1742,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
     let raw = fs::read_to_string(&traj_path)?;
     let traj = Trajectory::from_json_str(&raw)?;
     validate_no_magic_demo_steps(&traj)?;
+    assert_eq!(traj.tempo, Some(1.0));
     assert_eq!(traj.resolution, Some([2560, 1440]));
     assert_eq!(traj.ui_scale, Some(2.0));
     assert_eq!(traj.motion_fps, Some(60));
@@ -1739,14 +1779,26 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         .steps
         .iter()
         .enumerate()
-        .rfind(|(_, s)| matches!(s.action, StudioAction::ToolSetupApply))
+        .rfind(|(_, s)| {
+            matches!(s.action, StudioAction::ToolSetupApply)
+                || matches!(
+                    &s.action,
+                    StudioAction::UiClick { target_id } if target_id == "tool_setup.apply"
+                )
+        })
         .map(|(i, _)| i)
-        .ok_or("missing Mate ToolSetupApply step")?;
+        .ok_or("missing Mate ToolSetupApply / UiClick(tool_setup.apply) step")?;
     let motion_sim_idx = traj
         .steps
         .iter()
-        .position(|s| matches!(s.action, StudioAction::MotionSimulate { .. }))
-        .ok_or("missing MotionSimulate step")?;
+        .position(|s| {
+            matches!(s.action, StudioAction::MotionSimulate { .. })
+                || matches!(
+                    &s.action,
+                    StudioAction::UiClick { target_id } if target_id == "motion.run"
+                )
+        })
+        .ok_or("missing MotionSimulate / UiClick(motion.run) step")?;
     let motion_scrub_idx = traj
         .steps
         .iter()
@@ -1755,8 +1807,15 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
     let motion_reset_idx = traj
         .steps
         .iter()
-        .position(|s| matches!(s.action, StudioAction::MotionReset))
-        .ok_or("missing MotionReset step")?;
+        .position(|s| {
+            matches!(s.action, StudioAction::MotionReset)
+                || matches!(
+                    &s.action,
+                    StudioAction::UiClick { target_id }
+                        if target_id == "lower_panel.timeline.reset" || target_id == "motion.reset"
+                )
+        })
+        .ok_or("missing MotionReset / UiClick(timeline.reset) step")?;
     let explode_open_idx = traj
         .steps
         .iter()
@@ -1764,14 +1823,23 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
             matches!(
                 &s.action,
                 StudioAction::ToolInvoke { label } if label.eq_ignore_ascii_case("Explode")
+            ) || matches!(
+                &s.action,
+                StudioAction::UiClick { target_id } if target_id == "tool.explode"
             )
         })
-        .ok_or("missing ToolInvoke(Explode) step")?;
+        .ok_or("missing ToolInvoke(Explode) / UiClick(tool.explode) step")?;
     let explode_auto_idx = traj
         .steps
         .iter()
-        .position(|s| matches!(s.action, StudioAction::ExplodeAuto))
-        .ok_or("missing ExplodeAuto step")?;
+        .position(|s| {
+            matches!(s.action, StudioAction::ExplodeAuto)
+                || matches!(
+                    &s.action,
+                    StudioAction::UiClick { target_id } if target_id == "explode.auto"
+                )
+        })
+        .ok_or("missing ExplodeAuto / UiClick(explode.auto) step")?;
     let explode_half_idx = traj
         .steps
         .iter()
@@ -1793,12 +1861,15 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         })
         .ok_or("missing ExplodeSetFactor(1.0) step")?;
 
-    // Replay in-memory to verify solver motion steps, explode_steps, and witness_lines directly.
+    // Replay through mounted PersistentStudioRenderer to verify real UI controls, solver motion steps,
+    // explode_steps, and witness_lines directly.
     let mut sim_state = StudioState::blank();
+    let init_metrics = compute_layout(&sim_state, 1280, 720);
+    sim_state.set_viewport_size(init_metrics.viewport_rect[2], init_metrics.viewport_rect[3]);
+    let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 2.0)?;
     let mut motion_baseline_centroids: Vec<(BodyId, [f64; 3])> = Vec::new();
     for (idx, step) in traj.steps.iter().enumerate() {
-        sim_state
-            .dispatch_action(&step.action)
+        replay_action_via_renderer(&mut sim_renderer, &mut sim_state, &step.action)
             .map_err(|e| format!("step `{}` failed: {e}", step.title))?;
         if let Some(cam) = &step.camera {
             apply_trajectory_camera(&mut sim_state, cam)?;

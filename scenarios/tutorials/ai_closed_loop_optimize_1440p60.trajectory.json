@@ -2,7 +2,8 @@
   "schema_version": 1,
   "id": "ai_closed_loop_optimize_1440p60",
   "title": "AI Closed-Loop CAD-FEA Optimization 1440p60",
-  "description": "Sketch and extrude a 100 x 10 x 10 mm aluminum cantilever, run baseline linear static FEA, converge beam height for a 2.5 safety factor via Assistant optimization, approve the staged patch, re-check FEA, and inspect the engineering drawing.",
+  "description": "Sketch and extrude a 100 x 10 x 10 mm aluminum cantilever beam using live UI controls, run baseline linear static FEA, converge beam height for a 2.5 safety factor via Assistant optimization, approve the staged patch, re-check FEA, and inspect the engineering drawing.",
+  "doc_title": "cantilever-beam.calibr",
   "resolution": [
     2560,
     1440
@@ -10,6 +11,7 @@
   "ui_scale": 2.0,
   "motion_fps": 60,
   "pace_wpm": 130,
+  "tempo": 1.0,
   "theme": "light",
   "steps": [
     {
@@ -83,10 +85,10 @@
     {
       "chapter": "01 Model Cantilever Beam",
       "title": "Finish Cantilever Sketch",
-      "narration": "Finish the closed sketch profile and return to Part modeling.",
+      "narration": "Click Finish Sketch to complete the closed profile and return to Part modeling.",
       "action": {
-        "action": "sketch_finish",
-        "discard": false
+        "action": "ui_click",
+        "target_id": "tool.finish-sketch"
       },
       "target_semantic_id": "tool.finish-sketch",
       "duration_ms": 6000,
@@ -104,10 +106,10 @@
     {
       "chapter": "01 Model Cantilever Beam",
       "title": "Open Extrude Feature Builder",
-      "narration": "Open the Extrude feature builder to generate the cantilever solid.",
+      "narration": "Click Extrude in the Part toolbar to generate the cantilever solid.",
       "action": {
-        "action": "feature_builder_open",
-        "kind": "extrude"
+        "action": "ui_click",
+        "target_id": "tool.extrude"
       },
       "target_semantic_id": "tool.extrude",
       "duration_ms": 6000,
@@ -125,11 +127,12 @@
     {
       "chapter": "01 Model Cantilever Beam",
       "title": "Set Extrude Depth to 10 mm",
-      "narration": "Set the cantilever extrusion depth to ten millimeters.",
+      "narration": "Type 10 mm into the extrusion depth input.",
       "action": {
-        "action": "feature_builder_set_param",
-        "key": "primary",
-        "value": "10"
+        "action": "ui_type",
+        "target_id": "feature.primary",
+        "text": "10",
+        "submit": false
       },
       "target_semantic_id": "feature.primary",
       "duration_ms": 6500,
@@ -147,9 +150,10 @@
     {
       "chapter": "01 Model Cantilever Beam",
       "title": "Apply Extrude to Create Cantilever",
-      "narration": "Apply the extrude and orbit to expose the X-min support face.",
+      "narration": "Click Apply to build the cantilever solid and orbit to expose the X-min support face.",
       "action": {
-        "action": "feature_builder_apply"
+        "action": "ui_click",
+        "target_id": "feature.apply"
       },
       "target_semantic_id": "feature.apply",
       "camera": {
@@ -190,10 +194,10 @@
     {
       "chapter": "02 Baseline Structural FEA",
       "title": "Switch to Simulation Workbench",
-      "narration": "Open the Simulation workbench for linear static structural analysis.",
+      "narration": "Click Sim in the workspace rail for linear static structural analysis.",
       "action": {
-        "action": "workspace_set",
-        "workspace": "simulation"
+        "action": "ui_click",
+        "target_id": "rail.sim"
       },
       "target_semantic_id": "rail.sim",
       "duration_ms": 6500,
@@ -211,13 +215,14 @@
     {
       "chapter": "02 Baseline Structural FEA",
       "title": "Open Simulation Setup",
-      "narration": "Open the FEA setup inspector panel.",
+      "narration": "Click Study Settings in the simulation browser to open FEA setup.",
       "action": {
-        "action": "sim_open_setup"
+        "action": "ui_click",
+        "target_id": "sim.browser.study-settings"
       },
       "target_semantic_id": "sim.browser.study-settings",
       "duration_ms": 5500,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -251,15 +256,37 @@
     },
     {
       "chapter": "02 Baseline Structural FEA",
-      "title": "Select Tet4 Mesh Order",
-      "narration": "Select four-node linear tetrahedral elements.",
+      "title": "Open Global Mesh Settings",
+      "narration": "Select Global Mesh in the simulation browser to inspect element formulation.",
       "action": {
-        "action": "sim_set_element_order",
-        "order": "tet4"
+        "action": "ui_click",
+        "target_id": "sim.browser.global-mesh"
       },
-      "target_semantic_id": "sim.order.tet4",
+      "target_semantic_id": "sim.browser.global-mesh",
+      "duration_ms": 4500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "02 Baseline Structural FEA",
+      "title": "Select Tet4 Mesh Order",
+      "narration": "Select four-node linear tetrahedral elements from the Order dropdown.",
+      "action": {
+        "action": "ui_select_option",
+        "trigger_id": "sim.element_order",
+        "option_id": "sim.order.tet4"
+      },
+      "target_semantic_id": "sim.element_order",
       "duration_ms": 5500,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -400,7 +427,7 @@
         "fov_y": 40.0
       },
       "duration_ms": 7000,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -415,11 +442,12 @@
     {
       "chapter": "03 AI Closed-Loop Optimize",
       "title": "Open AI Design Assistant",
-      "narration": "Open the Assistant panel to launch closed-loop optimization.",
+      "narration": "Click Assistant in the top bar to launch closed-loop optimization.",
       "action": {
-        "action": "copilot_toggle"
+        "action": "ui_click",
+        "target_id": "topbar.assistant"
       },
-      "target_semantic_id": "assistant.toggle",
+      "target_semantic_id": "topbar.assistant",
       "duration_ms": 6000,
       "motion": true,
       "transition": {
@@ -457,9 +485,10 @@
     {
       "chapter": "03 AI Closed-Loop Optimize",
       "title": "Approve Staged Optimization Patch",
-      "narration": "Approve the staged optimization patch to update the parametric solid.",
+      "narration": "Click Approve on the review card to apply the optimized extrusion depth.",
       "action": {
-        "action": "assistant_approve_pending_patch"
+        "action": "ui_click",
+        "target_id": "assistant.review.approve"
       },
       "target_semantic_id": "assistant.review.approve",
       "duration_ms": 7000,
@@ -478,11 +507,12 @@
     {
       "chapter": "04 Re-Verify FEA & Drawing",
       "title": "Close Assistant Panel",
-      "narration": "Close the Assistant panel to inspect the updated cantilever.",
+      "narration": "Click Assistant in the top bar to close the panel and inspect the updated cantilever.",
       "action": {
-        "action": "copilot_toggle"
+        "action": "ui_click",
+        "target_id": "topbar.assistant"
       },
-      "target_semantic_id": "assistant.toggle",
+      "target_semantic_id": "topbar.assistant",
       "duration_ms": 5500,
       "motion": true,
       "transition": {
@@ -522,7 +552,7 @@
         "fov_y": 40.0
       },
       "duration_ms": 7500,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -537,10 +567,10 @@
     {
       "chapter": "04 Re-Verify FEA & Drawing",
       "title": "Project Four-View Engineering Drawing",
-      "narration": "Switch to the Drawing workbench for the updated four-view orthographic sheet.",
+      "narration": "Click Drawing in the workspace rail for the updated four-view orthographic sheet.",
       "action": {
-        "action": "workspace_set",
-        "workspace": "drawing"
+        "action": "ui_click",
+        "target_id": "rail.drawing"
       },
       "target_semantic_id": "rail.drawing",
       "duration_ms": 7500,

@@ -7,6 +7,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-16
+
+### Added
+
+- `calibr-studio-core` and `calibr-web` provide an interactive browser CAD sandbox with five parametric samples, ViewCube navigation, analytical section planes, FP64 linear static FEA contours, four-view ISO A3 drawings, and STEP or STL export.
+- `scripts/ci/build_web_wasm.sh` and the Pages workflow build and deploy the `calibr-web` WebAssembly bundle to GitHub Pages.
+- `calibr-assembly` exposes `HardwareDimensions` and `resolve_hardware_dimensions` for exact ISO and ASME fastener dimensions from the catalog tables.
+- The Insert Assembly Component inspector renders an isometric 3D preview, a dimensioned 2D orthographic drawing, specification badges, and inch length expression evaluation for all fastener families.
+- Motion setup adds per-body ground-pin toggles, auto-grounds base bodies, aligns rigid-body joints with assembly transforms, and preserves world-space joint anchors when changing parent or child bodies.
+- `calibr-axp` adds `UiClick`, `UiType`, `UiSelectOption`, `UiKeyPress`, `MotionSetBodyFixed`, `ToolSetupSetParam`, and `ToolSetupApply` actions alongside `min_fos_lt`, `min_fos_ge`, `explode_factor`, `tempo`, and `doc_title` trajectory controls.
+- Trajectory compilation supports `--tempo` playback scaling, strict interactive validation, 3D viewport mate picking, live UI replay, and animated exploded views and motion playback across the new optimization and assembly tutorials.
+
+### Changed
+
+- Concentric assembly mates probe host bore endpoints to seat coaxial fasteners flush, and exploded views separate horizontal sleeves and fasteners along world X while vertical bolts lift along Z.
+- The Motion workspace renames Run MBD to Run Motion, compacts the Motion panel and timeline controls, and closes the docked timeline when leaving Motion without an active job.
+- Browser lists and virtual trees remove duplicate standard codes and suffixes and tighten row spacing.
+
+### Fixed
+
+- `calibr-sim` guards mesher timing and trace environment reads for `wasm32` targets so volume meshing runs in browser builds.
+- Simulation meshing, live FEA, parametric design studies, and Assistant optimization share unified target edge sizing while `calibr-study` computes peak von Mises stress from nodal tensors.
+- FEA scalar colorbars compare safety factors against `fos_threshold`, geometry edits and empty-document undo or redo clear stale legends, and headless simulation meshing runs synchronously.
+- Assistant review cards pin above the chat composer, hide duplicate safety-factor rows, format arrows consistently, restrict the Back to properties button on narrow drawers, and fall back to `sketch_json` in document diffs.
+- Document tabs preserve width when clipping long titles, focused unit inputs keep active user edits across re-renders, viewport toasts hide while the Assistant drawer is open, and model snapshots retain inserted assembly components.
+- Assembly mate resolution breaks face alignment ties toward the target direction and applies distance mate flips directly.
+
 ## [0.15.0] - 2026-12-15
 
 ### Added
@@ -339,7 +366,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - First release: parametric modeling, sketching, assemblies, 2D drawings, STEP and mesh import and export, and simulation.
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/ml-rust/calibr/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/ml-rust/calibr/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ml-rust/calibr/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ml-rust/calibr/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ml-rust/calibr/compare/v0.11.0...v0.12.0

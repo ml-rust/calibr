@@ -246,6 +246,12 @@ impl PersistentStudioRenderer {
         (self.phys_width, self.phys_height)
     }
 
+    /// Logical window dimensions `(width, height)` and HiDPI UI `scale`.
+    #[must_use]
+    pub const fn logical_dimensions_and_scale(&self) -> (u32, u32, f32) {
+        (self.logical_width, self.logical_height, self.scale)
+    }
+
     /// Returns the laid-out physical framebuffer bounding rect `[x, y, width, height]`
     /// for `semantic_id` from the settled Blitz DOM, or `None` if absent or zero-sized.
     #[must_use]
@@ -317,6 +323,30 @@ impl PersistentStudioRenderer {
         }
     }
 
+    /// Pushes `state` into the mounted `StudioRoot` signal and `ViewportLiveSlice`,
+    /// polling and settling layout so event handlers observe up-to-date camera/selection state.
+    pub fn sync_mounted_from_state(&mut self, state: &StudioState) {
+        let metrics = compute_layout(state, self.logical_width, self.logical_height);
+        let mut next_state = prepare_render_state(state, metrics.viewport_rect);
+        let vp_logical = self
+            .element_rect_logical("viewport.surface")
+            .map(|[_, _, w, h]| (w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+            .unwrap_or((metrics.viewport_rect[2], metrics.viewport_rect[3]));
+        next_state.set_viewport_size(vp_logical.0, vp_logical.1);
+        if let Ok(mut guard) = self.bridge.lock() {
+            guard.last_size = vp_logical;
+        }
+        sync_bridge(&self.bridge, &next_state);
+        *self.mounted.pending_state.borrow_mut() = Some(next_state);
+        if let Some(waker) = self.mounted.waker.borrow().as_ref() {
+            waker.wake_by_ref();
+        }
+        self.poll_and_settle();
+        self.sync_open_popover_layout(state, metrics.viewport_rect);
+        self.last_dom_digest = None;
+        self.last_base_digest = None;
+    }
+
     /// Clicks the visible DOM element `target_id` through Blitz pointer events, settles layout,
     /// and syncs DOM-driven state back into `state`.
     ///
@@ -336,6 +366,39 @@ impl PersistentStudioRenderer {
         self.poll_and_settle();
         let _ = self.sync_state_from_mounted(state);
         Ok([cx * self.scale, cy * self.scale])
+    }
+
+    /// Dispatches real pointer events at logical window coordinates `(lx, ly)`, settles layout,
+    /// and syncs DOM-driven state back into `state`.
+    ///
+    /// Returns the clicked position in physical framebuffer pixels `[x, y]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `(lx, ly)` is non-finite or outside window bounds.
+    pub fn ui_click_at_logical(
+        &mut self,
+        lx: f32,
+        ly: f32,
+        state: &mut StudioState,
+    ) -> Result<[f32; 2], String> {
+        if !lx.is_finite()
+            || !ly.is_finite()
+            || lx < 0.0
+            || ly < 0.0
+            || lx > self.logical_width as f32
+            || ly > self.logical_height as f32
+        {
+            return Err(format!(
+                "click coordinate ({lx:.1}, {ly:.1}) is outside window {}x{}",
+                self.logical_width, self.logical_height
+            ));
+        }
+        self.sync_mounted_from_state(state);
+        self.dispatch_click_at_logical(lx, ly);
+        self.poll_and_settle();
+        let _ = self.sync_state_from_mounted(state);
+        Ok([lx * self.scale, ly * self.scale])
     }
 
     /// Clicks to focus the visible text input `target_id`, selects all and clears existing text,

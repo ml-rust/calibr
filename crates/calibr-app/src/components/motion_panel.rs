@@ -6,10 +6,12 @@ use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::components::root::{LOWER_PANEL_TAB_TIMELINE, LowerPanelOpenSignal};
+use crate::components::root::{
+    LOWER_PANEL_TAB_TIMELINE, LowerPanelOpenSignal, active_background_job_key,
+};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::motion::{MotionJointKind, MotionWorkbenchState};
-use crate::state::StudioState;
+use crate::state::{StudioState, clean_body_display_label};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 fn flat_section_head(title: &str) -> Element {
@@ -43,7 +45,7 @@ pub fn MotionPanel() -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let lower_panel = try_consume_context::<LowerPanelOpenSignal>();
 
-    let (motion, body_list) = {
+    let (motion, body_list, active_job_key) = {
         let app = state.read();
         let bodies: Vec<(u64, String)> = app
             .scene
@@ -51,7 +53,7 @@ pub fn MotionPanel() -> Element {
             .iter()
             .map(|(bid, b)| (bid.0, b.name.clone()))
             .collect();
-        (app.motion.clone(), bodies)
+        (app.motion.clone(), bodies, active_background_job_key(&app))
     };
 
     rsx! {
@@ -59,11 +61,18 @@ pub fn MotionPanel() -> Element {
             {joints_and_drivers_card(state, &motion, &body_list)}
             {fixed_bodies_card(state, bridge, &motion, &body_list)}
             {solver_setup_card(state, &motion)}
-            {playback_timeline_card(state, bridge, lower_panel, &motion)}
+            {playback_timeline_card(state, bridge, lower_panel, active_job_key, &motion)}
 
             if let Some(ref status) = motion.status {
-                div { class: "inspector-flat-section",
-                    div { class: "field-label mono", "{status}" }
+                div {
+                    id: "motion.status",
+                    class: "inspector-flat-section",
+                    div {
+                        class: "field-label mono",
+                        style: "font-size: 1.1rem; line-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                        title: "{status}",
+                        "{status}"
+                    }
                 }
             }
             if let Some(ref err) = motion.error {
@@ -95,15 +104,17 @@ fn joints_and_drivers_card(
     let mut parent_options =
         vec![SelectOption::new("ground", "Ground").with_semantic_id("motion.joint_parent.ground")];
     for (id, name) in body_list {
+        let display_name = clean_body_display_label(name);
         parent_options.push(
-            SelectOption::new(id.to_string(), format!("{name} (#{id})"))
+            SelectOption::new(id.to_string(), format!("{display_name} (#{id})"))
                 .with_semantic_id(format!("motion.joint_parent.{id}")),
         );
     }
     let child_options: Vec<SelectOption> = body_list
         .iter()
         .map(|(id, name)| {
-            SelectOption::new(id.to_string(), format!("{name} (#{id})"))
+            let display_name = clean_body_display_label(name);
+            SelectOption::new(id.to_string(), format!("{display_name} (#{id})"))
                 .with_semantic_id(format!("motion.joint_child.{id}"))
         })
         .collect();
@@ -392,29 +403,48 @@ fn fixed_bodies_card(
                 div { class: "field-label", "No rigid bodies available." }
             } else {
                 div { class: "motion-fixed-grid",
-                    for (bid, name) in body_list {
-                        {
-                            let id = *bid;
-                            let is_fixed = motion.fixed_bodies.contains(&BodyId(id));
-                            let check_id = format!("motion.fixed.{id}");
-                            rsx! {
-                                button {
-                                    key: "motion-fixed-{id}",
-                                    id: "{check_id}",
-                                    class: "checkbox-row",
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        let _ = app.dispatch_human_action(&StudioAction::MotionSetBodyFixed {
-                                            body_id: id,
-                                            fixed: !is_fixed,
-                                        });
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    span {
-                                        class: if is_fixed { "checkbox-box checked" } else { "checkbox-box" },
-                                        if is_fixed { "✓" }
+                    {
+                        let mut name_counts = std::collections::BTreeMap::<&str, usize>::new();
+                        for (_, name) in body_list {
+                            *name_counts
+                                .entry(clean_body_display_label(name))
+                                .or_insert(0) += 1;
+                        }
+                        rsx! {
+                            for (bid, name) in body_list {
+                                {
+                                    let id = *bid;
+                                    let display_name = clean_body_display_label(name);
+                                    let duplicate = name_counts.get(display_name).copied().unwrap_or(0) > 1;
+                                    let row_label = if duplicate {
+                                        format!("{display_name} (#{id})")
+                                    } else {
+                                        display_name.to_owned()
+                                    };
+                                    let row_title = format!("{display_name} (#{id})");
+                                    let is_fixed = motion.fixed_bodies.contains(&BodyId(id));
+                                    let check_id = format!("motion.fixed.{id}");
+                                    rsx! {
+                                        button {
+                                            key: "motion-fixed-{id}",
+                                            id: "{check_id}",
+                                            class: "checkbox-row",
+                                            title: "{row_title}",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                let _ = app.dispatch_human_action(&StudioAction::MotionSetBodyFixed {
+                                                    body_id: id,
+                                                    fixed: !is_fixed,
+                                                });
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            span {
+                                                class: if is_fixed { "checkbox-box checked" } else { "checkbox-box" },
+                                                if is_fixed { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "{row_label}" }
+                                        }
                                     }
-                                    span { class: "checkbox-label", "{name} (#{id})" }
                                 }
                             }
                         }
@@ -490,7 +520,11 @@ fn solver_setup_card(mut state: Signal<StudioState>, motion: &MotionWorkbenchSta
     }
 }
 
-fn playback_timeline_header(lower_panel: Option<LowerPanelOpenSignal>) -> Element {
+fn playback_timeline_header(
+    lower_panel: Option<LowerPanelOpenSignal>,
+    active_job_key: Option<u64>,
+    timeline_docked: bool,
+) -> Element {
     rsx! {
         div {
             style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; margin-bottom: 2px;",
@@ -506,13 +540,22 @@ fn playback_timeline_header(lower_panel: Option<LowerPanelOpenSignal>) -> Elemen
             button {
                 id: "motion.open_timeline",
                 class: "secondary-btn",
-                title: "Dock playback timeline in Lower Panel",
+                title: if timeline_docked {
+                    "Hide playback timeline in Lower Panel"
+                } else {
+                    "Dock playback timeline in Lower Panel"
+                },
                 onclick: move |_| {
                     if let Some(mut lp) = lower_panel {
-                        lp.open_tab(LOWER_PANEL_TAB_TIMELINE);
+                        if timeline_docked {
+                            lp.open.set(false);
+                            lp.dismissed_job.set(active_job_key);
+                        } else {
+                            lp.open_tab(LOWER_PANEL_TAB_TIMELINE);
+                        }
                     }
                 },
-                "Open Timeline"
+                if timeline_docked { "Hide Timeline" } else { "Open Timeline" }
             }
         }
     }
@@ -522,13 +565,17 @@ fn playback_timeline_card(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
     lower_panel: Option<LowerPanelOpenSignal>,
+    active_job_key: Option<u64>,
     motion: &MotionWorkbenchState,
 ) -> Element {
+    let timeline_docked = lower_panel.is_some_and(|lp| {
+        lp.is_visible(active_job_key) && *lp.tab.read() == LOWER_PANEL_TAB_TIMELINE
+    });
     let Some(ref res) = motion.result else {
         return rsx! {
             div { class: "inspector-flat-section",
-                {playback_timeline_header(lower_panel)}
-                div { class: "field-label", "Run Simulate MBD to record trajectory." }
+                {playback_timeline_header(lower_panel, active_job_key, timeline_docked)}
+                div { class: "field-label", "Click Run Motion to record trajectory." }
             }
         };
     };
@@ -539,54 +586,56 @@ fn playback_timeline_card(
 
     rsx! {
         div { class: "inspector-flat-section",
-            {playback_timeline_header(lower_panel)}
-            NumericSlider {
-                id: "motion.timeline".to_owned(),
-                label: "Step".to_owned(),
-                value: cur_step as f64,
-                min: 0.0,
-                max: max_step.max(1) as f64,
-                step: 1.0,
-                unit: "",
-                disabled: max_step == 0,
-                on_preview: move |v: f64| {
-                    if v.is_finite() {
-                        let mut app = state.write();
-                        app.motion.playing = false;
-                        let _ = app.scrub_motion_step(v.round().max(0.0) as usize);
-                        sync_bridge(&bridge.read(), &app);
-                    }
-                },
-                on_commit: move |v: f64| {
-                    if v.is_finite() {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::MotionScrub {
-                            step: v.round().max(0.0) as usize,
-                        });
-                        sync_bridge(&bridge.read(), &app);
-                    }
-                },
-            }
-            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
-                button {
-                    id: "motion.reset",
-                    class: "secondary-btn",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::MotionReset);
-                        sync_bridge(&bridge.read(), &app);
+            {playback_timeline_header(lower_panel, active_job_key, timeline_docked)}
+            if !timeline_docked {
+                NumericSlider {
+                    id: "motion.timeline".to_owned(),
+                    label: "Step".to_owned(),
+                    value: cur_step as f64,
+                    min: 0.0,
+                    max: max_step.max(1) as f64,
+                    step: 1.0,
+                    unit: "",
+                    disabled: max_step == 0,
+                    on_preview: move |v: f64| {
+                        if v.is_finite() {
+                            let mut app = state.write();
+                            app.motion.playing = false;
+                            let _ = app.scrub_motion_step(v.round().max(0.0) as usize);
+                            sync_bridge(&bridge.read(), &app);
+                        }
                     },
-                    "Reset"
+                    on_commit: move |v: f64| {
+                        if v.is_finite() {
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(&StudioAction::MotionScrub {
+                                step: v.round().max(0.0) as usize,
+                            });
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    },
                 }
-                button {
-                    id: "motion.play",
-                    class: "primary-btn",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::MotionTogglePlay);
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    if motion.playing { "Pause" } else { "Play" }
+                div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 4px;",
+                    button {
+                        id: "motion.reset",
+                        class: "secondary-btn",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(&StudioAction::MotionReset);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Reset"
+                    }
+                    button {
+                        id: "motion.play",
+                        class: "primary-btn",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(&StudioAction::MotionTogglePlay);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        if motion.playing { "Pause" } else { "Play" }
+                    }
                 }
             }
             if let Some(step_frame) = frame {

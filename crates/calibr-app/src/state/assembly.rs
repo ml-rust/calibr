@@ -118,6 +118,46 @@ pub(crate) fn is_identity_se3(pose: Se3) -> bool {
         && pose.rot[2][1].abs() <= 1e-9
 }
 
+/// Strips a redundant trailing ` (<std>)` code when `name` already begins with that
+/// whitespace-stripped standard designation (e.g. `ISO4762-M10-25 (ISO 4762)` -> `ISO4762-M10-25`).
+#[must_use]
+pub(crate) fn clean_body_display_label(name: &str) -> &str {
+    if let Some((prefix, std_tag)) = name.rsplit_once(" (")
+        && let Some(std_inner) = std_tag.strip_suffix(')')
+    {
+        let mut pi = prefix.bytes().filter(|b| !b.is_ascii_whitespace());
+        let mut si = std_inner.bytes().filter(|b| !b.is_ascii_whitespace());
+        let has_std_chars = !std_inner.trim().is_empty();
+        let matches_prefix = loop {
+            match (si.next(), pi.next()) {
+                (None, _) => break has_std_chars,
+                (Some(sb), Some(pb)) if sb.eq_ignore_ascii_case(&pb) => continue,
+                _ => break false,
+            }
+        };
+        if matches_prefix {
+            return prefix;
+        }
+    }
+    name
+}
+
+fn format_hardware_display_label(part_number: &str, standard_code: &str) -> String {
+    let std_compact: String = standard_code
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if !std_compact.is_empty()
+        && part_number
+            .to_ascii_uppercase()
+            .starts_with(&std_compact.to_ascii_uppercase())
+    {
+        part_number.to_owned()
+    } else {
+        format!("{part_number} ({standard_code})")
+    }
+}
+
 impl StudioState {
     // -------------------------------------------------------------------------
     // Assembly Workspace Actions (Insert, Mate, BOM, Interference, Explode)
@@ -150,7 +190,7 @@ impl StudioState {
             &mut hist,
         )?;
 
-        let label = format!("{} ({})", spec.part_number, spec.standard_code);
+        let label = format_hardware_display_label(&spec.part_number, &spec.standard_code);
         let local_bbox = solid
             .bounding_box()
             .unwrap_or(([-5.0, -5.0, -20.0], [5.0, 5.0, 8.0]));

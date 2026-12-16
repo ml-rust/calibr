@@ -5914,6 +5914,8 @@
   height: 28px;
   min-height: 28px;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding-right: 6px;
   border: none;
   border-radius: var(--radius-xs);
@@ -6176,25 +6178,46 @@
 }
 
 .motion-inspector-stack .inspector-flat-section {
-  padding: 7px 14px;
-  gap: 4px;
+  padding: 4px 12px;
+  gap: 1.5px;
 }
 
 .motion-inspector-stack .inspector-flat-section-head {
-  margin-bottom: 2px;
-  min-height: 18px;
-  line-height: 18px;
+  margin-bottom: 1px;
+  min-height: 14px;
+  line-height: 14px;
+  font-size: 1.15rem;
 }
 
 .motion-inspector-stack .inspector-flat-row {
-  min-height: 24px;
+  min-height: 18px;
+}
+
+.motion-inspector-stack .secondary-btn,
+.motion-inspector-stack .primary-btn {
+  height: 1.9rem;
+  padding: 0 7px;
+  font-size: 1.1rem;
+}
+
+.motion-inspector-stack .popover-select-trigger.compact {
+  height: 1.8rem;
+}
+
+.motion-inspector-stack .unit-expr-wrap {
+  height: 1.8rem;
+}
+
+.motion-inspector-stack .readout-row {
+  min-height: 14px;
+  padding: 0 2px;
 }
 
 .motion-fixed-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px 8px;
-  padding: 1px 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 0;
 }
 
 .motion-fixed-grid .checkbox-row {
@@ -6202,7 +6225,8 @@
   width: 100%;
   min-width: 0;
   overflow: hidden;
-  min-height: 2.0rem;
+  min-height: 1.55rem;
+  padding: 0 2px;
 }
 
 .motion-fixed-grid .checkbox-label {
@@ -6886,6 +6910,16 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.segmented-control.lower-panel-tabs {
+  width: auto;
+  flex-shrink: 0;
+}
+
+.lower-panel-tabs .seg-btn {
+  flex: 0 0 auto;
+  padding: 2px 10px;
 }
 
 .lower-panel-title {

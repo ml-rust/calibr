@@ -367,7 +367,7 @@ pub(super) fn render_assembly_sections(
                     for comp in comps_match {
                         {
                             let bid = comp.body_id;
-                            let comp_name = comp.name.clone();
+                            let comp_name = crate::state::clean_body_display_label(&comp.name).to_owned();
                             let row_id = format!("assembly.component.{bid}");
                             let is_sel = snap.selected_bodies.contains(&BodyId(bid));
                             let icon = if comp.is_fastener { CadIcon::Bolt } else { CadIcon::Part };
@@ -393,7 +393,7 @@ pub(super) fn render_assembly_sections(
                                     span { class: "browser-row-icon",
                                         CadIconSvg { icon, size: 15 }
                                     }
-                                    span { class: "browser-row-label", "{comp.name}" }
+                                    span { class: "browser-row-label", "{comp_name}" }
                                 }
                             }
                         }

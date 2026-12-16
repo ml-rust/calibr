@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "assembly_motion_explode_1440p60",
   "title": "Multi-Body Assembly, Rigid-Body Motion & Exploded View 1440p60",
-  "description": "Open the mounting bracket assembly from the Start Hub, configure and insert an ISO 4762 M10 fastener via real UI controls, solve a distance mate and interference check, pin fasteners and build a slider actuator in the Motion UI with the Lower Panel timeline docked, and animate an exploded view.",
+  "description": "Open the mounting bracket assembly from the Start Hub, configure and insert an ISO 4762 M10 fastener via real UI controls, pick 3D bodies in the viewport to solve a coaxial concentric mate with zero interference, drive coupled slider motion in the Motion UI with the Lower Panel timeline docked, and animate an exploded view.",
   "resolution": [
     2560,
     1440
@@ -248,12 +248,12 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Select Bracket as Entity A",
-      "narration": "Click Entity A and pick the mounting face on Machined Bracket in the 3D viewport.",
+      "title": "Select Bearing Clamp as Entity A",
+      "narration": "Click Entity A and pick Bearing Clamp directly in the 3D viewport.",
       "action": {
         "action": "tool_setup_set_param",
         "param": "part_a",
-        "value": "1"
+        "value": "Bearing Clamp"
       },
       "target_semantic_id": "tool_setup.collector.mate_a",
       "duration_ms": 9000,
@@ -270,12 +270,12 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Select Fastener as Entity B",
-      "narration": "Click Entity B and pick the head face on ISO4762-M10-25 in the 3D viewport.",
+      "title": "Select ISO 4762 M10 Fastener as Entity B",
+      "narration": "Click Entity B and pick ISO4762-M10-25 in the 3D viewport.",
       "action": {
         "action": "tool_setup_set_param",
         "param": "part_b",
-        "value": "5"
+        "value": "ISO4762-M10-25"
       },
       "target_semantic_id": "tool_setup.collector.mate_b",
       "duration_ms": 9000,
@@ -292,15 +292,15 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Choose Distance Mate Type",
-      "narration": "Choose Distance from the Mate Type dropdown to position the fastener outboard.",
+      "title": "Choose Concentric Mate Type",
+      "narration": "Choose Concentric from the Mate Type dropdown.",
       "action": {
         "action": "ui_select_option",
         "trigger_id": "tool_setup.mate_kind",
-        "option_id": "tool_setup.mate_kind.distance"
+        "option_id": "tool_setup.mate_kind.concentric"
       },
       "target_semantic_id": "tool_setup.mate_kind",
-      "duration_ms": 5000,
+      "duration_ms": 6000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -314,37 +314,14 @@
     },
     {
       "chapter": "01 Multi-Body Assembly",
-      "title": "Set Distance Offset to 25 mm",
-      "narration": "Type 25 mm for the axial standoff offset distance.",
-      "action": {
-        "action": "ui_type",
-        "target_id": "tool_setup.primary",
-        "text": "25",
-        "submit": false
-      },
-      "target_semantic_id": "tool_setup.primary",
-      "duration_ms": 5000,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "assembly",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "01 Multi-Body Assembly",
-      "title": "Apply Distance Assembly Mate",
-      "narration": "Click Apply to solve the distance mate and position the M10 fastener outboard.",
+      "title": "Apply Concentric Assembly Mate",
+      "narration": "Click Apply to seat the M10 fastener coaxially inside Bearing Clamp.",
       "action": {
         "action": "ui_click",
         "target_id": "tool_setup.apply"
       },
       "target_semantic_id": "tool_setup.apply",
-      "duration_ms": 6000,
+      "duration_ms": 7500,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -422,34 +399,13 @@
     {
       "chapter": "02 Rigid-Body Motion",
       "title": "Ground M6 Bolt B",
-      "narration": "Check M6 Bolt B to pin it fixed to inertial ground.",
+      "narration": "Check M6 Bolt B to pin it fixed to ground.",
       "action": {
         "action": "ui_click",
         "target_id": "motion.fixed.4"
       },
       "target_semantic_id": "motion.fixed.4",
-      "duration_ms": 4000,
-      "motion": true,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "motion",
-        "body_count": 5
-      }
-    },
-    {
-      "chapter": "02 Rigid-Body Motion",
-      "title": "Ground ISO 4762 M10 Fastener",
-      "narration": "Check the inserted M10 fastener to pin it fixed to ground.",
-      "action": {
-        "action": "ui_click",
-        "target_id": "motion.fixed.5"
-      },
-      "target_semantic_id": "motion.fixed.5",
-      "duration_ms": 4000,
+      "duration_ms": 6600,
       "motion": true,
       "transition": {
         "glide_ms": 450,

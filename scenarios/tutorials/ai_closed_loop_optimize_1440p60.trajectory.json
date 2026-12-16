@@ -403,7 +403,7 @@
     {
       "chapter": "02 Baseline Structural FEA",
       "title": "Apply 2000 N Tip Load",
-      "narration": "Pick the X-max tip face and apply a 2000 N downward load.",
+      "narration": "Orbit to the X-max tip face and apply a 2000 N downward load.",
       "action": {
         "action": "sim_set_load",
         "face_set": "X-max",
@@ -416,12 +416,12 @@
       "target_semantic_id": "sim.load_set",
       "camera": {
         "eye": [
-          115.0,
-          -145.0,
-          80.0
+          185.0,
+          -75.0,
+          55.0
         ],
         "target": [
-          50.0,
+          55.0,
           5.0,
           5.0
         ],

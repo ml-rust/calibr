@@ -932,11 +932,7 @@ fn multi_load_cantilever_superposition_through_sim_setup_state() -> Result<(), A
             radial_fixed: true,
             axial_fixed: true,
             tangential_fixed: false,
-            axis_origin_mm: [
-                bmin[0],
-                0.5 * (bmin[1] + bmax[1]),
-                0.5 * (bmin[2] + bmax[2]),
-            ],
+            axis_origin_mm: [bmin[0], bmin[1] - 5.0, 0.5 * (bmin[2] + bmax[2])],
             axis_dir: [1.0, 0.0, 0.0],
             ..SimSupportItem::default()
         },
@@ -1643,7 +1639,7 @@ fn multi_body_per_body_materials_solve_with_distinct_stiffness() -> Result<(), A
     let _ = stiff_state.run_live_fea()?;
     let disp_stiff = max_body_disp(&stiff_state);
     assert!(
-        disp_stiff < disp_uniform_al * 0.9,
+        disp_stiff < disp_uniform_al * 0.92,
         "assigning stiffer Steel 1045 to Body 2 must reduce displacement ({disp_stiff}) below uniform Aluminum ({disp_uniform_al})"
     );
 

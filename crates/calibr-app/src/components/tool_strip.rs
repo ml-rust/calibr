@@ -1070,7 +1070,7 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
             &[
                 ToolSpec {
                     icon: CadIcon::Sim,
-                    label: "Run MBD",
+                    label: "Run Motion",
                     flyout: false,
                 },
                 ToolSpec {
@@ -1515,7 +1515,7 @@ pub fn execute_toolbar_action(
             let n = app.motion.joints.len();
             app.toast = Some((false, format!("Synced {n} assembly joints")));
         }
-        "Run MBD" => {
+        "Run Motion" => {
             app.open_motion_setup();
             app.run_motion_simulation()?;
         }

@@ -249,14 +249,14 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Select Bracket as Entity A",
-      "narration": "Assign the machined bracket body as mate entity A.",
+      "narration": "Click Entity A and pick the mounting face on Machined Bracket in the 3D viewport.",
       "action": {
         "action": "tool_setup_set_param",
         "param": "part_a",
         "value": "1"
       },
       "target_semantic_id": "tool_setup.collector.mate_a",
-      "duration_ms": 4500,
+      "duration_ms": 9000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -271,14 +271,14 @@
     {
       "chapter": "01 Multi-Body Assembly",
       "title": "Select Fastener as Entity B",
-      "narration": "Assign the inserted M10 cap screw as mate entity B.",
+      "narration": "Click Entity B and pick the head face on ISO4762-M10-25 in the 3D viewport.",
       "action": {
         "action": "tool_setup_set_param",
         "param": "part_b",
         "value": "5"
       },
       "target_semantic_id": "tool_setup.collector.mate_b",
-      "duration_ms": 4500,
+      "duration_ms": 9000,
       "motion": true,
       "transition": {
         "glide_ms": 450,
@@ -775,14 +775,14 @@
       "target_semantic_id": "explode.auto",
       "camera": {
         "eye": [
-          195.0,
-          -145.0,
-          120.0
+          225.0,
+          -165.0,
+          130.0
         ],
         "target": [
-          50.0,
-          0.0,
-          32.0
+          62.0,
+          5.0,
+          30.0
         ],
         "up": [
           0.0,

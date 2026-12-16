@@ -16,7 +16,7 @@ use super::sim_sections::{
     sim_simp_section, sim_study_results_cards, sim_thermal_section,
 };
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::root::{HeadlessSyncCompute, LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
     SimBrowserSelection, SimCollectorTarget, SimLoadDirection, SimLoadItem, SimLoadKind,
@@ -143,6 +143,7 @@ pub(super) fn render_sim_setup_inspector(
     active_sim_collector: Option<SimCollectorTarget>,
     sim_body_rows: Vec<(u64, String)>,
 ) -> Element {
+    let headless_sync = try_consume_context::<HeadlessSyncCompute>().is_some_and(|h| h.0);
     if sim_setup.selected_node == SimBrowserSelection::Results
         || sim_setup.active_tab == SimSetupTab::Results
     {
@@ -190,11 +191,16 @@ pub(super) fn render_sim_setup_inspector(
             idx,
         ),
         SimBrowserSelection::GlobalMesh => {
-            render_global_mesh_inspector(state, bridge, mounted_nodes, &sim_setup)
+            render_global_mesh_inspector(state, bridge, mounted_nodes, &sim_setup, headless_sync)
         }
-        SimBrowserSelection::MeshControl(idx) => {
-            render_mesh_control_inspector(state, bridge, mounted_nodes, &sim_setup, idx)
-        }
+        SimBrowserSelection::MeshControl(idx) => render_mesh_control_inspector(
+            state,
+            bridge,
+            mounted_nodes,
+            &sim_setup,
+            idx,
+            headless_sync,
+        ),
         SimBrowserSelection::Material(idx) => {
             render_material_inspector(state, mounted_nodes, &sim_setup, &sim_body_rows, idx)
         }
@@ -1551,6 +1557,7 @@ fn render_global_mesh_inspector(
     bridge: CopyValue<SharedViewportBridge>,
     mounted_nodes: LiveMountedNodes,
     sim_setup: &SimSetupState,
+    headless_sync: bool,
 ) -> Element {
     let order_selected = match sim_setup.element_order {
         ElementOrder::Tet4 => "tet4",
@@ -1638,7 +1645,7 @@ fn render_global_mesh_inspector(
                 onmounted: move |evt| {
                     register_mounted_node(mounted_nodes, state, "sim.mesh.generate", evt.data());
                 },
-                onclick: move |_| dispatch_sim_mesh(state, bridge),
+                onclick: move |_| dispatch_sim_mesh(state, bridge, headless_sync),
                 if sim_setup.is_solving { "Meshing..." } else { "Generate Mesh" }
             }
         }
@@ -1651,6 +1658,7 @@ fn render_mesh_control_inspector(
     mounted_nodes: LiveMountedNodes,
     sim_setup: &SimSetupState,
     idx: usize,
+    headless_sync: bool,
 ) -> Element {
     let Some(mc) = sim_setup.mesh_controls.get(idx) else {
         return rsx! {
@@ -1754,7 +1762,7 @@ fn render_mesh_control_inspector(
                 onmounted: move |evt| {
                     register_mounted_node(mounted_nodes, state, "sim.mesh.generate", evt.data());
                 },
-                onclick: move |_| dispatch_sim_mesh(state, bridge),
+                onclick: move |_| dispatch_sim_mesh(state, bridge, headless_sync),
                 if sim_setup.is_solving { "Meshing..." } else { "Generate Mesh" }
             }
         }
@@ -2130,6 +2138,7 @@ fn render_results_inspector(
                 }
             }
             UnitExprInput {
+                id: Some("sim.fos_limit".to_owned()),
                 label: "FOS Limit".to_owned(),
                 value: format!("{:.1}", sim_setup.fos_threshold),
                 unit: "ratio".to_owned(),
@@ -2363,7 +2372,18 @@ fn format_compact_vec3(v: [f64; 3]) -> String {
 pub(super) fn dispatch_sim_mesh(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
+    headless_sync: bool,
 ) {
+    if headless_sync {
+        let mut app = state.write();
+        if !app.sim_setup.is_solving {
+            if let Err(err) = app.dispatch_human_action(&StudioAction::SimGenerateMesh) {
+                app.toast = Some((true, format!("{err}")));
+            }
+            sync_bridge(&bridge.read(), &app);
+        }
+        return;
+    }
     let (input, stamp) = {
         let mut app = state.write();
         if app.sim_setup.is_solving {
@@ -2422,6 +2442,7 @@ pub(super) fn dispatch_sim_mesh(
 pub(super) fn dispatch_sim_mesh(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
+    _headless_sync: bool,
 ) {
     let mut app = state.write();
     if let Err(err) = app.dispatch_human_action(&StudioAction::SimGenerateMesh) {

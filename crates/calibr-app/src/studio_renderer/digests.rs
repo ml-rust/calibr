@@ -213,6 +213,13 @@ pub(super) fn state_render_digests(
         u8::from(sim.load_glyphs_visible),
         u8::from(sim.is_solving),
     ]);
+    if let Some(ref mesh) = sim.last_fea_mesh {
+        dom_h.update(&[1]);
+        dom_h.update(&(mesh.nodes.len() as u64).to_le_bytes());
+        dom_h.update(&(mesh.elements.len() as u64).to_le_bytes());
+    } else {
+        dom_h.update(&[0]);
+    }
     dom_h.update(&(sim.active_support_idx as u64).to_le_bytes());
     dom_h.update(&(sim.active_load_idx as u64).to_le_bytes());
     hash_str(&mut dom_h, &sim.browser_filter);

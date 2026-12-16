@@ -73,7 +73,7 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
         .as_ref()
         .cloned()
         .unwrap_or_else(|| props.value.clone());
-    let input_key = format!("{id_prefix}-{input_sync_val}");
+    let _input_key = format!("{id_prefix}-{input_sync_val}");
     let val_on_focus = props.value.clone();
     let state_focused = props
         .id
@@ -99,7 +99,7 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
             span { class: "field-label", "{props.label}" }
             div { class: "{wrap_cls}",
                 input {
-                    key: "{input_key}",
+                    key: "{_input_key}",
                     id: props.id.clone(),
                     class: "field-input",
                     r#type: "text",

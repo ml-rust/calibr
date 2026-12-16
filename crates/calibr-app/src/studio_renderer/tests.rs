@@ -2635,3 +2635,132 @@ fn ui_select_popover_option_opens_portal_selects_option_and_escape_dismisses() -
     let _ = renderer.render_frame(&state, false, None)?;
     Ok(())
 }
+
+#[test]
+fn ui_motion_panel_and_lower_panel_tabs_fit_without_clipping_at_1440p()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::blank();
+    state
+        .open_sample("mounting-bracket")
+        .map_err(|e| e.to_string())?;
+    let shcs_bid = state
+        .insert_hardware_fastener("ISO 4762 SHCS", "M10", 25.0)
+        .map_err(|e| e.to_string())?;
+    let comp = state
+        .assembly_components
+        .get(&shcs_bid)
+        .ok_or("missing inserted ISO 4762 SHCS component")?;
+    assert_eq!(comp.name, "ISO4762-M10-25");
+    assert!(
+        !comp.name.contains("(ISO 4762)"),
+        "fastener label must not duplicate ISO 4762: {}",
+        comp.name
+    );
+
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 2.0)?;
+    let _ = renderer.ui_click_id("rail.motion", &mut state)?;
+    let _ = renderer.ui_click_id("motion.add_slider", &mut state)?;
+    let _ = renderer.ui_click_id("motion.open_timeline", &mut state)?;
+    let _ = renderer.ui_click_id("motion.run", &mut state)?;
+
+    assert!(
+        renderer.element_rect_physical("motion.timeline").is_none(),
+        "duplicated right-dock Step slider must collapse while Lower Panel Timeline is open"
+    );
+    assert!(
+        renderer
+            .element_rect_physical("lower_panel.timeline.slider")
+            .is_some(),
+        "Lower Panel timeline slider must remain mounted"
+    );
+
+    let jobs_tab = renderer
+        .element_rect_physical("lower_panel.tab.jobs")
+        .ok_or("missing lower_panel.tab.jobs")?;
+    let conv_tab = renderer
+        .element_rect_physical("lower_panel.tab.convergence")
+        .ok_or("missing lower_panel.tab.convergence")?;
+    let timeline_tab = renderer
+        .element_rect_physical("lower_panel.tab.timeline")
+        .ok_or("missing lower_panel.tab.timeline")?;
+    assert!(
+        jobs_tab[2] >= 140.0,
+        "Jobs / Output tab clipped too narrow: {jobs_tab:?}"
+    );
+    assert!(
+        jobs_tab[0] + jobs_tab[2] <= conv_tab[0] + 1.0
+            && conv_tab[0] + conv_tab[2] <= timeline_tab[0] + 1.0,
+        "Lower panel tabs must lay out without overlap: jobs={jobs_tab:?}, conv={conv_tab:?}, timeline={timeline_tab:?}"
+    );
+
+    let (_, phys_h) = renderer.physical_dimensions();
+    let max_bottom = (phys_h as f32) - 56.0;
+    for id in [
+        "motion.fixed.1",
+        "motion.fixed.5",
+        "motion.open_timeline",
+        "motion.status",
+    ] {
+        let rect = renderer
+            .element_rect_physical(id)
+            .ok_or_else(|| format!("missing `{id}` in Motion panel"))?;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= max_bottom,
+            "`{id}` clipped vertically at 1440p (max_bottom={max_bottom}): {rect:?}"
+        );
+        assert!(
+            rect[0] + rect[2] <= 2560.0,
+            "`{id}` clipped horizontally at 1440p: {rect:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_sim_mesh_generate_and_fos_limit_update_live_state() -> Result<(), Box<dyn std::error::Error>>
+{
+    use calibr::model::CstDocument;
+
+    use crate::state::{InspectorPanel, SimBrowserSelection, SimSetupTab};
+
+    let cst_src = concat!(
+        "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Plate\"\n",
+        "feature 1 sketch \"Sk1\" {\n    plane = xy\n    width = 40 mm\n    height = 10 mm\n}\n",
+        "feature 2 extrude \"Boss\" body=1 deps=1 {\n",
+        "    plane = xy\n    width = 40 mm\n    height = 10 mm\n    distance = 10 mm\n}\n",
+    );
+    let mut state = StudioState::default();
+    state.history.doc = CstDocument::parse(cst_src).map_err(|e| e.to_string())?;
+    state.active_config_id = None;
+    let _ = state.evaluate_and_sync_scene().map_err(|e| e.to_string())?;
+    state.set_workspace(WorkspaceMode::Sim);
+    state.sim_setup.selected_node = SimBrowserSelection::GlobalMesh;
+    state.inspector = InspectorPanel::SimSetup;
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+    let _ = renderer.ui_click_id("sim.mesh.generate", &mut state)?;
+    assert!(!state.sim_setup.is_solving);
+    assert!(
+        state.sim_setup.last_fea_mesh.is_some(),
+        "clicking sim.mesh.generate must populate sim_setup.last_fea_mesh"
+    );
+    assert!(
+        !state.sim_mesh_wireframe_lines.is_empty(),
+        "clicking sim.mesh.generate must populate sim_mesh_wireframe_lines"
+    );
+
+    state.sim_setup.selected_node = SimBrowserSelection::Results;
+    state.sim_setup.active_tab = SimSetupTab::Results;
+    let _ = renderer.render_frame(&state, false, None)?;
+    let _ = renderer.ui_type_into_id("sim.fos_limit", "2.5", true, &mut state)?;
+    assert!(
+        (state.sim_setup.fos_threshold - 2.5).abs() < 1e-6,
+        "typing 2.5 into sim.fos_limit must update fos_threshold, got {}",
+        state.sim_setup.fos_threshold
+    );
+    Ok(())
+}

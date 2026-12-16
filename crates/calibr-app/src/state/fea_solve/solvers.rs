@@ -172,11 +172,12 @@ pub(crate) struct SimMeshInput {
 }
 
 /// Pure tetrahedral meshing output returned by [`execute_sim_mesh`] and applied onto [`StudioState`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct SimMeshOutput {
     pub(crate) node_count: usize,
     pub(crate) element_count: usize,
     pub(crate) order_tag: &'static str,
+    pub(crate) mesh: Arc<TetMesh>,
     pub(crate) surface_wireframe_lines: Vec<([f32; 3], [f32; 3])>,
 }
 
@@ -277,6 +278,7 @@ pub(crate) fn execute_sim_mesh(input: SimMeshInput) -> Result<SimMeshOutput, App
         node_count: multi.mesh.nodes.len(),
         element_count: multi.mesh.elements.len(),
         order_tag,
+        mesh: Arc::new(multi.mesh),
         surface_wireframe_lines,
     })
 }

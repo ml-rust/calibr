@@ -1055,6 +1055,7 @@ impl StudioState {
     pub(crate) fn apply_sim_mesh_output(&mut self, output: SimMeshOutput) -> (usize, usize) {
         self.sim_setup.is_solving = false;
         self.sim_setup.active_cancel = None;
+        self.sim_setup.last_fea_mesh = Some(output.mesh);
         self.sim_mesh_wireframe_lines = output.surface_wireframe_lines;
         self.update_sim_overlay_arrows();
         self.sketch_dof_label = format!(

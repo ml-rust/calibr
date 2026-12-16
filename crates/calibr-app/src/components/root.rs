@@ -149,6 +149,10 @@ pub(crate) const LOWER_PANEL_TAB_TIMELINE: u8 = 2;
 #[derive(Clone, Copy)]
 pub(crate) struct PreferencesOpenSignal(pub(crate) Signal<bool>);
 
+/// Context handle indicating headless synchronous compute execution for deterministic captures.
+#[derive(Clone, Copy)]
+pub(crate) struct HeadlessSyncCompute(pub(crate) bool);
+
 /// Opens a new document tab, flushing and resetting `viewport_live` when mounted.
 pub(crate) fn trigger_new_document_tab(
     mut state: Signal<StudioState>,
@@ -667,6 +671,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let _overlay_portal = use_context_provider(|| Signal::new(OverlayPortalState::default()));
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
     let _prefs_open = use_context_provider(|| PreferencesOpenSignal(Signal::new(false)));
+    let _headless_sync = use_context_provider(|| {
+        HeadlessSyncCompute(CAPTURE_MOUNTED_ROOT.with(std::cell::Cell::get))
+    });
     let mut lower_panel = use_context_provider(|| LowerPanelOpenSignal {
         open: Signal::new(false),
         tab: Signal::new(LOWER_PANEL_TAB_JOBS),
@@ -1363,7 +1370,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             div { class: "lower-panel-header",
                                 div { class: "lower-panel-title-group",
                                     div {
-                                        class: "segmented-control",
+                                        class: "segmented-control lower-panel-tabs",
                                         style: "display: inline-flex; flex-direction: row; align-items: center; gap: 2px;",
                                         button {
                                             id: "lower_panel.tab.jobs",
@@ -1619,7 +1626,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                 }
                                             } else {
                                                 div { class: "lower-panel-empty",
-                                                    "No recorded Motion trajectory. Run Simulate MBD in the Motion workbench to scrub playback."
+                                                    "No recorded Motion trajectory. Click Run Motion in the Motion workbench to scrub playback."
                                                 }
                                             }
                                         } else {

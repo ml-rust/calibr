@@ -13,7 +13,7 @@ use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::root::{HeadlessSyncCompute, LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{
     OverlayPortalState, PopoverDescriptor, PopoverRegistry, SelectOption,
 };
@@ -358,7 +358,18 @@ fn clear_mesh(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBr
 fn dispatch_sim_mesh_browser(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
+    headless_sync: bool,
 ) {
+    if headless_sync {
+        let mut app = state.write();
+        if !app.sim_setup.is_solving {
+            if let Err(err) = app.dispatch_human_action(&StudioAction::SimGenerateMesh) {
+                app.toast = Some((true, format!("{err}")));
+            }
+            sync_bridge(&bridge.read(), &app);
+        }
+        return;
+    }
     let (input, stamp) = {
         let mut app = state.write();
         if app.sim_setup.is_solving {
@@ -417,6 +428,7 @@ fn dispatch_sim_mesh_browser(
 fn dispatch_sim_mesh_browser(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
+    _headless_sync: bool,
 ) {
     let mut app = state.write();
     if let Err(err) = app.dispatch_human_action(&StudioAction::SimGenerateMesh) {
@@ -569,6 +581,7 @@ pub fn SimBrowser() -> Element {
     let mounted_nodes = use_context::<LiveMountedNodes>();
     let portal = use_context::<Signal<OverlayPortalState>>();
     let mut popover_registry = try_consume_context::<PopoverRegistry>();
+    let headless_sync = try_consume_context::<HeadlessSyncCompute>().is_some_and(|h| h.0);
 
     let mut study_open = use_signal(|| true);
     let mut geometry_open = use_signal(|| true);
@@ -676,7 +689,7 @@ pub fn SimBrowser() -> Element {
             bolts_open.set(true);
             physics::add_bolt_preload(state, bridge);
         }
-        "generate_mesh" => dispatch_sim_mesh_browser(state, bridge),
+        "generate_mesh" => dispatch_sim_mesh_browser(state, bridge, headless_sync),
         "clear_mesh" => clear_mesh(state, bridge),
         _ => {}
     });
@@ -839,7 +852,7 @@ pub fn SimBrowser() -> Element {
                 None,
                 None,
             );
-            dispatch_sim_mesh_browser(state, bridge);
+            dispatch_sim_mesh_browser(state, bridge, headless_sync);
         }
         "clear_mesh" => clear_mesh(state, bridge),
         _ => {}

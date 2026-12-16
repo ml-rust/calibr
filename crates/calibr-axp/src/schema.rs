@@ -95,7 +95,7 @@ fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 145-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 149-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -1534,6 +1534,37 @@ pub(crate) fn studio_action_input_schema() -> Value {
             "Run closed-loop FP64 CAD-FEA design optimization and stage a non-destructive ghost-diff review card.",
             props(&optimize_design_schema_props()),
             &[],
+        ),
+        branch(
+            "ui_click",
+            "Click a visible DOM element by semantic target_id through Blitz/Dioxus pointer events.",
+            props(&[("target_id", json!({ "type": "string", "minLength": 1 }))]),
+            &["target_id"],
+        ),
+        branch(
+            "ui_type",
+            "Focus a visible text input by target_id, clear existing text, type text, and optionally press Enter.",
+            props(&[
+                ("target_id", json!({ "type": "string", "minLength": 1 })),
+                ("text", json!({ "type": "string" })),
+                ("submit", json!({ "type": ["boolean", "null"] })),
+            ]),
+            &["target_id", "text"],
+        ),
+        branch(
+            "ui_select_option",
+            "Click a visible PopoverSelect trigger_id, wait for overlay portal settlement, and click option_id.",
+            props(&[
+                ("trigger_id", json!({ "type": "string", "minLength": 1 })),
+                ("option_id", json!({ "type": "string", "minLength": 1 })),
+            ]),
+            &["trigger_id", "option_id"],
+        ),
+        branch(
+            "ui_key_press",
+            "Dispatch a real KeyDown event for a key name or single character.",
+            props(&[("key", json!({ "type": "string", "minLength": 1 }))]),
+            &["key"],
         ),
     ];
 

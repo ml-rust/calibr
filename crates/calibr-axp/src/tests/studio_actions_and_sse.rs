@@ -505,6 +505,10 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::ToolSetupSetParam { .. } => "tool_setup_set_param",
             StudioAction::ToolSetupApply => "tool_setup_apply",
             StudioAction::AssistantOptimizeDesign { .. } => "assistant_optimize_design",
+            StudioAction::UiClick { .. } => "ui_click",
+            StudioAction::UiType { .. } => "ui_type",
+            StudioAction::UiSelectOption { .. } => "ui_select_option",
+            StudioAction::UiKeyPress { .. } => "ui_key_press",
         }
     }
 
@@ -950,8 +954,23 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             load_set: Some("x_max".to_owned()),
             target_edge_mm: Some(6.0),
         },
+        StudioAction::UiClick {
+            target_id: "rail.assembly".to_owned(),
+        },
+        StudioAction::UiType {
+            target_id: "motion.joint_force".to_owned(),
+            text: "0.015".to_owned(),
+            submit: Some(true),
+        },
+        StudioAction::UiSelectOption {
+            trigger_id: "sim.element_order".to_owned(),
+            option_id: "sim.order.tet10".to_owned(),
+        },
+        StudioAction::UiKeyPress {
+            key: "Escape".to_owned(),
+        },
     ];
-    assert_eq!(samples.len(), 145);
+    assert_eq!(samples.len(), 149);
 
     let schema = studio_action_input_schema();
     let branches = schema

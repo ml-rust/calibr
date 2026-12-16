@@ -1001,6 +1001,33 @@ pub enum StudioAction {
         #[serde(default)]
         target_edge_mm: Option<f64>,
     },
+    /// Clicks a visible DOM element identified by its semantic `target_id` through Blitz/Dioxus pointer events.
+    UiClick {
+        /// Semantic DOM element identifier (`id`) to click.
+        target_id: String,
+    },
+    /// Focuses a visible text input by `target_id`, clears existing text, types `text`, and optionally presses `Enter`.
+    UiType {
+        /// Semantic DOM element identifier (`id`) of the target text input or textarea.
+        target_id: String,
+        /// Text content entered into the focused input.
+        text: String,
+        /// Presses `Enter` after typing when `Some(true)`.
+        #[serde(default)]
+        submit: Option<bool>,
+    },
+    /// Clicks a visible `PopoverSelect` trigger `trigger_id`, waits for `#shell.overlay_portal`, and clicks `option_id`.
+    UiSelectOption {
+        /// Semantic DOM element identifier (`id`) of the `PopoverSelect` trigger button.
+        trigger_id: String,
+        /// Semantic DOM element identifier (`id`) of the option inside `#shell.overlay_portal`.
+        option_id: String,
+    },
+    /// Sends a real keyboard `KeyDown` event (for example `"Enter"`, `"Escape"`, `"Tab"`, `"Backspace"`).
+    UiKeyPress {
+        /// Key identifier (for example `"Enter"`, `"Escape"`, `"Tab"`, `"Backspace"`, or single character).
+        key: String,
+    },
 }
 
 impl StudioAction {
@@ -1153,6 +1180,10 @@ impl StudioAction {
             Self::ToolSetupSetParam { .. } => "tool_setup_set_param",
             Self::ToolSetupApply => "tool_setup_apply",
             Self::AssistantOptimizeDesign { .. } => "assistant_optimize_design",
+            Self::UiClick { .. } => "ui_click",
+            Self::UiType { .. } => "ui_type",
+            Self::UiSelectOption { .. } => "ui_select_option",
+            Self::UiKeyPress { .. } => "ui_key_press",
         }
     }
 }

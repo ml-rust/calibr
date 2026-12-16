@@ -43,6 +43,13 @@ pub struct Trajectory {
     /// Optional workbench and 3D viewport theme (`"light"` or `"dark"`).
     #[serde(default)]
     pub theme: Option<String>,
+    /// Optional playback tempo multiplier (`>= 0.0`, defaults to `1.0`).
+    /// `0.0` skips waits and animations for instant audit replay; `< 1.0` slows down; `> 1.0` speeds up.
+    #[serde(default)]
+    pub tempo: Option<f64>,
+    /// Optional initial document title and active tab label (for example `"cantilever-beam.calibr"`).
+    #[serde(default)]
+    pub doc_title: Option<String>,
     /// Optional initial `.calibr` CST document applied before step 1.
     #[serde(default)]
     pub initial_cst: Option<String>,
@@ -315,6 +322,13 @@ impl Trajectory {
                 "trajectory theme `{theme}` must be \"light\" or \"dark\""
             ));
         }
+        if let Some(tempo) = self.tempo
+            && (!tempo.is_finite() || tempo < 0.0)
+        {
+            return Err(format!(
+                "trajectory tempo ({tempo}) must be finite and >= 0.0"
+            ));
+        }
         let scale = self.ui_scale.unwrap_or(1.0);
         if let Some([w, h]) = self.resolution {
             if !(MIN_RESOLUTION_PX..=MAX_RESOLUTION_PX).contains(&w)
@@ -530,6 +544,8 @@ mod tests {
             motion_fps: None,
             pace_wpm: None,
             theme: None,
+            tempo: None,
+            doc_title: None,
             initial_cst: None,
             steps: vec![
                 TrajectoryStep {
@@ -765,6 +781,33 @@ mod tests {
             assert!(
                 themed.validate().is_err(),
                 "expected theme `{invalid_theme}` to fail validation"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trajectory_validates_tempo_and_doc_title_roundtrip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut traj = sample_trajectory();
+        traj.doc_title = Some("cantilever-beam.calibr".to_owned());
+
+        for valid_tempo in [0.0, 0.5, 1.0, 2.0] {
+            traj.tempo = Some(valid_tempo);
+            traj.validate()?;
+            let raw = serde_json::to_string(&traj)?;
+            let decoded = Trajectory::from_json_str(&raw)?;
+            assert_eq!(decoded, traj);
+            assert_eq!(decoded.tempo, Some(valid_tempo));
+            assert_eq!(decoded.doc_title.as_deref(), Some("cantilever-beam.calibr"));
+        }
+
+        for invalid_tempo in [-0.01, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = traj.clone();
+            bad.tempo = Some(invalid_tempo);
+            assert!(
+                bad.validate().is_err(),
+                "expected invalid tempo `{invalid_tempo}` to fail validation"
             );
         }
         Ok(())

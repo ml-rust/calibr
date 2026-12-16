@@ -19,7 +19,8 @@ use super::choreography::{
     emit_glide_frames, interpolate_camera_spherical, run_assistant_optimize_choreography,
     run_dropdown_select_choreography, run_material_library_choreography,
     run_sim_face_pick_choreography, run_sketch_rect_drag_choreography,
-    run_sketch_start_choreography, split_glide_travel_and_settle_ticks, viewport_center_physical,
+    run_sketch_start_choreography, run_ui_select_option_replay, run_ui_type_replay,
+    split_glide_travel_and_settle_ticks_with_tempo, viewport_center_physical,
 };
 use super::choreography::{
     dropdown_choreography_targets, resolve_beat4_settled_pointer, resolve_step_pointer_pos,
@@ -49,7 +50,7 @@ pub enum TrajectoryVideoMode {
 }
 
 /// Configuration options passed to [`compile_trajectory`] and [`compile_trajectory_file`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompileTrajectoryOptions {
     /// Destination directory where `report.json`, `guide.md`, `script.md`, `captions.srt`, `tutorial.json`, `frames/`, and optional video are written.
     pub out_dir: PathBuf,
@@ -59,6 +60,8 @@ pub struct CompileTrajectoryOptions {
     pub reference_frames_dir: Option<PathBuf>,
     /// Enforces [`validate_no_magic_demo_steps`] and requires every `target_semantic_id` to resolve.
     pub strict_demo: bool,
+    /// Playback speed multiplier (`0.0` skips waits, `1.0` nominal, `< 1.0` slower, `> 1.0` faster).
+    pub tempo: Option<f64>,
 }
 
 impl Default for CompileTrajectoryOptions {
@@ -68,6 +71,7 @@ impl Default for CompileTrajectoryOptions {
             video: TrajectoryVideoMode::default(),
             reference_frames_dir: None,
             strict_demo: true,
+            tempo: None,
         }
     }
 }
@@ -88,15 +92,58 @@ pub fn validate_no_magic_demo_steps(trajectory: &Trajectory) -> Result<(), Strin
     }
     for (idx, step) in trajectory.steps.iter().enumerate() {
         let step_num = idx + 1;
-        let has_target = step
-            .target_semantic_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty());
-        if !has_target {
-            return Err(format!(
-                "step {step_num} (`{}`) is missing a non-empty target_semantic_id",
-                step.title
-            ));
+        match &step.action {
+            StudioAction::UiKeyPress { key } => {
+                if key.trim().is_empty() {
+                    return Err(format!(
+                        "step {step_num} (`{}`) ui_key_press requires a non-empty key",
+                        step.title
+                    ));
+                }
+            }
+            StudioAction::UiClick { target_id } | StudioAction::UiType { target_id, .. } => {
+                let has_target = step
+                    .target_semantic_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                    .or_else(|| (!target_id.trim().is_empty()).then_some(target_id.as_str()))
+                    .is_some();
+                if !has_target {
+                    return Err(format!(
+                        "step {step_num} (`{}`) is missing a non-empty target_semantic_id or target_id",
+                        step.title
+                    ));
+                }
+            }
+            StudioAction::UiSelectOption {
+                trigger_id,
+                option_id,
+            } => {
+                let has_trigger = step
+                    .target_semantic_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                    .or_else(|| (!trigger_id.trim().is_empty()).then_some(trigger_id.as_str()))
+                    .is_some();
+                if !has_trigger || option_id.trim().is_empty() {
+                    return Err(format!(
+                        "step {step_num} (`{}`) ui_select_option requires non-empty trigger_id and option_id",
+                        step.title
+                    ));
+                }
+            }
+            _ => {
+                let has_target = step
+                    .target_semantic_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty());
+                if !has_target {
+                    return Err(format!(
+                        "step {step_num} (`{}`) is missing a non-empty target_semantic_id",
+                        step.title
+                    ));
+                }
+            }
         }
         let disallowed = matches!(
             step.action,
@@ -241,12 +288,19 @@ pub fn compile_trajectory(
         )
     })?;
 
+    let tempo = opts.tempo.or(trajectory.tempo).unwrap_or(1.0);
+    if !tempo.is_finite() || tempo < 0.0 {
+        return Err(format!(
+            "trajectory tempo must be finite and >= 0.0, got {tempo}"
+        ));
+    }
+
     let [phys_res_w, phys_res_h] = trajectory
         .resolution
         .unwrap_or([DEFAULT_WIDTH, DEFAULT_HEIGHT]);
     let scale = trajectory.ui_scale.unwrap_or(DEFAULT_UI_SCALE);
     let (logical_w, logical_h) = logical_size_from_physical(phys_res_w, phys_res_h, scale)?;
-    let schedules = build_step_schedules(trajectory);
+    let schedules = build_step_schedules(trajectory, tempo);
 
     let mut state = StudioState::blank();
     if let Some(theme) = trajectory.theme.as_deref() {
@@ -260,6 +314,12 @@ pub fn compile_trajectory(
             }
         };
         state.apply_resolved_theme(mode);
+    }
+    if let Some(title) = trajectory.doc_title.as_deref() {
+        state.doc_title = title.to_owned();
+        if let Some(tab) = state.open_tabs.first_mut() {
+            tab.title = title.to_owned();
+        }
     }
     let init_metrics = compute_layout(&state, logical_w, logical_h);
     state.set_viewport_size(init_metrics.viewport_rect[2], init_metrics.viewport_rect[3]);
@@ -297,11 +357,27 @@ pub fn compile_trajectory(
         let step_metrics = compute_layout(&state, logical_w, logical_h);
         state.set_viewport_size(step_metrics.viewport_rect[2], step_metrics.viewport_rect[3]);
 
-        let pre_target_pos = step.target_semantic_id.as_deref().and_then(|target_id| {
+        let effective_target_id: Option<&str> = step
+            .target_semantic_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| match &step.action {
+                StudioAction::UiClick { target_id } | StudioAction::UiType { target_id, .. } => {
+                    (!target_id.trim().is_empty()).then_some(target_id.as_str())
+                }
+                StudioAction::UiSelectOption { trigger_id, .. } => {
+                    (!trigger_id.trim().is_empty()).then_some(trigger_id.as_str())
+                }
+                _ => None,
+            });
+        let pre_target_pos = effective_target_id.and_then(|target_id| {
             resolve_step_pointer_pos(&renderer, &state, phys_w, phys_h, scale, target_id)
         });
-        if opts.strict_demo && pre_target_pos.is_none() {
-            let tid = step.target_semantic_id.as_deref().unwrap_or("");
+        if opts.strict_demo
+            && !matches!(step.action, StudioAction::UiKeyPress { .. })
+            && pre_target_pos.is_none()
+        {
+            let tid = effective_target_id.unwrap_or("");
             return Err(format!(
                 "step {} (`{}`) target_semantic_id `{tid}` did not resolve in DOM or UI tree",
                 idx + 1,
@@ -309,21 +385,112 @@ pub fn compile_trajectory(
             ));
         }
 
-        let is_animated_sketch_rect = matches!(step.action, StudioAction::SketchDrawRect { .. })
+        let allow_motion = !sched.is_instant_tempo();
+        let is_animated_sketch_rect = allow_motion
+            && matches!(step.action, StudioAction::SketchDrawRect { .. })
             && (step.motion == Some(true)
                 || step
                     .transition
                     .is_some_and(|tr| tr.glide_ms > 0 || tr.click_ms > 0));
-        let has_step_motion = step.motion == Some(true)
-            || step
-                .transition
-                .is_some_and(|tr| tr.glide_ms > 0 || tr.click_ms > 0);
+        let has_step_motion = allow_motion
+            && (step.motion == Some(true)
+                || step
+                    .transition
+                    .is_some_and(|tr| tr.glide_ms > 0 || tr.click_ms > 0));
 
         #[cfg(feature = "video-export")]
         let mut spent_ticks = 0u64;
         let mut drag_end_pointer: Option<[f32; 2]> = None;
+        #[cfg_attr(not(feature = "video-export"), allow(unused_mut))]
+        let mut ui_replay_outcome: Option<Result<(), String>> = None;
 
-        if let StudioAction::SketchDrawRect { min, max } = &step.action
+        if has_step_motion
+            && let StudioAction::UiSelectOption {
+                trigger_id,
+                option_id,
+            } = &step.action
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                match run_ui_select_option_replay(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    trigger_id,
+                    option_id,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("ui-select frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                ) {
+                    Ok(outcome) => {
+                        spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                        drag_end_pointer = outcome.end_pointer;
+                        if let Some(end_ptr) = drag_end_pointer {
+                            prev_pointer = Some(end_ptr);
+                        }
+                        ui_replay_outcome = Some(Ok(()));
+                    }
+                    Err(err) => {
+                        ui_replay_outcome = Some(Err(err));
+                    }
+                }
+            } else {
+                let _ = (trigger_id, option_id);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (trigger_id, option_id);
+        } else if has_step_motion
+            && let StudioAction::UiType {
+                target_id,
+                text,
+                submit,
+            } = &step.action
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                match run_ui_type_replay(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    target_id,
+                    text,
+                    submit.unwrap_or(false),
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("ui-type frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                ) {
+                    Ok(outcome) => {
+                        spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                        drag_end_pointer = outcome.end_pointer;
+                        if let Some(end_ptr) = drag_end_pointer {
+                            prev_pointer = Some(end_ptr);
+                        }
+                        ui_replay_outcome = Some(Ok(()));
+                    }
+                    Err(err) => {
+                        ui_replay_outcome = Some(Err(err));
+                    }
+                }
+            } else {
+                let _ = (target_id, text, submit);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (target_id, text, submit);
+        } else if let StudioAction::SketchDrawRect { min, max } = &step.action
             && is_animated_sketch_rect
         {
             #[cfg(feature = "video-export")]
@@ -562,9 +729,10 @@ pub fn compile_trajectory(
                 );
             }
         } else {
-            // Beat 1: Fast-to-slow eased pointer glide with distance-based duration and 220 ms VFR hover pause.
+            // Beat 1: Fast-to-slow eased pointer glide with distance-based duration and hover settle.
             #[cfg(feature = "video-export")]
-            if let Some((ref mut recorder, _)) = video_state
+            if allow_motion
+                && let Some((ref mut recorder, _)) = video_state
                 && let Some(tr) = step.transition
                 && tr.glide_ms > 0
                 && let Some(end_pos) = pre_target_pos
@@ -575,8 +743,11 @@ pub fn compile_trajectory(
                 let dy = end_pos[1] - start_pos[1];
                 let dist_logical = (dx * dx + dy * dy).sqrt() / scale.max(0.5);
                 let glide_ticks = effective_glide_ticks(sched, tr.glide_ms, dist_logical);
-                let (travel_ticks, settle_ticks) =
-                    split_glide_travel_and_settle_ticks(glide_ticks, sched.frame_ticks);
+                let (travel_ticks, settle_ticks) = split_glide_travel_and_settle_ticks_with_tempo(
+                    glide_ticks,
+                    sched.frame_ticks,
+                    sched.tempo,
+                );
                 let glide_spent = emit_glide_frames(
                     &mut renderer,
                     &state,
@@ -600,7 +771,8 @@ pub fn compile_trajectory(
 
             // Beat 2: Click-ripple at target center.
             #[cfg(feature = "video-export")]
-            if let Some((ref mut recorder, _)) = video_state
+            if allow_motion
+                && let Some((ref mut recorder, _)) = video_state
                 && let Some(click_pos) = pre_target_pos
             {
                 let click_spent = emit_click_frames(
@@ -630,14 +802,60 @@ pub fn compile_trajectory(
                 | StudioAction::ParamSet { .. }
                 | StudioAction::ToolSetupSetParam { .. }
         ) {
-            state.focused_semantic_id = step.target_semantic_id.clone();
+            state.focused_semantic_id = effective_target_id.map(str::to_owned);
         } else {
             state.focused_semantic_id = None;
         }
         let pre_camera = state.scene.camera;
         #[cfg(feature = "video-export")]
         let pre_explode_factor = state.explode_factor;
-        if let Err(err) = state.dispatch_action(&step.action) {
+        let action_result: Result<(), String> = if let Some(replay_res) = ui_replay_outcome {
+            replay_res
+        } else {
+            match &step.action {
+                StudioAction::UiClick { target_id } => {
+                    match renderer.ui_click_id(target_id, &mut state) {
+                        Ok(pos) => {
+                            drag_end_pointer = Some(pos);
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                StudioAction::UiType {
+                    target_id,
+                    text,
+                    submit,
+                } => match renderer.ui_type_into_id(
+                    target_id,
+                    text,
+                    submit.unwrap_or(false),
+                    &mut state,
+                ) {
+                    Ok(pos) => {
+                        drag_end_pointer = Some(pos);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                },
+                StudioAction::UiSelectOption {
+                    trigger_id,
+                    option_id,
+                } => match renderer.ui_select_popover_option(trigger_id, option_id, &mut state) {
+                    Ok(pos) => {
+                        drag_end_pointer = Some(pos);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                },
+                StudioAction::UiKeyPress { key } => renderer.ui_key_press(key, &mut state),
+                _ => state
+                    .dispatch_action(&step.action)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            }
+        };
+        if let Err(err) = action_result {
             checks.insert("action".to_owned(), false);
             failure_reasons.push(format!(
                 "action `{}` failed: {err}",
@@ -656,7 +874,7 @@ pub fn compile_trajectory(
         let post_camera = state.scene.camera;
 
         #[cfg(feature = "video-export")]
-        if let Some((ref mut recorder, _)) = video_state {
+        if allow_motion && let Some((ref mut recorder, _)) = video_state {
             let cam_changed = state.workspace != WorkspaceMode::Drawing
                 && camera_changed(&pre_camera, &post_camera);
             let target_explode_factor = state.explode_factor;
@@ -753,7 +971,7 @@ pub fn compile_trajectory(
             phys_w,
             phys_h,
             scale,
-            step.target_semantic_id.as_deref(),
+            effective_target_id,
             drag_end_pointer,
         )?;
         let settled_ptr = post_target_pos.map(|p| SyntheticPointer {
@@ -986,9 +1204,9 @@ fn animate_explode_step(
         .saturating_sub(*spent_ticks)
         .saturating_sub(reserve_still);
     let desired = if sched.camera_ticks > 0 {
-        sched.camera_ticks.max(1_000 * MIN_TICK_UNIT)
+        sched.camera_ticks.max(sched.scale_ticks(1_000))
     } else {
-        EXPLODE_TRANSITION_MS.saturating_mul(MIN_TICK_UNIT)
+        sched.scale_ticks(EXPLODE_TRANSITION_MS)
     };
     let anim_ticks = desired.min(avail);
     let frames = split_beat_frame_ticks(anim_ticks, sched.frame_ticks);

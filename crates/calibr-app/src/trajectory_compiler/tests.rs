@@ -16,12 +16,12 @@ use super::choreography::{
     resolve_beat4_settled_pointer, resolve_step_pointer_pos, run_dropdown_select_choreography,
     run_material_library_choreography, run_sim_face_pick_choreography,
     run_sketch_rect_drag_choreography, run_sketch_start_choreography,
-    split_glide_travel_and_settle_ticks, sub3,
+    split_glide_travel_and_settle_ticks, split_glide_travel_and_settle_ticks_with_tempo, sub3,
 };
 use super::compiler::{apply_trajectory_camera, logical_size_from_physical};
 use super::schedule::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, GLIDE_HOVER_SETTLE_TICKS, MIN_TICK_UNIT, StepSchedule,
-    build_step_schedules, pace_wpm_ms, split_beat_frame_ticks,
+    build_step_schedules, pace_wpm_ms, scale_ms_by_tempo, split_beat_frame_ticks,
 };
 use super::*;
 use crate::components::CadIcon;
@@ -113,6 +113,8 @@ fn render_captions_srt_skips_empty_narration_while_advancing_time() {
         motion_fps: None,
         pace_wpm: None,
         theme: None,
+        tempo: None,
+        doc_title: None,
         initial_cst: None,
         steps: vec![
             TrajectoryStep {
@@ -154,7 +156,7 @@ fn render_captions_srt_skips_empty_narration_while_advancing_time() {
         ],
     };
 
-    let srt = render_captions_srt(&traj, &build_step_schedules(&traj));
+    let srt = render_captions_srt(&traj, &build_step_schedules(&traj, 1.0));
     assert_eq!(
         srt,
         "1\n00:00:00,000 --> 00:00:00,800\nFirst line.\n\n2\n00:00:01,300 --> 00:00:02,500\nThird line.\n"
@@ -185,6 +187,8 @@ fn step_schedule_applies_pace_wpm_scales_transitions_and_aligns_outputs() {
         motion_fps: Some(60),
         pace_wpm: Some(140),
         theme: None,
+        tempo: None,
+        doc_title: None,
         initial_cst: None,
         steps: vec![
             TrajectoryStep {
@@ -222,7 +226,7 @@ fn step_schedule_applies_pace_wpm_scales_transitions_and_aligns_outputs() {
         ],
     };
 
-    let schedules = build_step_schedules(&traj);
+    let schedules = build_step_schedules(&traj, 1.0);
     assert_eq!(schedules.len(), 2);
     assert_eq!(schedules[0].start_ticks, 0);
     assert_eq!(schedules[0].duration_ms(), 6_800);
@@ -375,6 +379,7 @@ fn effective_glide_ticks_folds_hold_slack_and_reserves_hover_settle() {
         click_ticks: 45_000,
         camera_ticks: 0,
         hold_ticks: 225_000,
+        tempo: 1.0,
     };
     // dist=2000 -> travel=550 ms + 220 ms hover pause = 770 ms (46_200 ticks).
     let eff = effective_glide_ticks(sched, 500, 2000.0);
@@ -399,6 +404,7 @@ fn effective_glide_ticks_folds_hold_slack_and_reserves_hover_settle() {
         click_ticks: 44_000,
         camera_ticks: 0,
         hold_ticks: 1_000,
+        tempo: 1.0,
     };
     let eff_tight = effective_glide_ticks(tight, 250, 2000.0);
     assert_eq!(eff_tight, 15_000);
@@ -494,7 +500,7 @@ fn mounting_bracket_1440p60_tutorial_validates_and_replays_cleanly()
         "SketchStart, WorkspaceSet, SimApplyMaterial, SimSetFixedSupport, and SimSetLoad must enable motion: true"
     );
 
-    let schedules = build_step_schedules(&traj);
+    let schedules = build_step_schedules(&traj, 1.0);
     for (step, sched) in traj.steps.iter().zip(schedules.iter()) {
         assert_eq!(
             sched.glide_ticks + sched.click_ticks + sched.camera_ticks + sched.hold_ticks,
@@ -541,6 +547,7 @@ fn mounting_bracket_1440p60_tutorial_validates_and_replays_cleanly()
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
         strict_demo: true,
+        tempo: None,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(
@@ -597,6 +604,8 @@ fn compile_trajectory_light_theme_renders_brighter_than_dark_theme()
         motion_fps: Some(60),
         pace_wpm: None,
         theme: Some(theme.to_owned()),
+        tempo: None,
+        doc_title: None,
         initial_cst: None,
         steps: vec![TrajectoryStep {
             chapter: "01 Setup".to_owned(),
@@ -626,6 +635,7 @@ fn compile_trajectory_light_theme_renders_brighter_than_dark_theme()
             video: TrajectoryVideoMode::None,
             reference_frames_dir: None,
             strict_demo: false,
+            tempo: None,
         },
     )?;
     let dark_report = compile_trajectory(
@@ -635,6 +645,7 @@ fn compile_trajectory_light_theme_renders_brighter_than_dark_theme()
             video: TrajectoryVideoMode::None,
             reference_frames_dir: None,
             strict_demo: false,
+            tempo: None,
         },
     )?;
 
@@ -695,6 +706,7 @@ fn public_trajectories_compile_cleanly_for_ci_docs_and_tutorial()
             video: video_mode,
             reference_frames_dir: None,
             strict_demo: false,
+            tempo: None,
         };
         let report = compile_trajectory_file(&traj_path, &opts)
             .map_err(|err| format!("compile `{}` failed: {err}", traj_path.display()))?;
@@ -898,6 +910,7 @@ fn sketch_draw_rect_canvas_drag_emits_rubber_band_frames_and_live_dims() -> Resu
         click_ticks: 45_000,
         camera_ticks: 0,
         hold_ticks: 165_000,
+        tempo: 1.0,
     };
 
     let mut drag_hovers = Vec::new();
@@ -1088,6 +1101,7 @@ fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces() 
         click_ticks: 39_000,
         camera_ticks: 0,
         hold_ticks: 174_000,
+        tempo: 1.0,
     };
 
     // 1. SketchStart choreography enters pending_sketch_plane_pick datum triad + focuses offset.
@@ -1551,7 +1565,7 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
     }
     assert_eq!(chapters.len(), 4, "expected 4 chapters, got {chapters:?}");
 
-    let schedules = build_step_schedules(&traj);
+    let schedules = build_step_schedules(&traj, 1.0);
     for sched in &schedules {
         assert_eq!(
             sched.glide_ticks + sched.click_ticks + sched.camera_ticks + sched.hold_ticks,
@@ -1649,6 +1663,7 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
         strict_demo: true,
+        tempo: None,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(
@@ -1711,7 +1726,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
     }
     assert_eq!(chapters.len(), 3, "expected 3 chapters, got {chapters:?}");
 
-    let schedules = build_step_schedules(&traj);
+    let schedules = build_step_schedules(&traj, 1.0);
     for sched in &schedules {
         assert_eq!(
             sched.glide_ticks + sched.click_ticks + sched.camera_ticks + sched.hold_ticks,
@@ -1969,6 +1984,7 @@ fn assembly_motion_explode_1440p60_validates_and_replays_cleanly()
         video: TrajectoryVideoMode::None,
         reference_frames_dir: None,
         strict_demo: true,
+        tempo: None,
     };
     let report = compile_trajectory_file(&traj_path, &opts)?;
     assert!(
@@ -2036,6 +2052,8 @@ fn validate_no_magic_demo_steps_rejects_headless_shortcuts_and_accepts_mounting_
             motion_fps: Some(60),
             pace_wpm: None,
             theme: Some("light".to_owned()),
+            tempo: None,
+            doc_title: None,
             initial_cst: initial_cst.map(str::to_owned),
             steps: vec![TrajectoryStep {
                 chapter: "01 Test".to_owned(),
@@ -2099,6 +2117,27 @@ fn validate_no_magic_demo_steps_rejects_headless_shortcuts_and_accepts_mounting_
                 None,
             ),
         ),
+        (
+            "empty_ui_key_press",
+            make_single(
+                StudioAction::UiKeyPress {
+                    key: "   ".to_owned(),
+                },
+                None,
+                None,
+            ),
+        ),
+        (
+            "empty_ui_select_option",
+            make_single(
+                StudioAction::UiSelectOption {
+                    trigger_id: "sim.study_kind".to_owned(),
+                    option_id: String::new(),
+                },
+                Some("sim.study_kind"),
+                None,
+            ),
+        ),
     ] {
         let res = validate_no_magic_demo_steps(&traj);
         assert!(
@@ -2106,5 +2145,335 @@ fn validate_no_magic_demo_steps_rejects_headless_shortcuts_and_accepts_mounting_
             "expected validate_no_magic_demo_steps to reject {label}"
         );
     }
+
+    for valid_ui_traj in [
+        make_single(
+            StudioAction::UiClick {
+                target_id: "rail.assembly".to_owned(),
+            },
+            None,
+            None,
+        ),
+        make_single(
+            StudioAction::UiType {
+                target_id: "motion.duration".to_owned(),
+                text: "3.5".to_owned(),
+                submit: Some(true),
+            },
+            None,
+            None,
+        ),
+        make_single(
+            StudioAction::UiSelectOption {
+                trigger_id: "sim.study_kind".to_owned(),
+                option_id: "sim.study_kind.modal".to_owned(),
+            },
+            None,
+            None,
+        ),
+        make_single(
+            StudioAction::UiKeyPress {
+                key: "Escape".to_owned(),
+            },
+            None,
+            None,
+        ),
+    ] {
+        validate_no_magic_demo_steps(&valid_ui_traj)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn tempo_scheduling_supports_instant_slow_and_fast_multipliers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use calibr_axp::{StepTransition, TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+    assert_eq!(scale_ms_by_tempo(1_000, 0.0), 0);
+    assert_eq!(scale_ms_by_tempo(1_000, 0.5), 2_000);
+    assert_eq!(scale_ms_by_tempo(1_000, 1.0), 1_000);
+    assert_eq!(scale_ms_by_tempo(1_000, 2.0), 500);
+    assert_eq!(scale_ms_by_tempo(0, 0.5), 0);
+
+    let traj = Trajectory {
+        schema_version: TRAJECTORY_SCHEMA_VERSION,
+        id: "tempo_scale_test".to_owned(),
+        title: "Tempo Scale Test".to_owned(),
+        description: "Check numeric tempo scaling across instant, slow, nominal, and fast runs."
+            .to_owned(),
+        resolution: Some([1280, 720]),
+        ui_scale: Some(1.0),
+        motion_fps: Some(60),
+        pace_wpm: None,
+        theme: Some("light".to_owned()),
+        tempo: Some(2.0),
+        doc_title: None,
+        initial_cst: None,
+        steps: vec![TrajectoryStep {
+            chapter: "01 Test".to_owned(),
+            title: "Tempo Step".to_owned(),
+            narration: "Check step schedule.".to_owned(),
+            action: StudioAction::UiClick {
+                target_id: "rail.part".to_owned(),
+            },
+            target_semantic_id: Some("rail.part".to_owned()),
+            camera: None,
+            duration_ms: 2_000,
+            motion: Some(true),
+            transition: Some(StepTransition {
+                glide_ms: 400,
+                click_ms: 200,
+                camera_ms: 600,
+            }),
+            assert: None,
+        }],
+    };
+
+    let instant = build_step_schedules(&traj, 0.0);
+    assert_eq!(instant[0].glide_ticks, 0);
+    assert_eq!(instant[0].click_ticks, 0);
+    assert_eq!(instant[0].camera_ticks, 0);
+    assert_eq!(instant[0].total_ticks, instant[0].frame_ticks);
+    assert_eq!(instant[0].hold_ticks, instant[0].frame_ticks);
+    assert_eq!(effective_glide_ticks(instant[0], 400, 1200.0), 0);
+    assert_eq!(
+        split_glide_travel_and_settle_ticks_with_tempo(40_000, instant[0].frame_ticks, 0.0),
+        (0, 0)
+    );
+
+    let nominal = build_step_schedules(&traj, 1.0);
+    let slow = build_step_schedules(&traj, 0.5);
+    let fast = build_step_schedules(&traj, 2.0);
+    assert_eq!(nominal[0].duration_ms(), 2_000);
+    assert_eq!(slow[0].duration_ms(), 4_000);
+    assert_eq!(fast[0].duration_ms(), 1_000);
+    assert_eq!(slow[0].glide_ticks, nominal[0].glide_ticks * 2);
+    assert_eq!(slow[0].click_ticks, nominal[0].click_ticks * 2);
+    assert_eq!(slow[0].camera_ticks, nominal[0].camera_ticks * 2);
+    assert_eq!(fast[0].glide_ticks, nominal[0].glide_ticks / 2);
+    assert_eq!(fast[0].click_ticks, nominal[0].click_ticks / 2);
+    assert_eq!(fast[0].camera_ticks, nominal[0].camera_ticks / 2);
+
+    let glide_nom = effective_glide_ticks(nominal[0], 400, 1200.0);
+    let glide_slow = effective_glide_ticks(slow[0], 400, 1200.0);
+    let glide_fast = effective_glide_ticks(fast[0], 400, 1200.0);
+    assert_eq!(glide_slow, glide_nom * 2);
+    assert_eq!(glide_fast, glide_nom / 2);
+
+    // CompileTrajectoryOptions::tempo overrides trajectory.tempo.
+    let guard_override = TempDirGuard(
+        std::env::temp_dir().join(format!("calibr_tempo_override_test_{}", std::process::id())),
+    );
+    let _ = fs::remove_dir_all(&guard_override.0);
+    let report = compile_trajectory(
+        &traj,
+        &CompileTrajectoryOptions {
+            out_dir: guard_override.0.clone(),
+            video: TrajectoryVideoMode::None,
+            reference_frames_dir: None,
+            strict_demo: true,
+            tempo: Some(0.5),
+        },
+    )?;
+    assert!(report.passed);
+    assert_eq!(report.steps[0].duration_ms, 4_000);
+    Ok(())
+}
+
+#[test]
+fn compile_trajectory_applies_doc_title_and_replays_ui_actions_in_strict_demo_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    use calibr_axp::{StepAssertion, TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+    let make_ui_traj = |doc_title: Option<&str>| Trajectory {
+        schema_version: TRAJECTORY_SCHEMA_VERSION,
+        id: "ui_replay_doc_title".to_owned(),
+        title: "UI Replay Doc Title".to_owned(),
+        description: "Verify doc_title tab rendering and strict UI action replay.".to_owned(),
+        resolution: Some([1280, 720]),
+        ui_scale: Some(1.0),
+        motion_fps: Some(60),
+        pace_wpm: None,
+        theme: Some("light".to_owned()),
+        tempo: Some(0.0),
+        doc_title: doc_title.map(str::to_owned),
+        initial_cst: None,
+        steps: vec![
+            TrajectoryStep {
+                chapter: "01 Sim".to_owned(),
+                title: "Switch to Simulation".to_owned(),
+                narration: "Open Simulation workbench.".to_owned(),
+                action: StudioAction::UiClick {
+                    target_id: "rail.sim".to_owned(),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(true),
+                transition: None,
+                assert: Some(StepAssertion {
+                    workspace: Some("sim".to_owned()),
+                    ..Default::default()
+                }),
+            },
+            TrajectoryStep {
+                chapter: "01 Sim".to_owned(),
+                title: "Open Study Settings".to_owned(),
+                narration: "Select Study Settings in the Simulation browser.".to_owned(),
+                action: StudioAction::UiClick {
+                    target_id: "sim.browser.study-settings".to_owned(),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(true),
+                transition: None,
+                assert: Some(StepAssertion {
+                    workspace: Some("sim".to_owned()),
+                    ..Default::default()
+                }),
+            },
+            TrajectoryStep {
+                chapter: "01 Sim".to_owned(),
+                title: "Choose Modal Study".to_owned(),
+                narration: "Select Modal study from Study Type dropdown.".to_owned(),
+                action: StudioAction::UiSelectOption {
+                    trigger_id: "sim.study_kind".to_owned(),
+                    option_id: "sim.study_kind.modal".to_owned(),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(true),
+                transition: None,
+                assert: Some(StepAssertion {
+                    workspace: Some("sim".to_owned()),
+                    ..Default::default()
+                }),
+            },
+            TrajectoryStep {
+                chapter: "02 Motion".to_owned(),
+                title: "Switch to Motion".to_owned(),
+                narration: "Open Motion workbench.".to_owned(),
+                action: StudioAction::UiClick {
+                    target_id: "rail.motion".to_owned(),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(true),
+                transition: None,
+                assert: Some(StepAssertion {
+                    workspace: Some("motion".to_owned()),
+                    ..Default::default()
+                }),
+            },
+            TrajectoryStep {
+                chapter: "02 Motion".to_owned(),
+                title: "Open Motion Setup".to_owned(),
+                narration: "Open the Motion Setup inspector.".to_owned(),
+                action: StudioAction::UiClick {
+                    target_id: "tool.motion-setup".to_owned(),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(true),
+                transition: None,
+                assert: Some(StepAssertion {
+                    workspace: Some("motion".to_owned()),
+                    ..Default::default()
+                }),
+            },
+            TrajectoryStep {
+                chapter: "02 Motion".to_owned(),
+                title: "Set Duration".to_owned(),
+                narration: "Type 3.5 s into Duration and commit.".to_owned(),
+                action: StudioAction::UiType {
+                    target_id: "motion.duration".to_owned(),
+                    text: "3.5".to_owned(),
+                    submit: Some(true),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(true),
+                transition: None,
+                assert: Some(StepAssertion {
+                    workspace: Some("motion".to_owned()),
+                    ..Default::default()
+                }),
+            },
+            TrajectoryStep {
+                chapter: "02 Motion".to_owned(),
+                title: "Press Escape".to_owned(),
+                narration: "Send Escape key.".to_owned(),
+                action: StudioAction::UiKeyPress {
+                    key: "Escape".to_owned(),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 1_000,
+                motion: Some(false),
+                transition: None,
+                assert: Some(StepAssertion {
+                    workspace: Some("motion".to_owned()),
+                    ..Default::default()
+                }),
+            },
+        ],
+    };
+
+    let guard_custom = TempDirGuard(std::env::temp_dir().join(format!(
+        "calibr_ui_replay_custom_title_{}",
+        std::process::id()
+    )));
+    let guard_default = TempDirGuard(std::env::temp_dir().join(format!(
+        "calibr_ui_replay_default_title_{}",
+        std::process::id()
+    )));
+    let _ = fs::remove_dir_all(&guard_custom.0);
+    let _ = fs::remove_dir_all(&guard_default.0);
+
+    let report_custom = compile_trajectory(
+        &make_ui_traj(Some("cantilever-beam.calibr")),
+        &CompileTrajectoryOptions {
+            out_dir: guard_custom.0.clone(),
+            video: TrajectoryVideoMode::None,
+            reference_frames_dir: None,
+            strict_demo: true,
+            tempo: None,
+        },
+    )?;
+    assert!(
+        report_custom.passed,
+        "strict UI replay failed: {:?}",
+        report_custom.steps
+    );
+    assert_eq!(report_custom.failed_steps, 0);
+    assert_eq!(report_custom.total_steps, 7);
+    for step in &report_custom.steps {
+        verify_non_black_png(&guard_custom.0.join(&step.frame_path))?;
+        assert_eq!(step.checks.get("action"), Some(&true));
+    }
+
+    let report_default = compile_trajectory(
+        &make_ui_traj(None),
+        &CompileTrajectoryOptions {
+            out_dir: guard_default.0.clone(),
+            video: TrajectoryVideoMode::None,
+            reference_frames_dir: None,
+            strict_demo: true,
+            tempo: None,
+        },
+    )?;
+    assert!(report_default.passed);
+
+    let custom_png = fs::read(guard_custom.0.join(&report_custom.steps[0].frame_path))?;
+    let default_png = fs::read(guard_default.0.join(&report_default.steps[0].frame_path))?;
+    assert_ne!(
+        custom_png, default_png,
+        "custom trajectory.doc_title must update the rendered active tab label in TopBar"
+    );
     Ok(())
 }

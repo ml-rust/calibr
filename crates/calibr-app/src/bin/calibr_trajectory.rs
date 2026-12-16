@@ -48,6 +48,9 @@ enum Commands {
         /// Optional reference PNG directory (`step-XX.png`) for SSIM regression assertions.
         #[arg(long = "reference-frames")]
         reference_frames: Option<PathBuf>,
+        /// Optional playback speed multiplier (`0.0` skips waits, `1.0` nominal, `< 1.0` slower, `> 1.0` faster).
+        #[arg(long)]
+        tempo: Option<f64>,
     },
 }
 
@@ -76,12 +79,20 @@ pub fn run() -> ExitCode {
             out,
             video,
             reference_frames,
+            tempo,
         } => {
+            if let Some(t) = tempo
+                && (!t.is_finite() || t < 0.0)
+            {
+                eprintln!("calibr-trajectory error: --tempo must be finite and >= 0.0, got {t}");
+                return ExitCode::FAILURE;
+            }
             let opts = CompileTrajectoryOptions {
                 out_dir: out,
                 video: video.into(),
                 reference_frames_dir: reference_frames,
                 strict_demo: true,
+                tempo,
             };
             match compile_trajectory_file(&trajectory, &opts) {
                 Ok(report) => {

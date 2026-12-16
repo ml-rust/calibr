@@ -28,7 +28,7 @@ use super::choreography::{
 };
 use super::schedule::{DEFAULT_HEIGHT, DEFAULT_UI_SCALE, DEFAULT_WIDTH, build_step_schedules};
 #[cfg(feature = "video-export")]
-use super::schedule::{DEFAULT_MOTION_FPS, MIN_TICK_UNIT, StepSchedule, split_beat_frame_ticks};
+use super::schedule::{DEFAULT_MOTION_FPS, StepSchedule, split_beat_frame_ticks};
 use crate::components::CadIcon;
 use crate::render_studio::encode_rgba8_to_png;
 #[cfg(feature = "video-export")]
@@ -878,11 +878,15 @@ pub fn compile_trajectory(
             let cam_changed = state.workspace != WorkspaceMode::Drawing
                 && camera_changed(&pre_camera, &post_camera);
             let target_explode_factor = state.explode_factor;
+            let is_explode_trigger = matches!(
+                step.action,
+                StudioAction::ExplodeAuto | StudioAction::ExplodeSetFactor { .. }
+            ) || matches!(
+                &step.action,
+                StudioAction::UiClick { target_id } if target_id == "explode.auto"
+            );
             let is_explode_anim = step.motion == Some(true)
-                && matches!(
-                    step.action,
-                    StudioAction::ExplodeAuto | StudioAction::ExplodeSetFactor { .. }
-                )
+                && is_explode_trigger
                 && (target_explode_factor - pre_explode_factor).abs() > 1e-4
                 && !state.explode_steps.is_empty();
             let beat3_ptr = drag_end_pointer
@@ -928,8 +932,14 @@ pub fn compile_trajectory(
                 }
             }
 
+            let is_motion_play_trigger = matches!(step.action, StudioAction::MotionTogglePlay)
+                || matches!(
+                    &step.action,
+                    StudioAction::UiClick { target_id }
+                        if target_id == "lower_panel.timeline.play" || target_id == "motion.play"
+                );
             if step.motion == Some(true)
-                && matches!(step.action, StudioAction::MotionTogglePlay)
+                && is_motion_play_trigger
                 && state.motion.playing
                 && state
                     .motion

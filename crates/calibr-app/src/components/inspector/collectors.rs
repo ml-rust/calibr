@@ -55,6 +55,11 @@ pub(super) fn plain_opt(label: &str) -> SelectOption {
     SelectOption::new(label, label)
 }
 
+pub(super) fn opt_with_id_slug(prefix: &str, label: &str) -> SelectOption {
+    let slug = crate::automation::ui_semantic_slug(label).replace('-', "_");
+    SelectOption::new(label, label).with_semantic_id(format!("{prefix}.{slug}"))
+}
+
 pub(super) fn hole_standard_select_options() -> Vec<SelectOption> {
     vec![
         plain_opt("Custom"),

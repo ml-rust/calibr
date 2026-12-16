@@ -2,8 +2,9 @@ use calibr::assembly::{MateId, MateSpec};
 use dioxus_native::prelude::*;
 
 use super::collectors::{
-    hole_size_select_options, hole_standard_select_options, plain_opt, render_multi_part_collector,
-    render_single_part_collector, render_surface_sketch_selector, strip_matching_unit_suffix,
+    hole_size_select_options, hole_standard_select_options, opt_with_id_slug, plain_opt,
+    render_multi_part_collector, render_single_part_collector, render_surface_sketch_selector,
+    strip_matching_unit_suffix,
 };
 use super::part::{
     flat_checkbox_button, flat_readout_row, flat_row_class, flat_section_head, flat_select_row,
@@ -240,8 +241,10 @@ pub(super) fn render_tool_setup(
             if ts.kind == ToolSetupKind::AssemblyInsert {
                 {
                     let insert_source_opts = vec![
-                        plain_opt("ISO/ANSI Fastener"),
-                        plain_opt("Part File"),
+                        SelectOption::new("ISO/ANSI Fastener", "ISO/ANSI Fastener")
+                            .with_semantic_id("tool_setup.assembly_source.fastener"),
+                        SelectOption::new("Part File", "Part File")
+                            .with_semantic_id("tool_setup.assembly_source.part_file"),
                     ];
                     let selected_source = if ts.mode.is_empty() {
                         "ISO/ANSI Fastener".to_string()
@@ -618,24 +621,27 @@ pub(super) fn render_tool_setup(
                 {flat_section_head("Definition")}
                 if ts.kind == ToolSetupKind::AssemblyInsert && !ts.mode.eq_ignore_ascii_case("Part File") {
                     {
-                        let hardware_kind_opts = vec![
-                            plain_opt("ISO 4762 SHCS"),
-                            plain_opt("ASME B18.3 SHCS"),
-                            plain_opt("ASME B18.2.1 Hex Bolt"),
-                            plain_opt("ASME B18.2.2 Hex Nut"),
-                            plain_opt("ASME B18.21.1 Washer"),
-                            plain_opt("DIN 7991 Countersunk"),
-                        ];
+                        let hardware_kind_opts = [
+                            "ISO 4762 SHCS",
+                            "ASME B18.3 SHCS",
+                            "ASME B18.2.1 Hex Bolt",
+                            "ASME B18.2.2 Hex Nut",
+                            "ASME B18.21.1 Washer",
+                            "DIN 7991 Countersunk",
+                        ]
+                        .into_iter()
+                        .map(|lbl| opt_with_id_slug("tool_setup.assembly_hw_kind", lbl))
+                        .collect();
                         let is_asme = ts.assembly_insert_kind.starts_with("ASME");
                         let size_opts: Vec<SelectOption> = if is_asme {
                             ["#6-32", "#8-32", "#10-24", "1/4-20", "5/16-18", "3/8-16", "1/2-13"]
                                 .into_iter()
-                                .map(plain_opt)
+                                .map(|lbl| opt_with_id_slug("tool_setup.assembly_hw_size", lbl))
                                 .collect()
                         } else {
                             ["M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"]
                                 .into_iter()
-                                .map(plain_opt)
+                                .map(|lbl| opt_with_id_slug("tool_setup.assembly_hw_size", lbl))
                                 .collect()
                         };
                         let needs_length = !ts.assembly_insert_kind.contains("Nut")
@@ -722,7 +728,7 @@ pub(super) fn render_tool_setup(
                             "Symmetric",
                         ]
                         .into_iter()
-                        .map(plain_opt)
+                        .map(|lbl| opt_with_id_slug("tool_setup.mate_kind", lbl))
                         .collect();
                         let show_flip = matches!(
                             ts.mode.trim().to_ascii_lowercase().as_str(),

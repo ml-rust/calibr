@@ -4373,8 +4373,8 @@
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 5px;
-  padding-right: 6px;
+  gap: 4px;
+  padding-right: 4px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   color: var(--text-primary);
@@ -4415,7 +4415,7 @@
 }
 
 .virtual-tree-disclosure-spacer {
-  width: 16px;
+  width: 6px;
   height: 16px;
   flex-shrink: 0;
 }

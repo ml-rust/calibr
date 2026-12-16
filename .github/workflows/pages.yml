@@ -1,0 +1,78 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/calibr-web/**"
+      - "crates/calibr-studio-core/**"
+      - "crates/calibr-view/**"
+      - "crates/calibr-model/**"
+      - "crates/calibr-sim/**"
+      - "scripts/ci/build_web_wasm.sh"
+      - ".github/workflows/pages.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build calibr-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: pages
+
+      - name: Resolve wasm-bindgen version
+        id: wasm-bindgen
+        run: |
+          WB_VER="$(cargo metadata --format-version 1 | python3 -c 'import json, sys; pkgs = [p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "wasm-bindgen"]; assert pkgs, "wasm-bindgen not found in cargo metadata"; print(pkgs[0])')"
+          echo "Resolved wasm-bindgen version: ${WB_VER}"
+          echo "version=${WB_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install wasm-bindgen-cli
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
+
+      - name: Build calibr-web WASM bundle
+        run: bash scripts/ci/build_web_wasm.sh dist/calibr-web
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist/calibr-web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

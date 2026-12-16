@@ -2006,6 +2006,15 @@ impl StudioState {
                 },
                 actor,
             )?,
+            StudioAction::UiClick { .. }
+            | StudioAction::UiType { .. }
+            | StudioAction::UiSelectOption { .. }
+            | StudioAction::UiKeyPress { .. } => {
+                return Err(AppError::Cli(format!(
+                    "action `{}` requires a mounted UI renderer (`PersistentStudioRenderer`)",
+                    action.action_name()
+                )));
+            }
         };
 
         if !calibr_axp::is_tutorial_control_action(action)

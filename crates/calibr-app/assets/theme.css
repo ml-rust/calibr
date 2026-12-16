@@ -4087,7 +4087,7 @@
 }
 
 .shell-overlay-popover {
-  position: fixed;
+  position: absolute;
   display: flex;
   flex-direction: column;
   padding: 4px;

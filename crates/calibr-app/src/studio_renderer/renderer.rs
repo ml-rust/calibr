@@ -3,11 +3,18 @@ use std::sync::Arc;
 use anyrender::ImageRenderer as _;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::Document as _;
+use blitz_traits::events::{
+    BlitzImeEvent, BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, KeyState, MouseEventButton,
+    MouseEventButtons, Point, PointerCoords, PointerDetails, UiEvent,
+};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use calibr::view::ThemeMode;
 use dioxus_native::DioxusDocument;
 use dioxus_native::DocumentConfig;
 use dioxus_native::prelude::VirtualDom;
+use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
+    Code, Key, Location, Modifiers, NamedKey,
+};
 
 use super::digests::{prepare_render_state, state_render_digests};
 use super::pointer::{
@@ -273,6 +280,326 @@ impl PersistentStudioRenderer {
     #[must_use]
     pub fn rgba_buffer_stats(&self) -> (usize, usize) {
         (self.rgba.as_ptr() as usize, self.rgba.capacity())
+    }
+
+    /// Pulls live [`StudioState`] from the mounted `StudioRoot` signal back into `state`
+    /// and invalidates cached frame digests so the next `render_frame` reflects DOM mutations.
+    pub fn sync_state_from_mounted(&mut self, state: &mut StudioState) -> bool {
+        let Some(mut live) = self.mounted.read_state() else {
+            return false;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            live.automation_enabled = state.automation_enabled;
+            live.axp_host = state.axp_host.take();
+            live.viewport_bridge = state.viewport_bridge.take();
+            live.live_controller = state.live_controller.take();
+        }
+        *state = live;
+        self.last_dom_digest = None;
+        self.last_base_digest = None;
+        self.last_base_motion = None;
+        self.cached_output_key = None;
+        self.last_pointer_dirty_rect = None;
+        self.dom_overlay = None;
+        true
+    }
+
+    /// Polls pending Dioxus updates and settles Blitz layout until idle (up to 4 passes).
+    pub fn poll_and_settle(&mut self) {
+        for pass in 0..4 {
+            let changed = self.doc.poll(None);
+            self.doc.resolve_and_settle(0.0, None);
+            self.settle_count = self.settle_count.saturating_add(1);
+            if pass > 0 && !changed {
+                break;
+            }
+        }
+    }
+
+    /// Clicks the visible DOM element `target_id` through Blitz pointer events, settles layout,
+    /// and syncs DOM-driven state back into `state`.
+    ///
+    /// Returns the clicked center in physical framebuffer pixels `[x, y]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `target_id` is missing, disabled, hidden, outside the viewport,
+    /// or occluded by another element.
+    pub fn ui_click_id(
+        &mut self,
+        target_id: &str,
+        state: &mut StudioState,
+    ) -> Result<[f32; 2], String> {
+        let [cx, cy] = self.resolve_visible_element_center_logical(target_id, false)?;
+        self.dispatch_click_at_logical(cx, cy);
+        self.poll_and_settle();
+        let _ = self.sync_state_from_mounted(state);
+        Ok([cx * self.scale, cy * self.scale])
+    }
+
+    /// Clicks to focus the visible text input `target_id`, selects all and clears existing text,
+    /// enters `text` through real key/IME events, optionally presses `Enter`, settles, and syncs
+    /// live state back into `state`.
+    ///
+    /// Returns the clicked center in physical framebuffer pixels `[x, y]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `target_id` is missing, disabled, not an editable text input,
+    /// hidden, outside the viewport, or occluded.
+    pub fn ui_type_into_id(
+        &mut self,
+        target_id: &str,
+        text: &str,
+        submit: bool,
+        state: &mut StudioState,
+    ) -> Result<[f32; 2], String> {
+        let [cx, cy] = self.resolve_visible_element_center_logical(target_id, true)?;
+        self.dispatch_click_at_logical(cx, cy);
+        self.poll_and_settle();
+
+        #[cfg(target_os = "macos")]
+        let action_mod = Modifiers::META;
+        #[cfg(not(target_os = "macos"))]
+        let action_mod = Modifiers::CONTROL;
+
+        self.dispatch_key_down(Key::Character("a".into()), Code::KeyA, action_mod, None);
+        #[cfg(target_os = "macos")]
+        self.dispatch_key_down(
+            Key::Named(NamedKey::Delete),
+            Code::Delete,
+            Modifiers::empty(),
+            None,
+        );
+        #[cfg(not(target_os = "macos"))]
+        self.dispatch_key_down(
+            Key::Named(NamedKey::Backspace),
+            Code::Backspace,
+            Modifiers::empty(),
+            None,
+        );
+
+        self.doc
+            .handle_ui_event(UiEvent::Ime(BlitzImeEvent::Commit(text.to_owned())));
+        self.poll_and_settle();
+
+        if submit {
+            self.dispatch_key_down(
+                Key::Named(NamedKey::Enter),
+                Code::Enter,
+                Modifiers::empty(),
+                None,
+            );
+            self.poll_and_settle();
+        }
+
+        let _ = self.sync_state_from_mounted(state);
+        Ok([cx * self.scale, cy * self.scale])
+    }
+
+    /// Clicks the visible `PopoverSelect` trigger `trigger_id`, settles `#shell.overlay_portal`,
+    /// clicks `option_id`, settles again, and syncs live state back into `state`.
+    ///
+    /// Returns the clicked option center in physical framebuffer pixels `[x, y]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `trigger_id` fails to open `#shell.overlay_portal`, or if either
+    /// element is missing, disabled, hidden, outside the viewport, or occluded.
+    pub fn ui_select_popover_option(
+        &mut self,
+        trigger_id: &str,
+        option_id: &str,
+        state: &mut StudioState,
+    ) -> Result<[f32; 2], String> {
+        let [tx, ty] = self.resolve_visible_element_center_logical(trigger_id, false)?;
+        self.dispatch_click_at_logical(tx, ty);
+        self.poll_and_settle();
+
+        if self.element_rect_logical("shell.overlay_portal").is_none() {
+            return Err(format!(
+                "clicking trigger `{trigger_id}` did not open #shell.overlay_portal"
+            ));
+        }
+
+        let [ox, oy] = self.resolve_visible_element_center_logical(option_id, false)?;
+        self.dispatch_click_at_logical(ox, oy);
+        self.poll_and_settle();
+        let _ = self.sync_state_from_mounted(state);
+        Ok([ox * self.scale, oy * self.scale])
+    }
+
+    /// Sends a real `KeyDown` event for `key` (such as `"Enter"`, `"Escape"`, `"Tab"`,
+    /// `"Backspace"`, or a single character), settles Dioxus + Blitz, and syncs live state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `key` is empty or unsupported.
+    pub fn ui_key_press(&mut self, key: &str, state: &mut StudioState) -> Result<(), String> {
+        let (parsed_key, code, text) = parse_ui_key(key)?;
+        {
+            let mut inner = self.doc.inner.borrow_mut();
+            let focus_popover = matches!(parsed_key, Key::Named(NamedKey::Escape))
+                || inner.get_focussed_node_id().is_none();
+            if focus_popover
+                && let Some(popover_id) = inner.get_element_by_id("shell.overlay_popover")
+            {
+                inner.set_focus_to(popover_id);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(parsed_key, Key::Named(NamedKey::Backspace)) {
+            self.dispatch_key_down(parsed_key, code, Modifiers::empty(), text.as_deref());
+            self.doc
+                .handle_ui_event(UiEvent::AppleStandardKeybinding("deleteBackward:".into()));
+        } else {
+            self.dispatch_key_down(parsed_key, code, Modifiers::empty(), text.as_deref());
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.dispatch_key_down(parsed_key, code, Modifiers::empty(), text.as_deref());
+        self.poll_and_settle();
+        let _ = self.sync_state_from_mounted(state);
+        Ok(())
+    }
+
+    fn make_mouse_pointer_event(
+        x: f32,
+        y: f32,
+        button: MouseEventButton,
+        buttons: MouseEventButtons,
+    ) -> BlitzPointerEvent {
+        BlitzPointerEvent {
+            id: BlitzPointerId::mouse(),
+            is_primary: true,
+            coords: PointerCoords {
+                page_x: x,
+                page_y: y,
+                screen_x: x,
+                screen_y: y,
+                client_x: x,
+                client_y: y,
+            },
+            button,
+            buttons,
+            mods: Modifiers::empty(),
+            details: PointerDetails::default(),
+            element: Point { x, y },
+            active_pointers: Default::default(),
+        }
+    }
+
+    fn dispatch_click_at_logical(&mut self, cx: f32, cy: f32) {
+        self.doc
+            .handle_ui_event(UiEvent::PointerMove(Self::make_mouse_pointer_event(
+                cx,
+                cy,
+                MouseEventButton::Main,
+                MouseEventButtons::None,
+            )));
+        self.doc
+            .handle_ui_event(UiEvent::PointerDown(Self::make_mouse_pointer_event(
+                cx,
+                cy,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            )));
+        self.doc
+            .handle_ui_event(UiEvent::PointerUp(Self::make_mouse_pointer_event(
+                cx,
+                cy,
+                MouseEventButton::Main,
+                MouseEventButtons::None,
+            )));
+    }
+
+    fn dispatch_key_down(
+        &mut self,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+        text: Option<&str>,
+    ) {
+        self.doc.handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+            key,
+            code,
+            modifiers,
+            location: Location::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: KeyState::Pressed,
+            text: text.map(Into::into),
+        }));
+    }
+
+    fn resolve_visible_element_center_logical(
+        &self,
+        target_id: &str,
+        require_text_input: bool,
+    ) -> Result<[f32; 2], String> {
+        let inner = self.doc.inner.borrow();
+        let node_id = inner
+            .get_element_by_id(target_id)
+            .ok_or_else(|| format!("DOM element `{target_id}` not found"))?;
+        let node = inner
+            .get_node(node_id)
+            .ok_or_else(|| format!("DOM element `{target_id}` node missing"))?;
+        let el = node
+            .element_data()
+            .ok_or_else(|| format!("DOM node `{target_id}` is not an element"))?;
+        if el.attr(blitz_dom::local_name!("disabled")).is_some() {
+            return Err(format!("DOM element `{target_id}` is disabled"));
+        }
+        if require_text_input && el.text_input_data().is_none() {
+            return Err(format!(
+                "DOM element `{target_id}` is not an editable text input or textarea"
+            ));
+        }
+        let rect = inner
+            .get_client_bounding_rect(node_id)
+            .ok_or_else(|| format!("DOM element `{target_id}` has no layout bounding rect"))?;
+        let x = rect.x as f32;
+        let y = rect.y as f32;
+        let w = rect.width as f32;
+        let h = rect.height as f32;
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.5
+            || h <= 0.5
+        {
+            return Err(format!(
+                "DOM element `{target_id}` is not visible (rect [{x}, {y}, {w}, {h}])"
+            ));
+        }
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        if cx < 0.0 || cy < 0.0 || cx > self.logical_width as f32 || cy > self.logical_height as f32
+        {
+            return Err(format!(
+                "DOM element `{target_id}` center ({cx:.1}, {cy:.1}) is outside viewport {}x{}",
+                self.logical_width, self.logical_height
+            ));
+        }
+        let hit = inner.hit(cx, cy).ok_or_else(|| {
+            format!("DOM element `{target_id}` is not hittable at ({cx:.1}, {cy:.1})")
+        })?;
+        if !inner.node_chain(hit.node_id).contains(&node_id) {
+            let hit_desc = inner
+                .get_node(hit.node_id)
+                .and_then(|n| n.element_data())
+                .map(|el| {
+                    let id = el.id.as_deref().unwrap_or("");
+                    let cls = el.attr(blitz_dom::local_name!("class")).unwrap_or("");
+                    format!("<{} id=\"{id}\" class=\"{cls}\">", el.name.local)
+                })
+                .unwrap_or_else(|| format!("node#{}", hit.node_id));
+            return Err(format!(
+                "DOM element `{target_id}` is occluded at ({cx:.1}, {cy:.1}) by {hit_desc}"
+            ));
+        }
+        Ok([cx, cy])
     }
 
     /// Renders `state` into straight-alpha RGBA8 pixels, caching unchanged base frames and
@@ -560,5 +887,90 @@ impl PersistentStudioRenderer {
             rgba_pm,
         });
         Ok(())
+    }
+}
+
+fn parse_ui_key(raw: &str) -> Result<(Key, Code, Option<String>), String> {
+    if matches!(raw, " " | "Space" | "space") {
+        return Ok((
+            Key::Character(" ".into()),
+            Code::Space,
+            Some(" ".to_owned()),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ui_key_press key must not be empty".to_owned());
+    }
+    let named = match trimmed.to_ascii_lowercase().as_str() {
+        "enter" | "return" => Some((Key::Named(NamedKey::Enter), Code::Enter)),
+        "escape" | "esc" => Some((Key::Named(NamedKey::Escape), Code::Escape)),
+        "tab" => Some((Key::Named(NamedKey::Tab), Code::Tab)),
+        "backspace" => Some((Key::Named(NamedKey::Backspace), Code::Backspace)),
+        "delete" | "del" => Some((Key::Named(NamedKey::Delete), Code::Delete)),
+        "arrowup" | "up" => Some((Key::Named(NamedKey::ArrowUp), Code::ArrowUp)),
+        "arrowdown" | "down" => Some((Key::Named(NamedKey::ArrowDown), Code::ArrowDown)),
+        "arrowleft" | "left" => Some((Key::Named(NamedKey::ArrowLeft), Code::ArrowLeft)),
+        "arrowright" | "right" => Some((Key::Named(NamedKey::ArrowRight), Code::ArrowRight)),
+        "home" => Some((Key::Named(NamedKey::Home), Code::Home)),
+        "end" => Some((Key::Named(NamedKey::End), Code::End)),
+        _ => None,
+    };
+    if let Some((k, c)) = named {
+        return Ok((k, c, None));
+    }
+    let mut chars = raw.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        let text = ch.to_string();
+        return Ok((Key::Character(text.clone()), char_to_code(ch), Some(text)));
+    }
+    Err(format!("unsupported ui_key_press key `{raw}`"))
+}
+
+const fn char_to_code(ch: char) -> Code {
+    match ch.to_ascii_lowercase() {
+        'a' => Code::KeyA,
+        'b' => Code::KeyB,
+        'c' => Code::KeyC,
+        'd' => Code::KeyD,
+        'e' => Code::KeyE,
+        'f' => Code::KeyF,
+        'g' => Code::KeyG,
+        'h' => Code::KeyH,
+        'i' => Code::KeyI,
+        'j' => Code::KeyJ,
+        'k' => Code::KeyK,
+        'l' => Code::KeyL,
+        'm' => Code::KeyM,
+        'n' => Code::KeyN,
+        'o' => Code::KeyO,
+        'p' => Code::KeyP,
+        'q' => Code::KeyQ,
+        'r' => Code::KeyR,
+        's' => Code::KeyS,
+        't' => Code::KeyT,
+        'u' => Code::KeyU,
+        'v' => Code::KeyV,
+        'w' => Code::KeyW,
+        'x' => Code::KeyX,
+        'y' => Code::KeyY,
+        'z' => Code::KeyZ,
+        '0' => Code::Digit0,
+        '1' => Code::Digit1,
+        '2' => Code::Digit2,
+        '3' => Code::Digit3,
+        '4' => Code::Digit4,
+        '5' => Code::Digit5,
+        '6' => Code::Digit6,
+        '7' => Code::Digit7,
+        '8' => Code::Digit8,
+        '9' => Code::Digit9,
+        '.' => Code::Period,
+        '-' => Code::Minus,
+        '/' => Code::Slash,
+        ',' => Code::Comma,
+        '=' => Code::Equal,
+        ' ' => Code::Space,
+        _ => Code::Unidentified,
     }
 }

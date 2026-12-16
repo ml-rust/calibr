@@ -55,9 +55,20 @@ const THEME_CSS: &str = include_str!("../../assets/theme.css");
 static LIVE_ACTION_RECEIVER: std::sync::Mutex<Option<calibr_axp::LiveActionReceiver>> =
     std::sync::Mutex::new(None);
 
+type RootSnapshotFn = Box<dyn Fn() -> StudioState>;
+
 pub(crate) struct MountedRootHandle {
     pub(crate) pending_state: Rc<std::cell::RefCell<Option<StudioState>>>,
     pub(crate) waker: Rc<std::cell::RefCell<Option<std::task::Waker>>>,
+    pub(crate) snapshot_fn: Rc<std::cell::RefCell<Option<RootSnapshotFn>>>,
+}
+
+impl MountedRootHandle {
+    pub(crate) fn read_state(&self) -> Option<StudioState> {
+        let borrow = self.snapshot_fn.borrow();
+        let snapshot = borrow.as_ref()?;
+        Some(snapshot())
+    }
 }
 
 thread_local! {
@@ -600,11 +611,14 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         ViewportLiveSlice::new(&app)
     });
     let live_for_capture = viewport_live.clone();
+    let live_for_snapshot = viewport_live.clone();
     use_hook(|| {
         let should_capture = CAPTURE_MOUNTED_ROOT.with(std::cell::Cell::get);
         if should_capture {
             let pending_state = Rc::new(std::cell::RefCell::new(None::<StudioState>));
             let waker = Rc::new(std::cell::RefCell::new(None::<std::task::Waker>));
+            let snapshot_fn: Rc<std::cell::RefCell<Option<RootSnapshotFn>>> =
+                Rc::new(std::cell::RefCell::new(None));
             let pending_task = Rc::clone(&pending_state);
             let waker_task = Rc::clone(&waker);
             let mut state_sig = state;
@@ -626,10 +640,20 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     live_capture.reset_from_state(&app);
                 }
             });
+            let state_for_snapshot = state;
+            let live_snap = live_for_snapshot.clone();
+            *snapshot_fn.borrow_mut() = Some(Box::new(move || {
+                let mut snap = state_for_snapshot.peek().clone();
+                if live_snap.is_dirty() {
+                    live_snap.flush_to_state(&mut snap);
+                }
+                snap
+            }));
             PENDING_MOUNT_CAPTURE.with(|slot| {
                 *slot.borrow_mut() = Some(MountedRootHandle {
                     pending_state,
                     waker,
+                    snapshot_fn,
                 });
             });
         }

@@ -301,6 +301,19 @@ impl ViewportLiveSlice {
         }
     }
 
+    /// Returns `true` when any off-VDOM live viewport field has unflushed edits.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        let Ok(data) = self.data.lock() else {
+            return false;
+        };
+        data.camera_dirty
+            || data.hover_dirty
+            || data.sketch_dirty
+            || data.gizmo_dirty
+            || data.viewcube_hover_dirty
+    }
+
     /// Refreshes live fields from `state`, clearing dirty live overrides when external revisions
     /// (`scene_revision`, `sketch_revision`, `geometry_revision`, `layout_revision`, or active tab) change.
     pub fn sync_from_state_if_needed(&self, state: &StudioState) {

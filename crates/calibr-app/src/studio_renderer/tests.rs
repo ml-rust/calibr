@@ -2527,3 +2527,111 @@ fn g1d2_virtual_feature_tree_rollback_cascade_and_part_collectors_dom() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn ui_click_id_switches_workspace_via_real_dioxus_onclick() -> Result<(), String> {
+    let mut state = StudioState::blank();
+    assert_eq!(state.workspace, WorkspaceMode::Part);
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+    let frame_before = renderer.render_frame(&state, false, None)?.to_vec();
+
+    let clicked = renderer.ui_click_id("rail.assembly", &mut state)?;
+    assert!(clicked[0] > 0.0 && clicked[1] > 0.0);
+    assert_eq!(state.workspace, WorkspaceMode::Assembly);
+
+    let frame_after = renderer.render_frame(&state, false, None)?;
+    assert_ne!(
+        frame_before.as_slice(),
+        frame_after,
+        "clicking rail.assembly must re-render the Assembly workbench"
+    );
+    assert!(
+        renderer.ui_click_id("does.not.exist", &mut state).is_err(),
+        "missing DOM element must return a descriptive error"
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_click_and_type_drive_motion_slider_joint_through_dom_events() -> Result<(), String> {
+    use calibr::model::CstDocument;
+
+    use crate::motion::MotionJointKind;
+
+    let cst_src = concat!(
+        "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Plate\"\n",
+        "feature 1 sketch \"Sk1\" {\n    plane = xy\n    width = 20 mm\n    height = 20 mm\n}\n",
+        "feature 2 extrude \"Boss\" body=1 deps=1 {\n",
+        "    plane = xy\n    width = 20 mm\n    height = 20 mm\n    distance = 10 mm\n",
+        "}\n",
+    );
+    let mut state = StudioState::default();
+    state.history.doc = CstDocument::parse(cst_src).map_err(|e| e.to_string())?;
+    state.active_config_id = None;
+    let _ = state.evaluate_and_sync_scene().map_err(|e| e.to_string())?;
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+    let _ = renderer.ui_click_id("rail.motion", &mut state)?;
+    assert_eq!(state.workspace, WorkspaceMode::Motion);
+
+    let _ = renderer.ui_click_id("motion.add_slider", &mut state)?;
+    assert_eq!(state.motion.joints.len(), 1);
+    assert_eq!(state.motion.joints[0].kind, MotionJointKind::SliderForce);
+
+    let _ = renderer.ui_type_into_id("motion.joint_force", "0.015", true, &mut state)?;
+    assert!(
+        (state.motion.joints[0].force_n - 0.015).abs() < 1e-6,
+        "expected Slider force 0.015 after real DOM type+Enter, got {}",
+        state.motion.joints[0].force_n
+    );
+    let _ = renderer.render_frame(&state, false, None)?;
+    Ok(())
+}
+
+#[test]
+fn ui_select_popover_option_opens_portal_selects_option_and_escape_dismisses() -> Result<(), String>
+{
+    use calibr::sim::ElementOrder;
+
+    use crate::state::{InspectorPanel, SimBrowserSelection};
+
+    let mut state = StudioState::blank();
+    state.set_workspace(WorkspaceMode::Sim);
+    state.sim_setup.selected_node = SimBrowserSelection::GlobalMesh;
+    state.inspector = InspectorPanel::SimSetup;
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+    assert_eq!(state.sim_setup.element_order, ElementOrder::Tet4);
+
+    let _ = renderer.ui_click_id("sim.element_order", &mut state)?;
+    assert!(
+        renderer
+            .element_rect_physical("shell.overlay_portal")
+            .is_some(),
+        "clicking sim.element_order must open #shell.overlay_portal"
+    );
+    renderer.ui_key_press("Escape", &mut state)?;
+    assert!(
+        renderer
+            .element_rect_physical("shell.overlay_portal")
+            .is_none(),
+        "Escape key_press must close #shell.overlay_portal"
+    );
+
+    let opt_pos =
+        renderer.ui_select_popover_option("sim.element_order", "sim.order.tet10", &mut state)?;
+    assert!(opt_pos[0] > 0.0 && opt_pos[1] > 0.0);
+    assert_eq!(state.sim_setup.element_order, ElementOrder::Tet10Straight);
+    assert!(
+        renderer
+            .element_rect_physical("shell.overlay_portal")
+            .is_none(),
+        "selecting option must close #shell.overlay_portal"
+    );
+    let _ = renderer.render_frame(&state, false, None)?;
+    Ok(())
+}

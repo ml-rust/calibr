@@ -576,6 +576,7 @@ pub fn ShellOverlayPortal() -> Element {
                         portal.write().close();
                     },
                     div {
+                        id: "shell.overlay_popover",
                         class: "shell-overlay-popover",
                         tabindex: "0",
                         style: "left: {left_px:.1}px; top: {top_px:.1}px; width: {width_px:.1}px; max-height: {max_h_px:.1}px;",

@@ -30,10 +30,10 @@ fn flat_row_class() -> Option<String> {
     Some("inspector-flat-row field-row".to_owned())
 }
 
-const AXIS_PRESETS: [(&str, [f64; 3]); 3] = [
-    ("+X", [1.0, 0.0, 0.0]),
-    ("+Y", [0.0, 1.0, 0.0]),
-    ("+Z", [0.0, 0.0, 1.0]),
+const AXIS_PRESETS: [(&str, &str, [f64; 3]); 3] = [
+    ("motion.axis.x", "+X", [1.0, 0.0, 0.0]),
+    ("motion.axis.y", "+Y", [0.0, 1.0, 0.0]),
+    ("motion.axis.z", "+Z", [0.0, 0.0, 1.0]),
 ];
 
 /// Renders the `InspectorPanel::MotionSetup` body inside the right docked inspector.
@@ -117,12 +117,13 @@ fn joints_and_drivers_card(
                 }
             }
             div { style: "display: flex; flex-direction: row; flex-wrap: wrap; gap: 4px; margin-bottom: 6px;",
-                for (lbl, kind_slug) in [
-                    ("+ Revolute", "revolute"),
-                    ("+ Slider", "slider"),
-                    ("+ Spring", "spring_damper"),
+                for (btn_id, lbl, kind_slug) in [
+                    ("motion.add_revolute", "+ Revolute", "revolute"),
+                    ("motion.add_slider", "+ Slider", "slider"),
+                    ("motion.add_spring", "+ Spring", "spring_damper"),
                 ] {
                     button {
+                        id: "{btn_id}",
                         key: "motion-add-{kind_slug}",
                         class: "secondary-btn",
                         disabled: first_child_id.is_none(),
@@ -248,8 +249,9 @@ fn joints_and_drivers_card(
                     }
                 }
                 div { class: "segmented-control",
-                    for (lbl, ax) in AXIS_PRESETS {
+                    for (axis_id, lbl, ax) in AXIS_PRESETS {
                         button {
+                            id: "{axis_id}",
                             key: "motion-axis-{lbl}",
                             class: if (joint.axis[0] - ax[0]).abs() < 0.05
                                 && (joint.axis[1] - ax[1]).abs() < 0.05
@@ -271,7 +273,7 @@ fn joints_and_drivers_card(
                 match joint.kind {
                     MotionJointKind::RevoluteMotor => rsx! {
                         UnitExprInput {
-                            id: Some("motion.torque".to_owned()),
+                            id: Some("motion.joint_force".to_owned()),
                             label: "Torque".to_owned(),
                             value: format!("{:.2}", joint.motor_torque_nm),
                             unit: "N·m".to_owned(),
@@ -295,7 +297,7 @@ fn joints_and_drivers_card(
                     },
                     MotionJointKind::SliderForce => rsx! {
                         UnitExprInput {
-                            id: Some("motion.force".to_owned()),
+                            id: Some("motion.joint_force".to_owned()),
                             label: "Force".to_owned(),
                             value: format!("{:.3}", joint.force_n),
                             unit: "N".to_owned(),

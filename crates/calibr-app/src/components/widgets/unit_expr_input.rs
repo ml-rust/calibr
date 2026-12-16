@@ -1,5 +1,8 @@
 //! Class A [`UnitExprInput`] primitive (inset expression box + focus ring + trailing unit badge).
 
+use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
+    Key as KbKey, NamedKey as KbNamedKey,
+};
 use dioxus_native::prelude::*;
 
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
@@ -157,8 +160,18 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                         }
                     },
                     onkeydown: move |evt: KeyboardEvent| {
+                        let key = evt.key();
                         if let Some(cb) = &on_key_down {
                             cb.call(evt);
+                        } else if props.commit_on_blur
+                            && key == KbKey::Named(KbNamedKey::Enter)
+                            && let Some(val) = draft.write().take()
+                            && let Some(cb) = &on_commit
+                        {
+                            if !*is_focused.read() {
+                                frozen_key_val.set(None);
+                            }
+                            cb.call(val);
                         }
                     },
                 }

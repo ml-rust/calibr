@@ -1582,7 +1582,7 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
     assert_eq!(traj.theme.as_deref(), Some("light"));
 
     let mut chapters: Vec<&str> = Vec::new();
-    for step in &traj.steps {
+    for (idx, step) in traj.steps.iter().enumerate() {
         if chapters.last().copied() != Some(step.chapter.as_str()) {
             chapters.push(step.chapter.as_str());
         }
@@ -1595,8 +1595,52 @@ fn ai_closed_loop_optimize_1440p60_validates_and_replays_cleanly()
             "step `{}` has blank target_semantic_id",
             step.title
         );
+        let pace_ms = pace_wpm_ms(&step.narration, traj.pace_wpm);
+        let tr_ms = step.transition.map_or(0, |t| {
+            t.glide_ms
+                .saturating_add(t.click_ms)
+                .saturating_add(t.camera_ms)
+        });
+        assert!(
+            step.duration_ms >= pace_ms.saturating_add(tr_ms),
+            "step {} (`{}`) duration_ms ({}) < pace_wpm_ms ({pace_ms}) + transition ({tr_ms})",
+            idx + 1,
+            step.title,
+            step.duration_ms
+        );
     }
     assert_eq!(chapters.len(), 4, "expected 4 chapters, got {chapters:?}");
+    assert!(
+        traj.steps.iter().any(|s| matches!(
+            &s.action,
+            StudioAction::UiClick { target_id } if target_id == "sim.browser.material.0"
+        )),
+        "Demo 2 must select sim.browser.material.0 before assigning Aluminum 6061-T6"
+    );
+    assert!(
+        traj.steps.iter().any(|s| matches!(
+            &s.action,
+            StudioAction::UiClick { target_id } if target_id == "sim.mesh.generate"
+        )),
+        "Demo 2 must click sim.mesh.generate button directly"
+    );
+    assert!(
+        traj.steps.iter().any(|s| matches!(
+            &s.action,
+            StudioAction::UiSelectOption { trigger_id, option_id }
+                if trigger_id == "sim.browser.supports.add"
+                    && option_id == "sim.browser.supports.add.fixed"
+        )),
+        "Demo 2 must open Supports + -> Fixed explicitly"
+    );
+    assert!(
+        traj.steps.iter().any(|s| matches!(
+            &s.action,
+            StudioAction::UiType { target_id, text, .. }
+                if target_id == "sim.fos_limit" && text == "2.5"
+        )),
+        "Demo 2 must set sim.fos_limit to 2.5 via real UI typing"
+    );
 
     let schedules = build_step_schedules(&traj, 1.0);
     for sched in &schedules {
@@ -2545,6 +2589,142 @@ fn compile_trajectory_applies_doc_title_and_replays_ui_actions_in_strict_demo_mo
     assert_ne!(
         custom_png, default_png,
         "custom trajectory.doc_title must update the rendered active tab label in TopBar"
+    );
+    Ok(())
+}
+
+#[test]
+fn ai_closed_loop_optimize_1440p60_zero_tempo_clears_unmounted_cursor_and_shows_user_prompt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let traj_path =
+        repo_root().join("scenarios/tutorials/ai_closed_loop_optimize_1440p60.trajectory.json");
+    let traj = Trajectory::from_json_str(&fs::read_to_string(&traj_path)?)?;
+    let finish_idx = traj
+        .steps
+        .iter()
+        .position(|s| {
+            matches!(
+                &s.action,
+                StudioAction::UiClick { target_id } if target_id == "tool.finish-sketch"
+            )
+        })
+        .ok_or("missing tool.finish-sketch step")?;
+    let opt_idx = traj
+        .steps
+        .iter()
+        .position(|s| matches!(s.action, StudioAction::AssistantOptimizeDesign { .. }))
+        .ok_or("missing AssistantOptimizeDesign step")?;
+
+    let guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "calibr_zero_tempo_cursor_prompt_{}",
+        std::process::id()
+    )));
+    let _ = fs::remove_dir_all(&guard.0);
+    let report = compile_trajectory_file(
+        &traj_path,
+        &CompileTrajectoryOptions {
+            out_dir: guard.0.clone(),
+            video: TrajectoryVideoMode::None,
+            reference_frames_dir: None,
+            strict_demo: true,
+            tempo: Some(0.0),
+        },
+    )?;
+    assert!(
+        report.passed,
+        "zero-tempo compile failed: {:?}",
+        report.steps
+    );
+
+    // Build pointer-free state after Step 03 (`tool.finish-sketch`) and compare the `tool.mirror`
+    // region against the compiled PNG to ensure no stale cursor overlaps `Mirror`.
+    let mut clean_state = StudioState::blank();
+    clean_state.apply_resolved_theme(calibr::view::ThemeMode::Light);
+    clean_state.doc_title = "cantilever-beam.calibr".to_owned();
+    if let Some(tab) = clean_state.open_tabs.first_mut() {
+        tab.title = "cantilever-beam.calibr".to_owned();
+    }
+    let init_m = compute_layout(&clean_state, 1280, 720);
+    clean_state.set_viewport_size(init_m.viewport_rect[2], init_m.viewport_rect[3]);
+    let mut clean_renderer = PersistentStudioRenderer::new(&clean_state, 1280, 720, 2.0)?;
+    for step in &traj.steps[..=finish_idx] {
+        replay_action_via_renderer(&mut clean_renderer, &mut clean_state, &step.action)?;
+        if let Some(cam) = &step.camera {
+            apply_trajectory_camera(&mut clean_state, cam)?;
+        }
+    }
+    let clean_rgba = clean_renderer
+        .render_frame(&clean_state, false, None)?
+        .to_vec();
+    let mirror_rect = clean_renderer
+        .element_rect_physical("tool.mirror")
+        .ok_or("missing tool.mirror after finishing sketch")?;
+
+    let step3_png = fs::read(guard.0.join(&report.steps[finish_idx].frame_path))?;
+    let dec = png::Decoder::new(Cursor::new(&step3_png));
+    let mut reader = dec.read_info()?;
+    let mut step3_rgba = vec![0u8; reader.output_buffer_size().ok_or("PNG buffer overflow")?];
+    let info = reader.next_frame(&mut step3_rgba)?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let x0 = (mirror_rect[0].floor().max(0.0) as usize).min(w);
+    let y0 = (mirror_rect[1].floor().max(0.0) as usize).min(h);
+    let x1 = ((mirror_rect[0] + mirror_rect[2]).ceil().max(0.0) as usize).min(w);
+    let y1 = ((mirror_rect[1] + mirror_rect[3]).ceil().max(0.0) as usize).min(h);
+    for y in y0..y1 {
+        let row_start = (y * w + x0) * 4;
+        let row_end = (y * w + x1) * 4;
+        assert_eq!(
+            &step3_rgba[row_start..row_end],
+            &clean_rgba[row_start..row_end],
+            "stale synthetic pointer leaked over tool.mirror at row {y}"
+        );
+    }
+
+    // Build state at `opt_idx` WITHOUT calling `stage_assistant_optimize_prompt` and confirm
+    // `step-XX.png` visually renders the user optimization prompt bubble inside the chat thread.
+    let mut no_prompt_state = StudioState::blank();
+    no_prompt_state.apply_resolved_theme(calibr::view::ThemeMode::Light);
+    no_prompt_state.doc_title = "cantilever-beam.calibr".to_owned();
+    if let Some(tab) = no_prompt_state.open_tabs.first_mut() {
+        tab.title = "cantilever-beam.calibr".to_owned();
+    }
+    no_prompt_state.set_viewport_size(init_m.viewport_rect[2], init_m.viewport_rect[3]);
+    let mut no_prompt_renderer = PersistentStudioRenderer::new(&no_prompt_state, 1280, 720, 2.0)?;
+    for step in &traj.steps[..=opt_idx] {
+        replay_action_via_renderer(&mut no_prompt_renderer, &mut no_prompt_state, &step.action)?;
+        if let Some(cam) = &step.camera {
+            apply_trajectory_camera(&mut no_prompt_state, cam)?;
+        }
+    }
+    let no_prompt_rgba = no_prompt_renderer
+        .render_frame(&no_prompt_state, false, None)?
+        .to_vec();
+    let opt_png = fs::read(guard.0.join(&report.steps[opt_idx].frame_path))?;
+    let opt_dec = png::Decoder::new(Cursor::new(&opt_png));
+    let mut opt_reader = opt_dec.read_info()?;
+    let mut opt_rgba = vec![
+        0u8;
+        opt_reader
+            .output_buffer_size()
+            .ok_or("PNG buffer overflow")?
+    ];
+    let opt_info = opt_reader.next_frame(&mut opt_rgba)?;
+    assert_eq!(opt_info.width, 2560);
+    assert_eq!(opt_info.height, 1440);
+    // The upper region of `.copilot-scroll-chat` (around y=170..260, x=1100..1860 physical)
+    // must differ from prompt-less output when the user optimization bubble renders.
+    let mut chat_diff_pixels = 0usize;
+    for y in 160..280 {
+        for x in 1100..1860 {
+            let off = (y * 2560 + x) * 4;
+            if opt_rgba[off..off + 3] != no_prompt_rgba[off..off + 3] {
+                chat_diff_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        chat_diff_pixels > 200,
+        "expected user optimization prompt bubble pixels at tempo=0.0, got diff={chat_diff_pixels}"
     );
     Ok(())
 }

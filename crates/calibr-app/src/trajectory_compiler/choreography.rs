@@ -1076,10 +1076,10 @@ where
     let _ = renderer.render_frame(state, false, None)?;
     let collector_and_pick_reserve = sched.scale_ticks(2_000);
     let plus_spec = match target_kind {
-        SimCollectorTarget::Fixed => {
+        SimCollectorTarget::Fixed if state.sim_setup.supports.is_empty() => {
             Some(("sim.browser.supports.add", "sim.browser.supports.add.fixed"))
         }
-        SimCollectorTarget::Load => Some((
+        SimCollectorTarget::Load if state.sim_setup.loads.is_empty() => Some((
             "sim.browser.loads.add",
             "sim.browser.loads.add.distributed_force",
         )),

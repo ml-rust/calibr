@@ -665,17 +665,16 @@ pub fn compile_trajectory(
             }
             #[cfg(not(feature = "video-export"))]
             let _ = (collector_id, target_kind, face_set);
-        } else if has_step_motion
-            && let StudioAction::AssistantOptimizeDesign {
-                min_fos,
-                max_disp_mm,
-                max_mass_g,
-                target_param,
-                ..
-            } = &step.action
+        } else if let StudioAction::AssistantOptimizeDesign {
+            min_fos,
+            max_disp_mm,
+            max_mass_g,
+            target_param,
+            ..
+        } = &step.action
         {
             #[cfg(feature = "video-export")]
-            if let Some((ref mut recorder, _)) = video_state {
+            if has_step_motion && let Some((ref mut recorder, _)) = video_state {
                 let outcome = run_assistant_optimize_choreography(
                     &mut renderer,
                     &mut state,
@@ -708,9 +707,19 @@ pub fn compile_trajectory(
                     *max_mass_g,
                     target_param.as_deref(),
                 );
+                let _ = renderer.render_frame(&state, false, None)?;
+                drag_end_pointer = resolve_step_pointer_pos(
+                    &renderer,
+                    &state,
+                    phys_w,
+                    phys_h,
+                    scale,
+                    "assistant.send",
+                );
             }
             #[cfg(not(feature = "video-export"))]
             {
+                let _ = has_step_motion;
                 stage_assistant_optimize_prompt(
                     &mut state,
                     *min_fos,
@@ -816,7 +825,10 @@ pub fn compile_trajectory(
                 StudioAction::UiClick { target_id } => {
                     match renderer.ui_click_id(target_id, &mut state) {
                         Ok(pos) => {
-                            drag_end_pointer = Some(pos);
+                            drag_end_pointer = renderer
+                                .element_rect_physical(target_id)
+                                .is_some()
+                                .then_some(pos);
                             Ok(())
                         }
                         Err(err) => Err(err),
@@ -889,13 +901,21 @@ pub fn compile_trajectory(
                 && is_explode_trigger
                 && (target_explode_factor - pre_explode_factor).abs() > 1e-4
                 && !state.explode_steps.is_empty();
-            let beat3_ptr = drag_end_pointer
-                .or(pre_target_pos)
-                .map(|pos| SyntheticPointer {
-                    x: pos[0],
-                    y: pos[1],
-                    click_progress: None,
-                });
+            let ui_click_unmounted = matches!(
+                &step.action,
+                StudioAction::UiClick { target_id }
+                    if drag_end_pointer.is_none() && renderer.element_rect_physical(target_id).is_none()
+            );
+            let beat3_ptr = if ui_click_unmounted {
+                None
+            } else {
+                drag_end_pointer.or(pre_target_pos)
+            }
+            .map(|pos| SyntheticPointer {
+                x: pos[0],
+                y: pos[1],
+                click_progress: None,
+            });
 
             if is_explode_anim {
                 animate_explode_step(

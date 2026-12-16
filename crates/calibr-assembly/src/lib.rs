@@ -19,10 +19,11 @@ pub use bom::{BomDiff, BomKind, BomLine, BomTable, diff_boms, generate_ebom, gen
 pub use error::AssemblyError;
 pub use exploded::{ExplodedResult, ExplodedStep, ExplodedView, compute_exploded_view};
 pub use hardware::{
-    AutoDropConfig, AutoDropStack, HardwareKind, HardwareSpec, ImperialFastenerSize,
-    asme_hex_bolt_spec, asme_hex_nut_spec, asme_plain_washer_spec, asme_shcs_spec,
-    auto_drop_fastener_stack, auto_size_shcs_for_hole, circlip_spec, din_countersunk_screw_spec,
-    flanged_pipe_fitting_spec, generate_hardware_solid, multi_ring_bearing_spec,
+    AutoDropConfig, AutoDropStack, HardwareDimensions, HardwareKind, HardwareSpec,
+    ImperialFastenerSize, asme_hex_bolt_spec, asme_hex_nut_spec, asme_plain_washer_spec,
+    asme_shcs_spec, auto_drop_fastener_stack, auto_size_shcs_for_hole, circlip_spec,
+    din_countersunk_screw_spec, flanged_pipe_fitting_spec, generate_hardware_solid,
+    multi_ring_bearing_spec, resolve_hardware_dimensions,
 };
 pub use ids::{ComponentId, ExplodedStepId, InstanceId, JointId, MateId};
 pub use interference::{

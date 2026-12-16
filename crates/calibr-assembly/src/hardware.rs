@@ -1134,6 +1134,296 @@ fn hex_nut_dimensions(thread_d: f64) -> (f64, f64) {
     }
 }
 
+/// Exact resolved geometric dimensions in millimetres for a [`HardwareKind`],
+/// derived directly from the ISO/ASME solid builder tables.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HardwareDimensions {
+    /// Socket head cap screw (`ISO 4762` / `ASME B18.3`).
+    SocketHeadCapScrew {
+        /// Nominal thread diameter in millimetres.
+        thread_d_mm: f64,
+        /// Nominal under-head shank length in millimetres.
+        length_mm: f64,
+        /// Cylindrical head outer diameter in millimetres.
+        head_d_mm: f64,
+        /// Cylindrical head height in millimetres.
+        head_h_mm: f64,
+        /// Hex socket width across flats in millimetres.
+        socket_af_mm: f64,
+        /// Hex socket axial depth in millimetres.
+        socket_depth_mm: f64,
+        /// Close clearance hole diameter in millimetres, when in the standard table.
+        clear_close_mm: Option<f64>,
+    },
+    /// Hexagon head bolt (`ISO 4017` / `ASME B18.2.1`).
+    HexBolt {
+        /// Nominal thread diameter in millimetres.
+        thread_d_mm: f64,
+        /// Nominal under-head shank length in millimetres.
+        length_mm: f64,
+        /// Hex head width across flats in millimetres.
+        hex_af_mm: f64,
+        /// Hex head width across corners in millimetres.
+        hex_ac_mm: f64,
+        /// Hex head height in millimetres.
+        head_h_mm: f64,
+        /// Close clearance hole diameter in millimetres, when in the standard table.
+        clear_close_mm: Option<f64>,
+    },
+    /// Hexagon nut (`ISO 4032` / `ASME B18.2.2`).
+    HexNut {
+        /// Nominal thread diameter in millimetres.
+        thread_d_mm: f64,
+        /// Hex nut width across flats in millimetres.
+        hex_af_mm: f64,
+        /// Hex nut width across corners in millimetres.
+        hex_ac_mm: f64,
+        /// Hex nut thickness in millimetres.
+        nut_h_mm: f64,
+    },
+    /// Plain flat washer (`ISO 7089` / `ASME B18.21.1`).
+    PlainWasher {
+        /// Nominal fastener diameter in millimetres.
+        nominal_d_mm: f64,
+        /// Washer inner bore diameter in millimetres.
+        inner_d_mm: f64,
+        /// Washer outer diameter in millimetres.
+        outer_d_mm: f64,
+        /// Washer thickness in millimetres.
+        thickness_mm: f64,
+    },
+    /// Flat-head countersunk socket screw (`DIN 7991` / `ISO 10642`).
+    FlatHeadCountersunkScrew {
+        /// Nominal thread diameter in millimetres.
+        thread_d_mm: f64,
+        /// Overall screw length from flush head top to tip in millimetres.
+        length_mm: f64,
+        /// Conical head top outer diameter in millimetres.
+        head_d_mm: f64,
+        /// Conical head axial height in millimetres.
+        head_h_mm: f64,
+        /// Included countersink cone angle in degrees.
+        head_angle_deg: f64,
+        /// Socket bore diameter in millimetres.
+        socket_d_mm: f64,
+        /// Socket axial depth in millimetres.
+        socket_depth_mm: f64,
+        /// Close clearance hole diameter in millimetres, when in the standard table.
+        clear_close_mm: Option<f64>,
+    },
+    /// Parallel cylindrical dowel pin (`ISO 2338`).
+    DowelPin {
+        /// Pin outer diameter in millimetres.
+        diameter_mm: f64,
+        /// Overall pin length in millimetres.
+        length_mm: f64,
+    },
+    /// Radial ball bearing envelope (`ISO 15`).
+    BallBearing {
+        /// Inner bore diameter in millimetres.
+        bore_d_mm: f64,
+        /// Outer race diameter in millimetres.
+        outer_d_mm: f64,
+        /// Axial width in millimetres.
+        width_mm: f64,
+    },
+    /// Elastomeric O-ring (`AS568`).
+    ORing {
+        /// Unstretched inner diameter in millimetres.
+        inner_d_mm: f64,
+        /// Cross-section cord diameter in millimetres.
+        cross_section_mm: f64,
+    },
+    /// Retaining ring (`DIN 471` / `DIN 472`).
+    Circlip {
+        /// Shaft or bore diameter in millimetres.
+        shaft_or_bore_d_mm: f64,
+        /// Axial ring thickness in millimetres.
+        thickness_mm: f64,
+        /// Radial section width in millimetres.
+        radial_width_mm: f64,
+        /// Angular gap opening in degrees.
+        gap_angle_deg: f64,
+        /// Internal bore circlip flag.
+        internal: bool,
+    },
+    /// Flanged pipe fitting (`ASME B16.5` / `EN 1092-1`).
+    FlangedPipeFitting {
+        /// Pipe neck outer diameter in millimetres.
+        pipe_od_mm: f64,
+        /// Through-bore inner diameter in millimetres.
+        pipe_id_mm: f64,
+        /// Flange outer diameter in millimetres.
+        flange_od_mm: f64,
+        /// Flange thickness in millimetres.
+        flange_thickness_mm: f64,
+        /// Hub neck axial length in millimetres.
+        neck_length_mm: f64,
+    },
+    /// Multi-ring radial ball bearing (`ISO 15`).
+    MultiRingBearing {
+        /// Inner bore diameter in millimetres.
+        bore_d_mm: f64,
+        /// Outer race diameter in millimetres.
+        outer_d_mm: f64,
+        /// Overall bearing width in millimetres.
+        width_mm: f64,
+        /// Radial race wall thickness in millimetres.
+        race_thickness_mm: f64,
+        /// Axial shield inset in millimetres.
+        shield_recess_mm: f64,
+    },
+}
+
+/// Resolves exact geometric dimensions in millimetres for `kind` using the same ISO/ASME
+/// tables and formulas used by [`generate_hardware_solid`].
+#[must_use]
+pub fn resolve_hardware_dimensions(kind: HardwareKind) -> HardwareDimensions {
+    match kind {
+        HardwareKind::SocketHeadCapScrew {
+            thread_d_mm,
+            length_mm,
+        } => {
+            let (head_d_mm, head_h_mm, socket_af_mm) = shcs_dimensions(thread_d_mm);
+            HardwareDimensions::SocketHeadCapScrew {
+                thread_d_mm,
+                length_mm,
+                head_d_mm,
+                head_h_mm,
+                socket_af_mm,
+                socket_depth_mm: 0.5 * head_h_mm,
+                clear_close_mm: lookup_metric_entry(thread_d_mm).map(|e| e.clear_close),
+            }
+        }
+        HardwareKind::HexBolt {
+            thread_d_mm,
+            length_mm,
+        } => {
+            let (hex_af_mm, head_h_mm) = hex_bolt_dimensions(thread_d_mm);
+            HardwareDimensions::HexBolt {
+                thread_d_mm,
+                length_mm,
+                hex_af_mm,
+                hex_ac_mm: 2.0 * hex_af_mm / 3.0_f64.sqrt(),
+                head_h_mm,
+                clear_close_mm: lookup_metric_entry(thread_d_mm).map(|e| e.clear_close),
+            }
+        }
+        HardwareKind::HexNut { thread_d_mm } => {
+            let (hex_af_mm, nut_h_mm) = hex_nut_dimensions(thread_d_mm);
+            HardwareDimensions::HexNut {
+                thread_d_mm,
+                hex_af_mm,
+                hex_ac_mm: 2.0 * hex_af_mm / 3.0_f64.sqrt(),
+                nut_h_mm,
+            }
+        }
+        HardwareKind::PlainWasher { nominal_d_mm } => {
+            let (inner_d_mm, outer_d_mm, thickness_mm) = washer_dimensions(nominal_d_mm);
+            HardwareDimensions::PlainWasher {
+                nominal_d_mm,
+                inner_d_mm,
+                outer_d_mm,
+                thickness_mm,
+            }
+        }
+        HardwareKind::FlatHeadCountersunkScrew {
+            thread_d_mm,
+            length_mm,
+            head_angle_deg,
+        } => {
+            let (head_d_mm, head_h_mm, socket_d_mm, socket_depth_mm) =
+                countersunk_dimensions(thread_d_mm, length_mm, head_angle_deg);
+            HardwareDimensions::FlatHeadCountersunkScrew {
+                thread_d_mm,
+                length_mm,
+                head_d_mm,
+                head_h_mm,
+                head_angle_deg,
+                socket_d_mm,
+                socket_depth_mm,
+                clear_close_mm: lookup_metric_entry(thread_d_mm).map(|e| e.clear_close),
+            }
+        }
+        HardwareKind::DowelPin {
+            diameter_mm,
+            length_mm,
+        } => HardwareDimensions::DowelPin {
+            diameter_mm,
+            length_mm,
+        },
+        HardwareKind::BallBearing {
+            bore_d_mm,
+            outer_d_mm,
+            width_mm,
+        } => HardwareDimensions::BallBearing {
+            bore_d_mm,
+            outer_d_mm,
+            width_mm,
+        },
+        HardwareKind::ORing {
+            inner_d_mm,
+            cross_section_mm,
+        } => HardwareDimensions::ORing {
+            inner_d_mm,
+            cross_section_mm,
+        },
+        HardwareKind::Circlip {
+            shaft_or_bore_d_mm,
+            thickness_mm,
+            radial_width_mm,
+            gap_angle_deg,
+            internal,
+        } => HardwareDimensions::Circlip {
+            shaft_or_bore_d_mm,
+            thickness_mm,
+            radial_width_mm,
+            gap_angle_deg,
+            internal,
+        },
+        HardwareKind::FlangedPipeFitting {
+            pipe_od_mm,
+            pipe_id_mm,
+            flange_od_mm,
+            flange_thickness_mm,
+            neck_length_mm,
+        } => HardwareDimensions::FlangedPipeFitting {
+            pipe_od_mm,
+            pipe_id_mm,
+            flange_od_mm,
+            flange_thickness_mm,
+            neck_length_mm,
+        },
+        HardwareKind::MultiRingBearing {
+            bore_d_mm,
+            outer_d_mm,
+            width_mm,
+            race_thickness_mm,
+            shield_recess_mm,
+        } => HardwareDimensions::MultiRingBearing {
+            bore_d_mm,
+            outer_d_mm,
+            width_mm,
+            race_thickness_mm,
+            shield_recess_mm,
+        },
+    }
+}
+
+fn countersunk_dimensions(
+    thread_d_mm: f64,
+    length_mm: f64,
+    head_angle_deg: f64,
+) -> (f64, f64, f64, f64) {
+    let r_shank = 0.5 * thread_d_mm;
+    let r_head = thread_d_mm;
+    let half_angle_rad = (0.5 * head_angle_deg).to_radians();
+    let head_h = (r_head - r_shank) / half_angle_rad.tan();
+    let r_socket = (0.3 * thread_d_mm).min(0.6 * r_shank);
+    let socket_depth = (0.55 * head_h).min(0.5 * length_mm);
+    (2.0 * r_head, head_h, 2.0 * r_socket, socket_depth)
+}
+
 fn washer_dimensions(nominal_d: f64) -> (f64, f64, f64) {
     if let Some(entry) = lookup_metric_entry(nominal_d) {
         (entry.washer_id, entry.washer_od, entry.washer_h)
@@ -1310,17 +1600,16 @@ fn build_countersunk_screw_solid(
             "FlatHeadCountersunkScrew head_angle_deg must be in (30, 150), got {head_angle_deg}"
         )));
     }
+    let (head_d, head_h, socket_d, socket_depth) =
+        countersunk_dimensions(thread_d_mm, length_mm, head_angle_deg);
     let r_shank = 0.5 * thread_d_mm;
-    let r_head = thread_d_mm;
-    let half_angle_rad = (0.5 * head_angle_deg).to_radians();
-    let head_h = (r_head - r_shank) / half_angle_rad.tan();
+    let r_head = 0.5 * head_d;
     if length_mm <= head_h + 1e-3 {
         return Err(AssemblyError::InvalidParameter(format!(
             "FlatHeadCountersunkScrew length_mm ({length_mm}) must exceed head height ({head_h:.3})"
         )));
     }
-    let r_socket = (0.3 * thread_d_mm).min(0.6 * r_shank);
-    let socket_depth = (0.55 * head_h).min(0.5 * length_mm);
+    let r_socket = 0.5 * socket_d;
 
     let outer = ProfileLoop2d::polygon(&[
         [0.0, -length_mm],

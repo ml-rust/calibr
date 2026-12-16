@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use calibr::features::PartEvaluation;
-#[cfg(feature = "video-export")]
 use calibr::view::OrbitCamera;
 use calibr_axp::{StudioAction, Trajectory, TrajectoryCamera};
 use serde::{Deserialize, Serialize};
@@ -17,14 +16,15 @@ use super::choreography::project_sketch_uv_to_physical;
 use super::choreography::{
     camera_changed, ease_in_out_cubic_f64, effective_glide_ticks, emit_click_frames,
     emit_glide_frames, interpolate_camera_spherical, run_assistant_optimize_choreography,
-    run_dropdown_select_choreography, run_material_library_choreography,
-    run_sim_face_pick_choreography, run_sketch_rect_drag_choreography,
-    run_sketch_start_choreography, run_ui_select_option_replay, run_ui_type_replay,
-    split_glide_travel_and_settle_ticks_with_tempo, viewport_center_physical,
+    run_dropdown_select_choreography, run_mate_body_pick_choreography,
+    run_material_library_choreography, run_sim_face_pick_choreography_with_budget,
+    run_sketch_rect_drag_choreography, run_sketch_start_choreography, run_ui_select_option_replay,
+    run_ui_type_replay, split_glide_travel_and_settle_ticks_with_tempo, viewport_center_physical,
 };
 use super::choreography::{
-    dropdown_choreography_targets, resolve_beat4_settled_pointer, resolve_step_pointer_pos,
-    sim_face_pick_targets, stage_assistant_optimize_prompt,
+    check_sim_face_pick_front_facing, dropdown_choreography_targets, mate_body_pick_targets,
+    perform_mate_body_viewport_pick, resolve_beat4_settled_pointer, resolve_step_pointer_pos,
+    sim_face_is_front_facing, sim_face_pick_targets, stage_assistant_optimize_prompt,
 };
 use super::schedule::{DEFAULT_HEIGHT, DEFAULT_UI_SCALE, DEFAULT_WIDTH, build_step_schedules};
 #[cfg(feature = "video-export")]
@@ -404,6 +404,51 @@ pub fn compile_trajectory(
         #[cfg_attr(not(feature = "video-export"), allow(unused_mut))]
         let mut ui_replay_outcome: Option<Result<(), String>> = None;
 
+        if let Some((_, _, face_set)) = sim_face_pick_targets(&step.action) {
+            if let Some(cam) = &step.camera
+                && let Ok(target_cam) = orbit_camera_from_trajectory(&state.scene.camera, cam)
+            {
+                let cur_cam = state.scene.camera;
+                let cur_front = sim_face_is_front_facing(&state, face_set, &cur_cam);
+                let target_front = sim_face_is_front_facing(&state, face_set, &target_cam);
+                if target_front == Some(true) || cur_front == Some(false) {
+                    #[cfg(feature = "video-export")]
+                    if allow_motion
+                        && let Some((ref mut recorder, _)) = video_state
+                        && state.workspace != WorkspaceMode::Drawing
+                        && camera_changed(&cur_cam, &target_cam)
+                    {
+                        let cam_frames =
+                            split_beat_frame_ticks(sched.camera_ticks, sched.frame_ticks);
+                        let orb_ptr = prev_pointer.map(|p| SyntheticPointer {
+                            x: p[0],
+                            y: p[1],
+                            click_progress: None,
+                        });
+                        let n = cam_frames.len();
+                        for (fi, &fticks) in cam_frames.iter().enumerate() {
+                            let t = (fi + 1) as f64 / n as f64;
+                            let e = ease_in_out_cubic_f64(t);
+                            state.scene.camera =
+                                interpolate_camera_spherical(&cur_cam, &target_cam, e);
+                            state.scene_revision = state.scene_revision.saturating_add(1);
+                            let rgba = renderer.render_frame(&state, true, orb_ptr)?;
+                            let fticks_i64 = i64::try_from(fticks).map_err(|_| {
+                                format!("pre-pick camera ticks {fticks} overflows i64")
+                            })?;
+                            recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                            spent_ticks = spent_ticks.saturating_add(fticks);
+                        }
+                    }
+                    apply_trajectory_camera(&mut state, cam)?;
+                    let _ = renderer.render_frame(&state, false, None)?;
+                }
+            }
+            if has_step_motion {
+                check_sim_face_pick_front_facing(&state, face_set)?;
+            }
+        }
+
         if has_step_motion
             && let StudioAction::UiSelectOption {
                 trigger_id,
@@ -637,13 +682,14 @@ pub fn compile_trajectory(
         {
             #[cfg(feature = "video-export")]
             if let Some((ref mut recorder, _)) = video_state {
-                let outcome = run_sim_face_pick_choreography(
+                let outcome = run_sim_face_pick_choreography_with_budget(
                     &mut renderer,
                     &mut state,
                     logical_w,
                     logical_h,
                     scale,
                     sched,
+                    spent_ticks,
                     collector_id,
                     target_kind,
                     face_set,
@@ -665,6 +711,69 @@ pub fn compile_trajectory(
             }
             #[cfg(not(feature = "video-export"))]
             let _ = (collector_id, target_kind, face_set);
+        } else if let Some((collector_id, target_kind, body_ref)) =
+            mate_body_pick_targets(&state, &step.action)
+        {
+            #[cfg_attr(not(feature = "video-export"), allow(unused_mut))]
+            let mut ran_video_choreography = false;
+            #[cfg(feature = "video-export")]
+            if has_step_motion && let Some((ref mut recorder, _)) = video_state {
+                ran_video_choreography = true;
+                match run_mate_body_pick_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    collector_id,
+                    target_kind,
+                    body_ref,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("mate-pick frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                ) {
+                    Ok(outcome) => {
+                        spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                        drag_end_pointer = outcome.end_pointer;
+                        if let Some(end_ptr) = drag_end_pointer {
+                            prev_pointer = Some(end_ptr);
+                        }
+                        ui_replay_outcome = Some(Ok(()));
+                    }
+                    Err(err) => {
+                        ui_replay_outcome = Some(Err(err));
+                    }
+                }
+            }
+            if !ran_video_choreography {
+                match perform_mate_body_viewport_pick(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    collector_id,
+                    target_kind,
+                    body_ref,
+                ) {
+                    Ok(pos) => {
+                        drag_end_pointer = Some(pos);
+                        #[cfg(feature = "video-export")]
+                        {
+                            prev_pointer = Some(pos);
+                        }
+                        ui_replay_outcome = Some(Ok(()));
+                    }
+                    Err(err) => {
+                        ui_replay_outcome = Some(Err(err));
+                    }
+                }
+            }
         } else if let StudioAction::AssistantOptimizeDesign {
             min_fos,
             max_disp_mm,
@@ -1343,11 +1452,10 @@ pub(super) fn build_video_chapters(
         .collect()
 }
 
-pub(super) fn apply_trajectory_camera(
-    state: &mut StudioState,
+fn orbit_camera_from_trajectory(
+    base: &OrbitCamera,
     cam: &TrajectoryCamera,
-) -> Result<(), String> {
-    let prev = state.scene.camera;
+) -> Result<OrbitCamera, String> {
     let mut up = cam.up;
     let up_len = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
     if !up_len.is_finite() || up_len <= 1e-9 {
@@ -1357,16 +1465,24 @@ pub(super) fn apply_trajectory_camera(
     up[1] /= up_len;
     up[2] /= up_len;
 
-    state.scene.camera.eye = cam.eye;
-    state.scene.camera.target = cam.target;
-    state.scene.camera.up = up;
+    let mut next = *base;
+    next.eye = cam.eye;
+    next.target = cam.target;
+    next.up = up;
     if let Some(fov_deg) = cam.fov_y {
-        state.scene.camera.fov_y = fov_deg.to_radians();
+        next.fov_y = fov_deg.to_radians();
     }
-    if let Err(err) = state.scene.camera.validate() {
-        state.scene.camera = prev;
-        return Err(format!("invalid trajectory camera: {err}"));
-    }
+    next.validate()
+        .map_err(|err| format!("invalid trajectory camera: {err}"))?;
+    Ok(next)
+}
+
+pub(super) fn apply_trajectory_camera(
+    state: &mut StudioState,
+    cam: &TrajectoryCamera,
+) -> Result<(), String> {
+    let next = orbit_camera_from_trajectory(&state.scene.camera, cam)?;
+    state.scene.camera = next;
     state.scene_revision = state.scene_revision.saturating_add(1);
     Ok(())
 }

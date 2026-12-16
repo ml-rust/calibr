@@ -6,7 +6,6 @@ mod solvers;
 
 #[cfg(test)]
 pub(crate) use mesh_and_bcs::build_bcs_and_loads_for_mesh_with_geom;
-#[cfg(any(test, feature = "video-export"))]
 pub(crate) use mesh_and_bcs::face_anchor_and_normal;
 pub(super) use mesh_and_bcs::mesh_aabb;
 #[cfg(test)]

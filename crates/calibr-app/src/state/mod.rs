@@ -53,7 +53,6 @@ pub use copilot_types::{
     CopilotPlaybookKind, CopilotState, CopilotTab, ToolTraceEntry, format_token_count,
 };
 pub(crate) use fea::collect_coplanar_extremal_faces;
-#[cfg(any(test, feature = "video-export"))]
 pub(crate) use fea_solve::face_anchor_and_normal;
 #[cfg(test)]
 pub(crate) use fea_solve::face_geometry_metrics;
@@ -68,6 +67,7 @@ pub use part_types::{
     ExplodeStepEntry, FeatureBuilderDragTarget, MakerShapeKind, SketchDimEditState,
     explode_axis_from_label, explode_axis_label,
 };
+pub(crate) use picking::{pixel_pick_tolerance_for, ray_for_pixel_with};
 pub use sheet_metal::build_flat_pattern_dxf_string;
 pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{

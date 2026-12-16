@@ -1505,3 +1505,130 @@ fn overlapping_colored_callouts_separate_and_clamp_within_viewport_edges() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn corner_triad_raster_pixels_match_camera_world_axis_projections()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::camera::OrbitCamera;
+
+    let width = 320_u32;
+    let height = 240_u32;
+    let origin = [46.0_f64, (height as f64) - 46.0_f64];
+    let eps = 0.05_f64;
+
+    let mut iso = OrbitCamera::default();
+    iso.snap_view(
+        StandardView::Isometric,
+        Some(([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])),
+    );
+    let mut top = OrbitCamera::default();
+    top.snap_view(
+        StandardView::Top,
+        Some(([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])),
+    );
+    let demo2_tip = OrbitCamera {
+        eye: [120.0, -95.0, 58.0],
+        target: [35.0, 5.0, 5.0],
+        up: [0.0, 0.0, 1.0],
+        ..OrbitCamera::default()
+    };
+
+    for (name, cam, expect_z) in [
+        ("iso", iso, true),
+        ("top", top, false),
+        ("demo2_step13", demo2_tip, true),
+    ] {
+        let mut scene = CadScene::new();
+        scene.camera = cam;
+        scene.theme = ThemeMode::Dark;
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = true;
+        let cfg = RenderConfig {
+            width,
+            height,
+            supersample: 1,
+            dpi_scale: 1.0,
+        };
+        let frame = render_scene(&scene, None, &cfg)?;
+
+        let p_target = cam
+            .project_point(cam.target, width, height)
+            .ok_or("target projection failed")?;
+        let axes = [
+            ([1.0, 0.0, 0.0], "X", true),
+            ([0.0, 1.0, 0.0], "Y", true),
+            ([0.0, 0.0, 1.0], "Z", expect_z),
+        ];
+
+        for (axis_vec, axis_lbl, should_exist) in axes {
+            if !should_exist {
+                continue;
+            }
+            let p_tip = cam
+                .project_point(
+                    [
+                        cam.target[0] + axis_vec[0] * eps,
+                        cam.target[1] + axis_vec[1] * eps,
+                        cam.target[2] + axis_vec[2] * eps,
+                    ],
+                    width,
+                    height,
+                )
+                .ok_or("axis projection failed")?;
+            let px_dx = f64::from(p_tip[0] - p_target[0]);
+            let px_dy = f64::from(p_tip[1] - p_target[1]);
+            let px_len = px_dx.hypot(px_dy);
+            assert!(
+                px_len > 1e-3,
+                "{name} axis {axis_lbl} collapsed unexpectedly"
+            );
+            let ux = px_dx / px_len;
+            let uy = px_dy / px_len;
+
+            // Accumulate centroid of matching colored arm pixels between r = 5..27 px around triad hub.
+            let mut sum_x = 0.0_f64;
+            let mut sum_y = 0.0_f64;
+            let mut count = 0_usize;
+            for y in (origin[1] as usize - 28)..=(origin[1] as usize + 28) {
+                for x in (origin[0] as usize - 28)..=(origin[0] as usize + 28) {
+                    let rx = (x as f64 + 0.5) - origin[0];
+                    let ry = (y as f64 + 0.5) - origin[1];
+                    let r = rx.hypot(ry);
+                    if !(5.0..=27.0).contains(&r) {
+                        continue;
+                    }
+                    let idx = (y * (width as usize) + x) * 4;
+                    let cr = frame.rgba[idx];
+                    let cg = frame.rgba[idx + 1];
+                    let cb = frame.rgba[idx + 2];
+                    let matches = match axis_lbl {
+                        "X" => cr > 160 && cg < 120 && cb < 120,
+                        "Y" => cg > 150 && cr < 120 && cb < 130,
+                        _ => cb > 160 && cr < 120,
+                    };
+                    if matches {
+                        sum_x += rx;
+                        sum_y += ry;
+                        count += 1;
+                    }
+                }
+            }
+            assert!(
+                count >= 5,
+                "{name} axis {axis_lbl} expected arm pixels near origin, found {count}"
+            );
+            let cx = sum_x / (count as f64);
+            let cy = sum_y / (count as f64);
+            let clen = cx.hypot(cy);
+            let align = (cx / clen) * ux + (cy / clen) * uy;
+            assert!(
+                align > 0.94,
+                "{name} axis {axis_lbl} raster arm dir [{:.3}, {:.3}] disagrees with project_point dir [{ux:.3}, {uy:.3}] (dot={align:.4})",
+                cx / clen,
+                cy / clen
+            );
+        }
+    }
+    Ok(())
+}

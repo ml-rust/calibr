@@ -2228,4 +2228,127 @@ mod tests {
         let (fw, fh) = quad_span(&full_quads);
         assert!(fw > cw + 2.0 && fh > ch + 2.0);
     }
+
+    #[test]
+    fn corner_triad_gpu_vectors_match_camera_world_axis_projections() {
+        use crate::StandardView;
+
+        let width = 640_u32;
+        let height = 480_u32;
+        let origin = [46.0_f32, (height as f32) - 46.0_f32];
+        let eps = 0.05_f64;
+
+        let mut cameras = Vec::new();
+        for proj in [ProjectionMode::Perspective, ProjectionMode::Orthographic] {
+            for view in [
+                StandardView::Front,
+                StandardView::Back,
+                StandardView::Left,
+                StandardView::Right,
+                StandardView::Top,
+                StandardView::Bottom,
+                StandardView::Isometric,
+                StandardView::Trimetric,
+            ] {
+                let mut cam = OrbitCamera {
+                    projection: proj,
+                    ..OrbitCamera::default()
+                };
+                cam.snap_view(view, Some(([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])));
+                cameras.push((format!("{proj:?}/{view:?}"), cam));
+            }
+        }
+        // Demo 2 cameras looking toward root and tip of cantilever beam.
+        for (label, eye, target) in [
+            ("demo2_step06", [-45.0, -80.0, 60.0], [50.0, 5.0, 5.0]),
+            ("demo2_step12", [-55.0, -80.0, 50.0], [45.0, 5.0, 5.0]),
+            ("demo2_step13", [120.0, -95.0, 58.0], [35.0, 5.0, 5.0]),
+        ] {
+            let cam = OrbitCamera {
+                eye,
+                target,
+                up: [0.0, 0.0, 1.0],
+                ..OrbitCamera::default()
+            };
+            cameras.push((label.to_owned(), cam));
+        }
+
+        let axes = [
+            ([1.0_f64, 0.0, 0.0], [0.95_f32, 0.28, 0.28, 1.0], "X"),
+            ([0.0_f64, 1.0, 0.0], [0.24_f32, 0.85, 0.42, 1.0], "Y"),
+            ([0.0_f64, 0.0, 1.0], [0.28_f32, 0.60, 0.98, 1.0], "Z"),
+        ];
+
+        for (label, cam) in &cameras {
+            let mut scene = CadScene::new();
+            scene.camera = *cam;
+            scene.theme = ThemeMode::Dark;
+            scene.show_grid = false;
+            scene.show_viewcube = false;
+            scene.show_triad = true;
+            let (quads, _) =
+                build_overlay_2d_geometry_scaled(&scene, None, width, height, ThemeMode::Dark, 1.0);
+
+            let p_target = cam
+                .project_point(cam.target, width, height)
+                .unwrap_or([0.0; 3]);
+            for (axis_vec, axis_col, axis_lbl) in axes {
+                let p_tip = cam
+                    .project_point(
+                        [
+                            cam.target[0] + axis_vec[0] * eps,
+                            cam.target[1] + axis_vec[1] * eps,
+                            cam.target[2] + axis_vec[2] * eps,
+                        ],
+                        width,
+                        height,
+                    )
+                    .unwrap_or(p_target);
+                let px_dx = p_tip[0] - p_target[0];
+                let px_dy = p_tip[1] - p_target[1];
+                let px_len = px_dx.hypot(px_dy);
+
+                let stroke_dir = quads.as_chunks::<6>().0.iter().find_map(|tri_pair| {
+                    if tri_pair[0].color != axis_col {
+                        return None;
+                    }
+                    let a_mid = [
+                        0.5 * (tri_pair[0].pos_px[0] + tri_pair[5].pos_px[0]),
+                        0.5 * (tri_pair[0].pos_px[1] + tri_pair[5].pos_px[1]),
+                    ];
+                    if (a_mid[0] - origin[0]).hypot(a_mid[1] - origin[1]) > 1e-3 {
+                        return None;
+                    }
+                    let b_mid = [
+                        0.5 * (tri_pair[1].pos_px[0] + tri_pair[2].pos_px[0]),
+                        0.5 * (tri_pair[1].pos_px[1] + tri_pair[2].pos_px[1]),
+                    ];
+                    let dx = b_mid[0] - a_mid[0];
+                    let dy = b_mid[1] - a_mid[1];
+                    let len = dx.hypot(dy);
+                    (len > 1e-3).then_some([dx / len, dy / len, len])
+                });
+
+                if px_len > 0.25 {
+                    assert!(
+                        stroke_dir.is_some(),
+                        "{label} axis {axis_lbl} expected visible triad arm"
+                    );
+                    if let Some([tdx, tdy, tlen]) = stroke_dir
+                        && (axis_lbl != "Z"
+                            || cam.projection != ProjectionMode::Orthographic
+                            || tlen >= 4.0)
+                    {
+                        let ux = px_dx / px_len;
+                        let uy = px_dy / px_len;
+                        let align = tdx * ux + tdy * uy;
+                        assert!(
+                            align > 0.995,
+                            "{label} axis {axis_lbl} triad dir [{tdx:.3}, {tdy:.3}] disagrees with camera project_point dir [{ux:.3}, {uy:.3}] (dot={align:.4})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

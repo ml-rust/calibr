@@ -936,8 +936,8 @@ impl StudioState {
         let trimmed = value.trim();
 
         let resolved_body = match (kind, key.as_str()) {
-            (ToolSetupKind::AssemblyMate, "part_a" | "entity_a" | "body_a")
-            | (ToolSetupKind::AssemblyMate, "part_b" | "entity_b" | "body_b")
+            (ToolSetupKind::AssemblyMate, "part_a" | "entity_a" | "body_a" | "mate_body_a")
+            | (ToolSetupKind::AssemblyMate, "part_b" | "entity_b" | "body_b" | "mate_body_b")
             | (_, "source_body" | "target_body" | "body_id") => {
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                     Some(None)
@@ -1014,7 +1014,7 @@ impl StudioState {
                     }
                     setup.mode = next_kind;
                 }
-                "part_a" | "entity_a" | "body_a" => {
+                "part_a" | "entity_a" | "body_a" | "mate_body_a" => {
                     match resolved_body.unwrap_or(None) {
                         Some((bid, label)) => {
                             setup.mate_body_a = Some(bid);
@@ -1028,7 +1028,7 @@ impl StudioState {
                     setup.mate_anchor_a = None;
                     setup.mate_frame_a = None;
                 }
-                "part_b" | "entity_b" | "body_b" => {
+                "part_b" | "entity_b" | "body_b" | "mate_body_b" => {
                     match resolved_body.unwrap_or(None) {
                         Some((bid, label)) => {
                             setup.mate_body_b = Some(bid);
@@ -1108,7 +1108,7 @@ impl StudioState {
         Ok(())
     }
 
-    fn resolve_tool_body_ref(&self, raw: &str) -> Result<(u64, String), AppError> {
+    pub(crate) fn resolve_tool_body_ref(&self, raw: &str) -> Result<(u64, String), AppError> {
         let trimmed = raw.trim();
         let norm = trimmed.to_ascii_lowercase();
         let stripped_body = norm

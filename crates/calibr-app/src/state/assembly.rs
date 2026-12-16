@@ -1,6 +1,6 @@
 //! `StudioState` assembly mates, hardware catalog, BOM, interference, and kinematics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use cadr::brep::{EvolutionHistory, OriginFeature, Surface, TessellationLod};
@@ -156,6 +156,74 @@ fn format_hardware_display_label(part_number: &str, standard_code: &str) -> Stri
     } else {
         format!("{part_number} ({standard_code})")
     }
+}
+
+fn component_has_grounded(asm: &AssemblyScene, start: InstanceId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+    while let Some(cur) = queue.pop_front() {
+        if asm.instances.get(&cur).is_some_and(|n| n.grounded) {
+            return true;
+        }
+        for mate in asm.mates.values() {
+            if !mate.enabled {
+                continue;
+            }
+            if mate.instance_a == cur && visited.insert(mate.instance_b) {
+                queue.push_back(mate.instance_b);
+            } else if mate.instance_b == cur && visited.insert(mate.instance_a) {
+                queue.push_back(mate.instance_a);
+            }
+        }
+        for joint in asm.joints.values() {
+            if joint.parent == cur && visited.insert(joint.child) {
+                queue.push_back(joint.child);
+            } else if joint.child == cur && visited.insert(joint.parent) {
+                queue.push_back(joint.parent);
+            }
+        }
+    }
+    false
+}
+
+fn is_axial_fastener(asm: &AssemblyScene, inst: InstanceId) -> bool {
+    asm.instances
+        .get(&inst)
+        .and_then(|node| asm.components.get(&node.component))
+        .is_some_and(|comp| {
+            comp.is_fastener && comp.local_bbox.0[2] < -1e-3 && comp.local_bbox.1[2] > 1e-3
+        })
+}
+
+fn normalize_dir3_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len.is_finite() && len > 1e-12 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn orthonormal_pair(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let u = normalize_dir3_or(axis, [1.0, 0.0, 0.0]);
+    let ref_v = if u[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let e1 = normalize_dir3_or(cross3_f64(u, ref_v), [0.0, 1.0, 0.0]);
+    let e2 = normalize_dir3_or(cross3_f64(u, e1), [0.0, 0.0, 1.0]);
+    (e1, e2)
 }
 
 impl StudioState {
@@ -710,6 +778,133 @@ impl StudioState {
             .map_err(|e| AppError::Render(format!("mate frame resolution failed: {e}")))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_concentric_fastener_seating(
+        &mut self,
+        asm: &mut AssemblyScene,
+        host_inst: InstanceId,
+        host_pose: Se3,
+        host_frame: &mut MateFrame,
+        fast_inst: InstanceId,
+        fast_pose: Se3,
+        fast_frame: &mut MateFrame,
+    ) -> Result<(), AppError> {
+        // Canonicalize revolved fastener seating plane at local [0, 0, 0] with head outward +Z.
+        *fast_frame = MateFrame::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            .map_err(|e| AppError::Render(format!("fastener concentric frame failed: {e}")))?;
+
+        let p_h = host_pose.apply_point(host_frame.origin);
+        let u_h = normalize_dir3_or(host_pose.apply_dir(host_frame.axis), [1.0, 0.0, 0.0]);
+        let host_bid = BodyId(host_inst.0);
+        let host_explode = self
+            .exploded_offsets
+            .get(&host_bid)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0]);
+
+        let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        if let Some(body) = self.scene.bodies.get(&host_bid) {
+            for p in &body.mesh.welded_positions {
+                let d = [
+                    (p[0] - host_explode[0]) - p_h[0],
+                    (p[1] - host_explode[1]) - p_h[1],
+                    (p[2] - host_explode[2]) - p_h[2],
+                ];
+                let t = d[0] * u_h[0] + d[1] * u_h[1] + d[2] * u_h[2];
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+            }
+        }
+        if !t_min.is_finite() || !t_max.is_finite() {
+            return Ok(());
+        }
+
+        let end_neg = (
+            [
+                p_h[0] + t_min * u_h[0],
+                p_h[1] + t_min * u_h[1],
+                p_h[2] + t_min * u_h[2],
+            ],
+            [-u_h[0], -u_h[1], -u_h[2]],
+        );
+        let end_pos = (
+            [
+                p_h[0] + t_max * u_h[0],
+                p_h[1] + t_max * u_h[1],
+                p_h[2] + t_max * u_h[2],
+            ],
+            u_h,
+        );
+
+        let fast_bbox = asm
+            .instances
+            .get(&fast_inst)
+            .and_then(|n| asm.components.get(&n.component))
+            .map_or(([-5.0, -5.0, -20.0], [5.0, 5.0, 8.0]), |c| c.local_bbox);
+        let head_r =
+            0.5 * ((fast_bbox.1[0] - fast_bbox.0[0]).max(fast_bbox.1[1] - fast_bbox.0[1])).max(2.0);
+        let probe_r = (0.9 * head_r).max(1.0);
+        let head_h = fast_bbox.1[2].max(4.0);
+
+        let bvh = self.cached_bvh();
+        let end_blocked = |end_pt: [f64; 3], outward: [f64; 3]| -> bool {
+            let (e1, e2) = orthonormal_pair(outward);
+            let ring = [e1, [-e1[0], -e1[1], -e1[2]], e2, [-e2[0], -e2[1], -e2[2]]];
+            let shoot = [-outward[0], -outward[1], -outward[2]];
+            ring.iter().any(|r| {
+                let start = [
+                    end_pt[0] + outward[0] * head_h + r[0] * probe_r,
+                    end_pt[1] + outward[1] * head_h + r[1] * probe_r,
+                    end_pt[2] + outward[2] * head_h + r[2] * probe_r,
+                ];
+                bvh.pick_ray(start, shoot, 0.0, 0.0)
+                    .first()
+                    .is_some_and(|hit| {
+                        hit.body_id != host_bid
+                            && hit.body_id != BodyId(fast_inst.0)
+                            && hit.distance <= head_h + 0.5
+                    })
+            })
+        };
+
+        let neg_blocked = end_blocked(end_neg.0, end_neg.1);
+        let pos_blocked = end_blocked(end_pos.0, end_pos.1);
+        let fast_center = self.assembled_body_centroid(BodyId(fast_inst.0));
+        let host_mid = [
+            0.5 * (end_neg.0[0] + end_pos.0[0]),
+            0.5 * (end_neg.0[1] + end_pos.0[1]),
+            0.5 * (end_neg.0[2] + end_pos.0[2]),
+        ];
+        let side_dot = (fast_center[0] - host_mid[0]) * u_h[0]
+            + (fast_center[1] - host_mid[1]) * u_h[1]
+            + (fast_center[2] - host_mid[2]) * u_h[2];
+
+        let (seating_w, outward_w) = if neg_blocked && !pos_blocked {
+            end_pos
+        } else if pos_blocked && !neg_blocked {
+            end_neg
+        } else if side_dot >= 0.0 {
+            end_pos
+        } else {
+            end_neg
+        };
+
+        let host_inv = host_pose.inverse();
+        *host_frame = MateFrame::new(
+            host_inv.apply_point(seating_w),
+            host_inv.apply_dir(outward_w),
+        )
+        .map_err(|e| AppError::Render(format!("host concentric frame failed: {e}")))?;
+
+        // Seed fastener seating origin onto host entry plane so Concentric axially seats head flush.
+        if let Some(node) = asm.instances.get_mut(&fast_inst) {
+            let mut seeded = fast_pose;
+            seeded.trans = seating_w;
+            node.local_se3 = seeded;
+        }
+        Ok(())
+    }
+
     fn resolve_explicit_mate_frame(
         &self,
         bid: BodyId,
@@ -905,13 +1100,13 @@ impl StudioState {
             self.resolve_explicit_mate_frame(BodyId(inst_b.0), anchor_b, cached_frame_b)?;
         let auto_picked = explicit_a.is_none() && explicit_b.is_none();
 
-        let frame_a = match explicit_a {
+        let mut frame_a = match explicit_a {
             Some(f) => f,
             None => {
                 self.resolve_best_face_mate_frame(BodyId(inst_a.0), pose_a, dir_ab, prefer_cyl)?
             }
         };
-        let frame_b = match explicit_b {
+        let mut frame_b = match explicit_b {
             Some(f) => f,
             None => self.resolve_best_face_mate_frame(
                 BodyId(inst_b.0),
@@ -920,6 +1115,42 @@ impl StudioState {
                 prefer_cyl,
             )?,
         };
+
+        let fastener_a = is_axial_fastener(&asm, inst_a);
+        let fastener_b = is_axial_fastener(&asm, inst_b);
+        if !component_has_grounded(&asm, inst_a) && !component_has_grounded(&asm, inst_b) {
+            let anchor_inst = if fastener_a && !fastener_b {
+                inst_b
+            } else {
+                inst_a
+            };
+            if let Some(node) = asm.instances.get_mut(&anchor_inst) {
+                node.grounded = true;
+            }
+        }
+        if kind_lower == "concentric" && (fastener_a ^ fastener_b) {
+            if fastener_b {
+                self.prepare_concentric_fastener_seating(
+                    &mut asm,
+                    inst_a,
+                    pose_a,
+                    &mut frame_a,
+                    inst_b,
+                    pose_b,
+                    &mut frame_b,
+                )?;
+            } else {
+                self.prepare_concentric_fastener_seating(
+                    &mut asm,
+                    inst_b,
+                    pose_b,
+                    &mut frame_b,
+                    inst_a,
+                    pose_a,
+                    &mut frame_a,
+                )?;
+            }
+        }
 
         // When auto-selecting outward opposing faces, face-to-face mating requires opposing normals.
         let effective_flipped = if auto_picked { !flipped } else { flipped };

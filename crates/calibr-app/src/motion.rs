@@ -392,6 +392,18 @@ impl StudioState {
                     .get(&BodyId(mate.instance_a.0))
                     .copied()
                     .unwrap_or_else(Se3::identity);
+                let anchor_parent_mm = if matches!(
+                    mate.kind,
+                    MateKind::Concentric { .. } | MateKind::Cylindrical
+                ) {
+                    self.joint_anchor_in_parent_mm(
+                        Some(BodyId(mate.instance_a.0)),
+                        BodyId(mate.instance_b.0),
+                        mate.frame_b.origin,
+                    )
+                } else {
+                    mate.frame_a.origin
+                };
                 entries.push(MotionJointEntry {
                     id: next_id,
                     name: mate.name.clone(),
@@ -399,7 +411,7 @@ impl StudioState {
                     enabled: true,
                     parent_body: Some(BodyId(mate.instance_a.0)),
                     child_body: BodyId(mate.instance_b.0),
-                    anchor_parent_mm: mate.frame_a.origin,
+                    anchor_parent_mm,
                     anchor_child_mm: mate.frame_b.origin,
                     axis: normalize_axis_or(
                         parent_se3.apply_dir(mate.frame_a.axis),

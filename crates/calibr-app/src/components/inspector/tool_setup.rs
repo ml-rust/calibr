@@ -6,6 +6,7 @@ use super::collectors::{
     render_multi_part_collector, render_single_part_collector, render_surface_sketch_selector,
     strip_matching_unit_suffix,
 };
+use super::hardware_preview::render_hardware_preview;
 use super::part::{
     flat_checkbox_button, flat_readout_row, flat_row_class, flat_section_head, flat_select_row,
 };
@@ -1354,6 +1355,10 @@ pub(super) fn render_tool_setup(
                     }
                 }
             }
+        }
+
+        if ts.kind == ToolSetupKind::AssemblyInsert && !ts.mode.eq_ignore_ascii_case("Part File") {
+            {render_hardware_preview(state, mounted_nodes, &ts)}
         }
 
         if ts.kind == ToolSetupKind::AssemblyMate && !assembly_mates.is_empty() {

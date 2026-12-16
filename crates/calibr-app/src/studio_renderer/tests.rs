@@ -2764,3 +2764,189 @@ fn ui_sim_mesh_generate_and_fos_limit_update_live_state() -> Result<(), Box<dyn 
     );
     Ok(())
 }
+
+fn encode_rgba_png_file(
+    path: &std::path::Path,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgba)?;
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+#[test]
+fn ui_insert_part_renders_fastener_2d_3d_catalog_preview() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::state::{InspectorPanel, ToolSetupKind};
+
+    let mut state = StudioState::blank();
+    state
+        .open_sample("mounting-bracket")
+        .map_err(|e| e.to_string())?;
+    let metrics = compute_layout(&state, 1280, 720);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+
+    let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 2.0)?;
+    let _ = renderer.ui_click_id("rail.assembly", &mut state)?;
+    assert_eq!(state.workspace, WorkspaceMode::Assembly);
+
+    let _ = renderer.ui_click_id("tool.insert-part", &mut state)?;
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::AssemblyInsert
+    ));
+
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_bottom = (phys_h as f32) - 56.0;
+    let inspector_left_phys =
+        (phys_w as f32) - (compute_layout(&state, 1280, 720).right_inspector_px as f32) * 2.0;
+
+    let assert_preview_and_footer_fit = |r: &PersistentStudioRenderer,
+                                         label: &str|
+     -> Result<(), Box<dyn std::error::Error>> {
+        for id in [
+            "tool_setup.hw_preview",
+            "tool_setup.hw_preview_3d",
+            "tool_setup.hw_preview_2d",
+            "tool_setup.cancel",
+            "tool_setup.apply",
+        ] {
+            let rect = r
+                .element_rect_physical(id)
+                .ok_or_else(|| format!("[{label}] missing `{id}` in Insert Part inspector"))?;
+            assert!(
+                rect[2] > 10.0 && rect[3] > 10.0,
+                "[{label}] `{id}` has degenerate rect: {rect:?}"
+            );
+            assert!(
+                rect[0] >= inspector_left_phys - 2.0 && rect[0] + rect[2] <= (phys_w as f32) + 2.0,
+                "[{label}] `{id}` overflowed inspector width ({inspector_left_phys}..{phys_w}): {rect:?}"
+            );
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= max_bottom + 2.0,
+                "[{label}] `{id}` clipped vertically (max_bottom={max_bottom}): {rect:?}"
+            );
+        }
+        Ok(())
+    };
+
+    assert_preview_and_footer_fit(&renderer, "ISO 4762 SHCS M8x20")?;
+
+    let frame_m8_20 = renderer.render_frame(&state, false, None)?.to_vec();
+    if let Some(out_path) = std::env::var_os("CALIBR_PREVIEW_CHECK_PNG") {
+        encode_rgba_png_file(
+            std::path::Path::new(&out_path),
+            phys_w,
+            phys_h,
+            &frame_m8_20,
+        )?;
+    }
+
+    // Also verify 1280x720@1.0 layout fits without clipping Cancel / Apply.
+    let renderer_1x = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+    for id in [
+        "tool_setup.hw_preview",
+        "tool_setup.hw_preview_3d",
+        "tool_setup.hw_preview_2d",
+        "tool_setup.cancel",
+        "tool_setup.apply",
+    ] {
+        let rect = renderer_1x
+            .element_rect_physical(id)
+            .ok_or_else(|| format!("missing `{id}` at 1280x720@1.0"))?;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= 720.0 - 28.0 + 1.0,
+            "`{id}` clipped at 1280x720@1.0: {rect:?}"
+        );
+    }
+
+    // Switch Size M8 -> M12 and verify rendered pixels update.
+    let _ = renderer.ui_select_popover_option(
+        "tool_setup.assembly_hw_size",
+        "tool_setup.assembly_hw_size.m12",
+        &mut state,
+    )?;
+    let frame_m12_20 = renderer.render_frame(&state, false, None)?.to_vec();
+    assert_ne!(
+        frame_m8_20, frame_m12_20,
+        "changing fastener Size M8 -> M12 must update preview pixels"
+    );
+
+    // Edit Length 20 -> 45 and verify rendered pixels update.
+    let _ = renderer.ui_type_into_id("tool_setup.assembly_hw_len", "45", false, &mut state)?;
+    let frame_m12_45 = renderer.render_frame(&state, false, None)?.to_vec();
+    assert_ne!(
+        frame_m12_20, frame_m12_45,
+        "changing fastener Length 20 -> 45 must update preview pixels"
+    );
+
+    // Switch through all remaining catalog families and confirm rendered updates & unclipped layout.
+    let mut prev_frame = frame_m12_45;
+    for (opt_id, label) in [
+        (
+            "tool_setup.assembly_hw_kind.asme_b18_3_shcs",
+            "ASME B18.3 SHCS",
+        ),
+        (
+            "tool_setup.assembly_hw_kind.asme_b18_2_1_hex_bolt",
+            "ASME B18.2.1 Hex Bolt",
+        ),
+        (
+            "tool_setup.assembly_hw_kind.asme_b18_2_2_hex_nut",
+            "ASME B18.2.2 Hex Nut",
+        ),
+        (
+            "tool_setup.assembly_hw_kind.asme_b18_21_1_washer",
+            "ASME B18.21.1 Washer",
+        ),
+        (
+            "tool_setup.assembly_hw_kind.din_7991_countersunk",
+            "DIN 7991 Countersunk",
+        ),
+    ] {
+        let _ =
+            renderer.ui_select_popover_option("tool_setup.assembly_hw_kind", opt_id, &mut state)?;
+        assert_preview_and_footer_fit(&renderer, label)?;
+        let next_frame = renderer.render_frame(&state, false, None)?.to_vec();
+        assert_ne!(
+            prev_frame, next_frame,
+            "switching Catalog to {label} must update rendered pixels"
+        );
+        prev_frame = next_frame;
+    }
+
+    state.theme = ThemeMode::Light;
+    let light_frame = renderer.render_frame(&state, false, None)?.to_vec();
+    assert_ne!(
+        prev_frame, light_frame,
+        "switching Light theme must update preview pixels"
+    );
+
+    // Switching Source to Part File hides the fastener catalog preview.
+    let _ = renderer.ui_select_popover_option(
+        "tool_setup.assembly_source",
+        "tool_setup.assembly_source.part_file",
+        &mut state,
+    )?;
+    let _ = renderer.render_frame(&state, false, None)?;
+    assert!(
+        renderer
+            .element_rect_physical("tool_setup.hw_preview")
+            .is_none(),
+        "fastener preview must hide when Source == Part File"
+    );
+
+    Ok(())
+}

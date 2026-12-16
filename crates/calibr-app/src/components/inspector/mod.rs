@@ -4,6 +4,7 @@
 mod assembly_drawing;
 mod collectors;
 mod diagnostics;
+mod hardware_preview;
 mod panel;
 mod part;
 mod sim;

@@ -1554,12 +1554,14 @@ impl StudioState {
                     }
                     let _ = self.assembly_insert_file(std::path::Path::new(raw))?;
                 } else {
-                    let len_raw = setup.assembly_fastener_length.trim();
-                    let length_mm = if len_raw.is_empty() {
-                        20.0
-                    } else {
-                        self.eval_inline_length_mm(len_raw)?.max(2.0)
-                    };
+                    let is_asme = setup
+                        .assembly_insert_kind
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("asme");
+                    let length_mm = self
+                        .eval_fastener_length_mm(is_asme, &setup.assembly_fastener_length)?
+                        .max(2.0);
                     let _ = self.insert_hardware_fastener(
                         &setup.assembly_insert_kind,
                         &setup.assembly_fastener_size,

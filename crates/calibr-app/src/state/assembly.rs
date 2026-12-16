@@ -56,7 +56,7 @@ fn imperial_size_from_label(size: &str) -> Option<ImperialFastenerSize> {
     }
 }
 
-fn build_hardware_spec(
+pub(crate) fn build_hardware_spec(
     hardware_kind: &str,
     size: &str,
     length_mm: f64,

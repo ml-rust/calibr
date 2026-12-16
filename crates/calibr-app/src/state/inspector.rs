@@ -1454,6 +1454,22 @@ impl StudioState {
         self.eval_inline_expr(raw, Some(Dimension::LENGTH), Unit::Mm)
     }
 
+    pub(crate) fn eval_fastener_length_mm(
+        &self,
+        is_asme: bool,
+        raw: &str,
+    ) -> Result<f64, AppError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(if is_asme { 0.75 * 25.4 } else { 20.0 });
+        }
+        if is_asme {
+            Ok(self.eval_inline_expr(trimmed, Some(Dimension::LENGTH), Unit::In)? * 25.4)
+        } else {
+            self.eval_inline_length_mm(trimmed)
+        }
+    }
+
     fn eval_inline_angle_deg(&self, raw: &str, default_deg: f64) -> Result<f64, AppError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {

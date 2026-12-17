@@ -7,6 +7,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-17
+
+### Added
+
+- `calibr-axp`, `calibr-app`, `calibr-cli`, and `calibr-dogfood` upgrade to AXP `1.0.0-beta.1` (`axp-proto`, `axp-client`) and `0.11.0-beta.1` (`axp-core`, `axp-transport`, `axp-studio`), adding protocol `1.0.0` negotiation with `0.2.0` fallback, `"1.0"` `x-calibr.cad` vendor profile support, and structured `ErrorDetail` reporting.
+- `calibr-axp` adds `fs.read($workspace)` and `fs.write($workspace)` capability grant checks across `calibr.io.import`, `calibr.io.export`, `calibr.drawing.generate`, `calibr.cam.generate`, and `calibr.fs.list_files`, artifact emission on export/drawing/CAM outputs, and `JobEmitter` progress reporting on CFD, MBD, and CAM jobs.
+- `calibr axp` adds `--min-protocol-version`, `--state-dir` (on-disk artifact and durable `redb` persistence), `--reattach-window-secs`, and `--socket` (Unix domain socket) options with graceful shutdown via `serve_with_shutdown` and `serve_unix_with_shutdown`.
+- `calibr-cu` adds `attach_job_events_stream` waiting for non-terminal jobs and streaming artifact downloads via `download_artifact_to_writer`.
+- `calibr-sim` adds a tetrahedral mesh quality optimizer and medial seeding for improved volume mesh element quality.
+- `calibr-web` and `calibr-studio-core` add a WebGPU viewport, worker snapshot synchronization, zero-copy `render_rgba8_into` scratch reuse, a light theme default, and SIMD `wasm-opt` builds.
+
+### Changed
+
+- `calibr-axp` delegates capability input schema validation to `axp_core::validate_schema` (preserving strict unknown-key rejection, `oneOf` action routing, and exclusive numeric bounds), enforces an 8 MiB HTTP request body limit on loopback policies, and defaults `build_loopback_policy` and desktop automation servers to minimum protocol version `1.0.0`.
+- `calibr-app` binds automation and detached assistant loopback listeners synchronously before publishing local discovery manifests and shuts down servers cleanly via `oneshot` handles.
+- `calibr-view` caches HDRI panels, skips unused PBR branches, reuses raster buffers, and culls backfaces during rendering.
+- `calibr-studio-core` removes the FEA mesh retry fallback and refines target edge sizing for thin-wall samples.
+
+### Fixed
+
+- `calibr.io.export` updates its capability annotation from read-only to mutating (`read_only = false`), and `calibr.fs.list_files` rejects absolute or traversing `subdir` paths before capability checks.
+- `calibr-dogfood` captures pre-job JSON-RPC `strict_validate` errors into `ToolCallRecord` so `IndependentAuditor` classifies them as schema tickets instead of aborting runs.
+- `calibr-view` evaluates grid `fwidth` in uniform control flow and deserializes `null` `iso_clip_max` values as infinity.
+
 ## [0.16.0] - 2026-12-16
 
 ### Added

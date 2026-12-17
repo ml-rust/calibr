@@ -380,6 +380,18 @@ pub enum FeaPlotMode {
     PlasticStrain,
 }
 
+#[inline]
+const fn default_iso_clip_max() -> f64 {
+    f64::INFINITY
+}
+
+fn deserialize_iso_clip_max<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
+}
+
 /// SolidWorks-grade FEA post-processing configuration attached to [`CadScene`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FeaPostConfig {
@@ -392,6 +404,10 @@ pub struct FeaPostConfig {
     /// Inclusive lower bound for ISO clipping.
     pub iso_clip_min: f64,
     /// Inclusive upper bound for ISO clipping.
+    #[serde(
+        default = "default_iso_clip_max",
+        deserialize_with = "deserialize_iso_clip_max"
+    )]
     pub iso_clip_max: f64,
     /// Deformation exaggeration scale factor (`0.0` disables deformation).
     pub deform_scale: f64,

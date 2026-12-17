@@ -1147,7 +1147,9 @@ async fn loopback_router_rejects_unauthorized_session_open_and_headless_ui_actio
         "jsonrpc": "2.0",
         "id": 1,
         "method": "session.open",
-        "params": {}
+        "params": {
+            "protocol_version": axp_proto::PROTOCOL_VERSION
+        }
     })
     .to_string();
 
@@ -1467,7 +1469,13 @@ async fn loopback_router_serves_l0_discovery_without_leaking_capabilities_or_tok
     let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
     let host = CalibrAxpHost::new(doc, None)?;
     let dir = tempfile::tempdir()?;
-    let router = build_loopback_router(host.runtime().clone(), "calibr-secret", dir.path())?;
+    let policy = crate::build_loopback_policy_with_min_version(
+        "calibr-secret",
+        dir.path(),
+        Some(axp_proto::PROTOCOL_VERSION_0_2),
+    )?;
+    let router =
+        axp_studio::server::build_loopback_router_with_policy(host.runtime().clone(), policy);
 
     let resp = router
         .oneshot(
@@ -1641,12 +1649,14 @@ async fn state_subscribe_sse_emits_live_events_when_activity_bus_updates() -> Te
     let dir = tempfile::tempdir()?;
     let router = build_loopback_router(host.runtime().clone(), "calibr-secret", dir.path())?;
 
-    // Open a session using server defaults (empty params object).
+    // Open a session using server defaults with explicit 1.0.0 protocol_version.
     let open_body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "session.open",
-        "params": {}
+        "params": {
+            "protocol_version": axp_proto::PROTOCOL_VERSION
+        }
     })
     .to_string();
     let open_resp = router
@@ -1771,7 +1781,9 @@ async fn loopback_router_one_rtt_job_start_executes_calibr_ui_action_on_live_con
         "jsonrpc": "2.0",
         "id": 1,
         "method": "session.open",
-        "params": {}
+        "params": {
+            "protocol_version": axp_proto::PROTOCOL_VERSION
+        }
     })
     .to_string();
     let open_resp = router
@@ -1854,15 +1866,22 @@ async fn loopback_router_negotiates_v0_2_0_x_calibr_cad_and_resourceless_session
     let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
     let host = CalibrAxpHost::new(doc, None)?;
     let dir = tempfile::tempdir()?;
-    let router = build_loopback_router(host.runtime().clone(), "calibr-secret", dir.path())?;
+    let policy = crate::build_loopback_policy_with_min_version(
+        "calibr-secret",
+        dir.path(),
+        Some(axp_proto::PROTOCOL_VERSION_0_2),
+    )?;
+    let router =
+        axp_studio::server::build_loopback_router_with_policy(host.runtime().clone(), policy);
 
     let open_body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "session.open",
         "params": {
-            "protocol_version": axp_proto::PROTOCOL_VERSION,
+            "protocol_version": axp_proto::PROTOCOL_VERSION_0_2,
             "resources": [],
+            "capabilities": ["tool:calibr.view.camera", "tool:calibr.fs.list_files"],
             "profiles": {
                 "axp.core": ["0.2"],
                 "axp.execution": ["0.2"],
@@ -1891,7 +1910,7 @@ async fn loopback_router_negotiates_v0_2_0_x_calibr_cad_and_resourceless_session
     let opened: SessionOpenResponse = serde_json::from_value(open_json["result"].clone())?;
     assert_eq!(
         opened.protocol_version.as_deref(),
-        Some(axp_proto::PROTOCOL_VERSION)
+        Some(axp_proto::PROTOCOL_VERSION_0_2)
     );
     assert!(
         opened
@@ -1986,6 +2005,595 @@ async fn loopback_router_negotiates_v0_2_0_x_calibr_cad_and_resourceless_session
             }
         }
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_router_negotiates_v1_0_0_x_calibr_cad_and_resourceless_session() -> TestResult {
+    use axp_proto::SessionOpenResponse;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let policy = crate::build_loopback_policy_with_min_version(
+        "calibr-secret",
+        dir.path(),
+        Some(axp_proto::PROTOCOL_VERSION_0_2),
+    )?;
+    let router =
+        axp_studio::server::build_loopback_router_with_policy(host.runtime().clone(), policy);
+
+    let open_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session.open",
+        "params": {
+            "protocol_version": axp_proto::PROTOCOL_VERSION,
+            "resources": [],
+            "capabilities": ["tool:calibr.view.camera", "tool:calibr.fs.list_files"],
+            "profiles": {
+                "axp.core": ["1.0"],
+                "axp.execution": ["1.0"],
+                "axp.state": ["1.0"],
+                crate::CALIBR_CAD_PROFILE: [crate::CALIBR_CAD_PROFILE_VERSION]
+            },
+            "required_profiles": ["axp.execution", crate::CALIBR_CAD_PROFILE]
+        }
+    })
+    .to_string();
+    let open_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(open_body))?,
+        )
+        .await?;
+    assert_eq!(open_resp.status(), StatusCode::OK);
+    let open_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(open_resp.into_body(), usize::MAX).await?)?;
+    let opened: SessionOpenResponse = serde_json::from_value(open_json["result"].clone())?;
+    assert_eq!(
+        opened.protocol_version.as_deref(),
+        Some(axp_proto::PROTOCOL_VERSION)
+    );
+    assert_eq!(
+        opened
+            .profiles
+            .as_ref()
+            .and_then(|p| p.get(crate::CALIBR_CAD_PROFILE))
+            .map(|p| p.version.as_str()),
+        Some(crate::CALIBR_CAD_PROFILE_VERSION)
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn fs_grant_enforcement_blocks_attenuated_export_and_list_files() -> TestResult {
+    use axp_proto::{Capability, EnforcementTier, JobStatusProto};
+    use axp_studio::RunTool;
+
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("part.calibr"), SAMPLE_BOX_DOC)?;
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::with_fs_grant_enforcement(
+        doc,
+        None,
+        crate::PathConfinement::default(),
+        true,
+    )?;
+
+    let (sid, _cap_token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    // Full session grants fs.read($workspace) and fs.write($workspace), so export, drawing, and cam succeed and emit artifacts.
+    let export_job = host
+        .studio_host()
+        .run_tool(
+            &sid,
+            RunTool::new(
+                "calibr.io.export",
+                json!({ "format": "stl", "path": "out/box.stl" }),
+            ),
+        )
+        .await?;
+    assert_eq!(export_job.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert!(dir.path().join("out/box.stl").is_file());
+    assert!(
+        export_job
+            .result
+            .as_ref()
+            .and_then(|v| v.get("artifact_id"))
+            .and_then(Value::as_str)
+            .is_some(),
+        "expected artifact_id on calibr.io.export result: {:?}",
+        export_job.result
+    );
+
+    let drawing_job = host
+        .studio_host()
+        .run_tool(
+            &sid,
+            RunTool::new(
+                "calibr.drawing.generate",
+                json!({ "format": "svg", "path": "out/sheet.svg" }),
+            ),
+        )
+        .await?;
+    assert_eq!(drawing_job.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert!(dir.path().join("out/sheet.svg").is_file());
+    assert!(
+        drawing_job
+            .result
+            .as_ref()
+            .and_then(|v| v.get("artifact_id"))
+            .and_then(Value::as_str)
+            .is_some(),
+        "expected artifact_id on calibr.drawing.generate result: {:?}",
+        drawing_job.result
+    );
+
+    let cam_job = host
+        .studio_host()
+        .run_tool(
+            &sid,
+            RunTool::new("calibr.cam.generate", json!({ "path": "out/toolpath.nc" })),
+        )
+        .await?;
+    assert_eq!(cam_job.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert!(dir.path().join("out/toolpath.nc").is_file());
+    assert!(
+        cam_job
+            .result
+            .as_ref()
+            .and_then(|v| v.get("artifact_id"))
+            .and_then(Value::as_str)
+            .is_some(),
+        "expected artifact_id on calibr.cam.generate result: {:?}",
+        cam_job.result
+    );
+
+    // Verify calibr.io.export is no longer annotated read_only.
+    let inspected = host
+        .studio_host()
+        .inspect_tools(&sid, &["calibr.io.export".to_owned()])?;
+    let export_cap = inspected
+        .capabilities
+        .get("calibr.io.export")
+        .ok_or("missing calibr.io.export capability")?;
+    assert_eq!(
+        export_cap.annotations.as_ref().map(|a| a.read_only),
+        Some(false)
+    );
+
+    // Delegate child session with tool grants only (attenuating away fs.read / fs.write).
+    let (child_sid, _tier, _child_token) = host
+        .delegate_subagent_session(
+            &sid,
+            &[
+                Capability("tool:calibr.io.export".to_owned()),
+                Capability("tool:calibr.drawing.generate".to_owned()),
+                Capability("tool:calibr.cam.generate".to_owned()),
+                Capability("tool:calibr.fs.list_files".to_owned()),
+            ],
+            None,
+            Some(true),
+        )
+        .await?;
+
+    let denied_export = host
+        .studio_host()
+        .run_tool(
+            &child_sid,
+            RunTool::new(
+                "calibr.io.export",
+                json!({ "format": "stl", "path": "out/denied.stl" }),
+            ),
+        )
+        .await;
+    match denied_export {
+        Err(err) => {
+            assert!(
+                err.to_string().contains("fs.write($workspace)"),
+                "expected fs.write($workspace) denial, got: {err}"
+            );
+        }
+        Ok(res) => match res.status {
+            Some(JobStatusProto::Failed { reason, .. }) => {
+                assert!(
+                    reason.contains("fs.write($workspace)"),
+                    "expected fs.write($workspace) failure, got: {reason}"
+                );
+            }
+            other => {
+                return Err(format!("expected attenuated export failure, got {other:?}").into());
+            }
+        },
+    }
+
+    let denied_list = host
+        .studio_host()
+        .run_tool(&child_sid, RunTool::new("calibr.fs.list_files", json!({})))
+        .await;
+    match denied_list {
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("fs.read($workspace)"),
+                "expected fs.read($workspace) denial, got: {msg}"
+            );
+        }
+        Ok(res) => match res.status {
+            Some(JobStatusProto::Failed { reason, .. }) => {
+                assert!(
+                    reason.contains("fs.read($workspace)"),
+                    "expected fs.read($workspace) failure, got: {reason}"
+                );
+            }
+            other => {
+                return Err(
+                    format!("expected attenuated list_files failure, got {other:?}").into(),
+                );
+            }
+        },
+    }
+
+    for (tool_name, params) in [
+        (
+            "calibr.drawing.generate",
+            json!({ "format": "svg", "path": "out/denied.svg" }),
+        ),
+        ("calibr.cam.generate", json!({ "path": "out/denied.nc" })),
+    ] {
+        let denied = host
+            .studio_host()
+            .run_tool(&child_sid, RunTool::new(tool_name, params))
+            .await;
+        match denied {
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("fs.write($workspace)"),
+                    "expected fs.write($workspace) denial for {tool_name}, got: {err}"
+                );
+            }
+            Ok(res) => match res.status {
+                Some(JobStatusProto::Failed { reason, .. }) => {
+                    assert!(
+                        reason.contains("fs.write($workspace)"),
+                        "expected fs.write($workspace) failure for {tool_name}, got: {reason}"
+                    );
+                }
+                other => {
+                    return Err(
+                        format!("expected attenuated {tool_name} failure, got {other:?}").into(),
+                    );
+                }
+            },
+        }
+    }
+
+    // Verify subdir traversal / absolute path is rejected before fs grant check.
+    for bad_subdir in ["/etc", "../.."] {
+        let bad_res = host
+            .studio_host()
+            .run_tool(
+                &sid,
+                RunTool::new("calibr.fs.list_files", json!({ "subdir": bad_subdir })),
+            )
+            .await;
+        match bad_res {
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("relative") || msg.contains("traversal"),
+                    "expected subdir rejection for {bad_subdir}, got: {msg}"
+                );
+            }
+            Ok(res) => match res.status {
+                Some(JobStatusProto::Failed { reason, .. }) => {
+                    assert!(
+                        reason.contains("relative") || reason.contains("traversal"),
+                        "expected subdir rejection for {bad_subdir}, got: {reason}"
+                    );
+                }
+                other => {
+                    return Err(format!(
+                        "expected subdir rejection for {bad_subdir}, got {other:?}"
+                    )
+                    .into());
+                }
+            },
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_grant_enforcement_accepts_symlinked_workspace_root() -> TestResult {
+    use axp_proto::{EnforcementTier, JobStatusProto};
+    use axp_studio::RunTool;
+
+    let base = tempfile::tempdir()?;
+    let real_ws = base.path().join("real-ws");
+    std::fs::create_dir_all(&real_ws)?;
+    std::fs::write(real_ws.join("part.calibr"), SAMPLE_BOX_DOC)?;
+    let link_ws = base.path().join("link-ws");
+    std::os::unix::fs::symlink(&real_ws, &link_ws)?;
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::with_fs_grant_enforcement(
+        doc,
+        None,
+        crate::PathConfinement::default(),
+        true,
+    )?;
+    let (sid, _cap) = host
+        .open_ai_session(&link_ws, EnforcementTier::DevNone, None)
+        .await?;
+
+    let export_job = host
+        .studio_host()
+        .run_tool(
+            &sid,
+            RunTool::new(
+                "calibr.io.export",
+                json!({ "format": "stl", "path": "out/sym.stl" }),
+            ),
+        )
+        .await?;
+    assert_eq!(export_job.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert!(real_ws.join("out/sym.stl").is_file());
+
+    let list_job = host
+        .studio_host()
+        .run_tool(&sid, RunTool::new("calibr.fs.list_files", json!({})))
+        .await?;
+    assert_eq!(list_job.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v1_0_0_strict_validation_rejects_unknown_field_duplicate_field_and_bare_grant()
+-> TestResult {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let policy = crate::build_loopback_policy_with_min_version(
+        "calibr-secret",
+        dir.path(),
+        Some(axp_proto::PROTOCOL_VERSION_0_2),
+    )?;
+    let router =
+        axp_studio::server::build_loopback_router_with_policy(host.runtime().clone(), policy);
+
+    let post_raw = |raw_body: String| {
+        let router = router.clone();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/")
+                        .header(header::HOST, "127.0.0.1")
+                        .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(raw_body))?,
+                )
+                .await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+            let val: Value = serde_json::from_slice(&bytes)?;
+            Ok::<Value, Box<dyn std::error::Error>>(val)
+        }
+    };
+
+    // 1. Unknown field in session.open params.
+    let unknown_resp = post_raw(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": axp_proto::PROTOCOL_VERSION,
+                "bogus_field": 1
+            }
+        })
+        .to_string(),
+    )
+    .await?;
+    assert_eq!(
+        unknown_resp["error"]["data"]["details"]["reason"],
+        json!("unknown_field"),
+        "expected unknown_field, got {unknown_resp}"
+    );
+
+    // 2. Duplicate key in raw JSON.
+    let dup_raw = r#"{"jsonrpc":"2.0","id":2,"method":"session.open","params":{"protocol_version":"1.0.0","protocol_version":"1.0.0"}}"#.to_owned();
+    let dup_resp = post_raw(dup_raw).await?;
+    assert_eq!(
+        dup_resp["error"]["data"]["details"]["reason"],
+        json!("duplicate_field"),
+        "expected duplicate_field, got {dup_resp}"
+    );
+
+    // 3. Bare capability grant without `tool:` prefix.
+    let grant_resp = post_raw(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.open",
+            "params": {
+                "protocol_version": axp_proto::PROTOCOL_VERSION,
+                "capabilities": ["calibr.view.camera"]
+            }
+        })
+        .to_string(),
+    )
+    .await?;
+    assert_eq!(
+        grant_resp["error"]["data"]["details"]["reason"],
+        json!("unknown_grant"),
+        "expected unknown_grant, got {grant_resp}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_edge_initialize_list_call_and_delete_session_work_end_to_end() -> TestResult {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let policy = crate::build_loopback_policy_with_min_version(
+        "calibr-secret",
+        dir.path(),
+        Some(axp_proto::PROTOCOL_VERSION_0_2),
+    )?;
+    let router =
+        axp_studio::server::build_loopback_router_with_policy(host.runtime().clone(), policy);
+
+    // 1. initialize
+    let init_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": { "name": "calibr-test", "version": "1.0.0" }
+                        }
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let mcp_session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing Mcp-Session-Id header")?
+        .to_owned();
+
+    // 2. tools/list
+    let list_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .header("mcp-session-id", &mcp_session_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/list",
+                        "params": {}
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(list_resp.into_body(), usize::MAX).await?)?;
+    let tools = list_json["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array in tools/list response")?;
+    assert!(
+        !tools.is_empty(),
+        "expected non-empty MCP tools list, got {list_json}"
+    );
+    let history_tool = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .find(|name| *name == "calibr.doc.history" || *name == "calibr_doc_history")
+        .ok_or("expected calibr.doc.history in MCP tools/list")?
+        .to_owned();
+
+    // 3. tools/call
+    let call_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .header("mcp-session-id", &mcp_session_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": history_tool,
+                            "arguments": {}
+                        }
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(call_resp.status(), StatusCode::OK);
+    let call_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(call_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(call_json["result"]["isError"], json!(false), "{call_json}");
+
+    // 4. DELETE /mcp
+    let del_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .header("mcp-session-id", &mcp_session_id)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert!(
+        del_resp.status().is_success(),
+        "expected DELETE /mcp 2xx, got {}",
+        del_resp.status()
+    );
 
     Ok(())
 }

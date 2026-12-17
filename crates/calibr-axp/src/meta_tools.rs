@@ -20,7 +20,10 @@ use crate::activity::{ActivityBus, StudioActivityStateProvider};
 use crate::controller::LiveStudioController;
 use crate::engine::{ActiveViewSnapshot, CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
-use crate::provider::{PathConfinement, all_calibr_capabilities, build_calibr_provider_with_roots};
+use crate::provider::{
+    PathConfinement, all_calibr_session_capabilities, build_calibr_provider_with_options,
+    build_calibr_provider_with_roots,
+};
 
 /// In-process Calibr AXP host combining [`StudioHost`] and [`CadSessionEngine`] behind
 /// the 6 thin LLM meta-tools and scoped session lifecycle APIs.
@@ -53,13 +56,79 @@ impl CalibrAxpHost {
         viewport: Option<Arc<dyn ViewportHost>>,
         confinement: PathConfinement,
     ) -> Result<Self, CalibrAxpError> {
-        let runtime = Arc::new(AxpRuntime::new());
+        Self::with_fs_grant_enforcement(doc, viewport, confinement, false)
+    }
+
+    /// Creates a new in-process [`CalibrAxpHost`] with explicit `PathConfinement` and
+    /// configurable `fs.read` / `fs.write` capability grant enforcement.
+    pub fn with_fs_grant_enforcement(
+        doc: CstDocument,
+        viewport: Option<Arc<dyn ViewportHost>>,
+        confinement: PathConfinement,
+        enforce_fs_grants: bool,
+    ) -> Result<Self, CalibrAxpError> {
+        Self::with_options(doc, viewport, confinement, enforce_fs_grants, None)
+    }
+
+    /// Creates a new in-process [`CalibrAxpHost`] with optional on-disk artifact storage and
+    /// durable `redb` session persistence under `state_dir`.
+    pub fn with_options(
+        doc: CstDocument,
+        viewport: Option<Arc<dyn ViewportHost>>,
+        confinement: PathConfinement,
+        enforce_fs_grants: bool,
+        state_dir: Option<&Path>,
+    ) -> Result<Self, CalibrAxpError> {
+        Self::with_durable_options(
+            doc,
+            viewport,
+            confinement,
+            enforce_fs_grants,
+            state_dir,
+            std::time::Duration::ZERO,
+        )
+    }
+
+    /// Creates a new in-process [`CalibrAxpHost`] with optional on-disk artifact storage,
+    /// durable `redb` session persistence under `state_dir`, and `reattach_window`.
+    pub fn with_durable_options(
+        doc: CstDocument,
+        viewport: Option<Arc<dyn ViewportHost>>,
+        confinement: PathConfinement,
+        enforce_fs_grants: bool,
+        state_dir: Option<&Path>,
+        reattach_window: std::time::Duration,
+    ) -> Result<Self, CalibrAxpError> {
+        let mut runtime = AxpRuntime::new();
+        if let Some(dir) = state_dir {
+            let artifacts =
+                axp_core::ArtifactStore::on_disk(dir.join("artifacts"), 512 * 1024 * 1024)?;
+            runtime = runtime.with_artifacts(artifacts);
+            let durable = axp_core::durable::DurableStore::open(dir, "calibr-axp")?;
+            let keeper_exe = if reattach_window.is_zero() {
+                None
+            } else {
+                std::env::current_exe().ok()
+            };
+            let _restored = runtime.enable_durable_with_reattach_and_policy(
+                durable,
+                reattach_window,
+                0,
+                keeper_exe,
+                axp_core::RestorePolicy::default(),
+            )?;
+        }
+        let runtime = Arc::new(runtime);
         let engine = Arc::new(CadSessionEngine::new(
             doc,
             runtime.state().clone(),
             viewport,
         )?);
-        let provider = build_calibr_provider_with_roots(engine.as_ref().clone(), confinement)?;
+        let provider = build_calibr_provider_with_options(
+            engine.as_ref().clone(),
+            confinement,
+            enforce_fs_grants,
+        )?;
         runtime.register_provider(provider)?;
         let host = StudioHost::new(runtime);
         Ok(Self { host, engine })
@@ -166,7 +235,8 @@ impl CalibrAxpHost {
         tier: EnforcementTier,
         capabilities: Option<CapabilitySet>,
     ) -> Result<(SessionId, CapToken), CalibrAxpError> {
-        let caps = capabilities.unwrap_or_else(|| CapabilitySet::new(all_calibr_capabilities()));
+        let caps =
+            capabilities.unwrap_or_else(|| CapabilitySet::new(all_calibr_session_capabilities()));
         let workspace_path = workspace.as_ref().to_path_buf();
         let (sid, token) = self.host.open_session(&workspace_path, tier, caps)?;
         self.engine.set_workspace_root(workspace_path).await;

@@ -244,6 +244,42 @@ pub fn format_token_count(tokens: usize) -> String {
     }
 }
 
+/// Shutdown handle for a detached loopback AXP server spawned by the Assistant.
+///
+/// Dropping the last [`std::sync::Arc`] reference triggers graceful `oneshot` shutdown.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct DetachedAxpServerHandle {
+    shutdown_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DetachedAxpServerHandle {
+    /// Wraps a `oneshot::Sender<()>` shutdown trigger.
+    #[must_use]
+    pub fn new(shutdown_tx: tokio::sync::oneshot::Sender<()>) -> Self {
+        Self {
+            shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
+        }
+    }
+
+    /// Signals graceful shutdown to the detached loopback server if not already sent.
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.shutdown_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DetachedAxpServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Complete state of the floating / detachable AI-native Assistant panel.
 #[derive(Debug, Clone)]
 pub struct CopilotState {
@@ -265,6 +301,9 @@ pub struct CopilotState {
     pub detached: bool,
     /// Loopback AXP endpoint URL when detached (`http://127.0.0.1:<port>`).
     pub detached_endpoint: Option<String>,
+    /// Graceful shutdown handle for the detached loopback AXP server, if running.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub detached_server_handle: Option<std::sync::Arc<DetachedAxpServerHandle>>,
     /// Whether an asynchronous BYOK LLM turn is currently running.
     pub is_running: bool,
     /// Whether an asynchronous manual context compaction is currently running.
@@ -328,6 +367,8 @@ impl Default for CopilotState {
             popup: PopupGeometry::default(),
             detached: false,
             detached_endpoint: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            detached_server_handle: None,
             is_running: false,
             is_compacting: false,
             active_tool_traces: Vec::new(),

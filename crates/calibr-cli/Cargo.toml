@@ -13,6 +13,8 @@ name = "calibr"
 path = "src/main.rs"
 
 [dependencies]
+axp-core = { workspace = true }
+axp-transport = { workspace = true, features = ["sonic"] }
 axum = "0.8"
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon"] }
@@ -24,7 +26,7 @@ numr = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [features]
 default = []

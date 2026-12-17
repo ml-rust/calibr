@@ -81,7 +81,8 @@ pub use meta_tools::{ArtifactSlice, CalibrAxpHost};
 #[cfg(not(target_arch = "wasm32"))]
 pub use provider::{
     CALIBR_CAPABILITY_NAMES, PathConfinement, all_calibr_capabilities,
-    all_calibr_session_capabilities, build_calibr_provider, build_calibr_provider_with_roots,
+    all_calibr_session_capabilities, all_calibr_session_wire_capabilities, build_calibr_provider,
+    build_calibr_provider_with_options, build_calibr_provider_with_roots,
     resolve_workspace_input_path, resolve_workspace_output_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -92,7 +93,11 @@ pub use review::{
 };
 pub use sanitize::wrap_untrusted_cad_text;
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{CALIBR_CAD_PROFILE, MAX_AXP_HTTP_BODY_BYTES, build_loopback_router};
+pub use server::{
+    CALIBR_CAD_PROFILE, CALIBR_CAD_PROFILE_VERSION, CALIBR_CAD_SUPPORTED_VERSIONS,
+    MAX_AXP_HTTP_BODY_BYTES, build_loopback_policy, build_loopback_policy_with_min_version,
+    build_loopback_router,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trajectory::{
     OnboardingTutorialSpec, StepAssertion, StepTransition, TRAJECTORY_SCHEMA_VERSION, Trajectory,

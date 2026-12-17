@@ -64,38 +64,51 @@ pub fn all_calibr_capabilities() -> Vec<RuntimeCapability> {
 }
 
 /// Returns full default session capability grants for Calibr Studio sessions:
-/// every Calibr in-process tool capability plus wildcard artifact read access.
+/// every Calibr in-process tool capability plus wildcard artifact read and workspace fs grants.
 pub fn all_calibr_session_capabilities() -> Vec<RuntimeCapability> {
     let mut caps = all_calibr_capabilities();
     caps.push(RuntimeCapability::ArtifactRead(None));
+    caps.push(RuntimeCapability::FsReadWorkspace(PathBuf::new()));
+    caps.push(RuntimeCapability::FsWriteWorkspace(PathBuf::new()));
     caps
 }
 
+/// Returns full default session capability grants as wire [`axp_proto::Capability`] values.
+pub fn all_calibr_session_wire_capabilities() -> Vec<axp_proto::Capability> {
+    all_calibr_session_capabilities()
+        .into_iter()
+        .map(|cap| axp_proto::Capability(cap.to_string()))
+        .collect()
+}
+
 fn read_only_annotations() -> Option<CapabilityAnnotations> {
-    Some(CapabilityAnnotations {
-        read_only: true,
-        destructive: false,
-        idempotent: true,
-        requires_approval: false,
-    })
+    Some(
+        CapabilityAnnotations::new()
+            .with_read_only(true)
+            .with_destructive(false)
+            .with_idempotent(true)
+            .with_requires_approval(false),
+    )
 }
 
 fn mutating_annotations(idempotent: bool) -> Option<CapabilityAnnotations> {
-    Some(CapabilityAnnotations {
-        read_only: false,
-        destructive: false,
-        idempotent,
-        requires_approval: false,
-    })
+    Some(
+        CapabilityAnnotations::new()
+            .with_read_only(false)
+            .with_destructive(false)
+            .with_idempotent(idempotent)
+            .with_requires_approval(false),
+    )
 }
 
 fn destructive_approval_annotations() -> Option<CapabilityAnnotations> {
-    Some(CapabilityAnnotations {
-        read_only: false,
-        destructive: true,
-        idempotent: false,
-        requires_approval: true,
-    })
+    Some(
+        CapabilityAnnotations::new()
+            .with_read_only(false)
+            .with_destructive(true)
+            .with_idempotent(false)
+            .with_requires_approval(true),
+    )
 }
 
 fn empty_object_schema() -> Value {
@@ -258,6 +271,17 @@ pub fn build_calibr_provider(
 pub fn build_calibr_provider_with_roots(
     engine: CadSessionEngine,
     confinement: PathConfinement,
+) -> Result<Arc<dyn Provider>, CalibrAxpError> {
+    build_calibr_provider_with_options(engine, confinement, false)
+}
+
+/// Builds the in-process `"calibr"` [`Provider`] wired to `engine` with optional separate
+/// `read_root` / `write_root` path confinement and configurable `fs.read` / `fs.write`
+/// capability grant enforcement.
+pub fn build_calibr_provider_with_options(
+    engine: CadSessionEngine,
+    confinement: PathConfinement,
+    enforce_fs_grants: bool,
 ) -> Result<Arc<dyn Provider>, CalibrAxpError> {
     let mut builder = InProcessProvider::builder("calibr");
 
@@ -1088,7 +1112,7 @@ pub fn build_calibr_provider_with_roots(
                 "additionalProperties": false
             }),
             None,
-            read_only_annotations(),
+            mutating_annotations(false),
             move |params, ctx| {
                 let eng = eng.clone();
                 let write_root_override = write_root_override.clone();
@@ -1102,11 +1126,12 @@ pub fn build_calibr_provider_with_roots(
                         ctx.workspace.as_ref(),
                     )?;
                     let output_path = resolve_workspace_output_path(&write_root, &raw_path)?;
+                    require_fs_grant(enforce_fs_grants, &ctx, &output_path, true)?;
                     let summary = eng
                         .export_file(&format, &output_path, body_id)
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
-                    InProcessOutput::json(&json!({
+                    let mut payload = json!({
                         "format": format,
                         "path": output_path.display().to_string(),
                         "byte_len": summary.byte_len,
@@ -1116,7 +1141,21 @@ pub fn build_calibr_provider_with_roots(
                         "bbox_mm": summary.bbox_mm,
                         "lod": summary.lod,
                         "watertight": summary.watertight,
-                    }))
+                    });
+                    if let Some(ref emitter) = ctx.emitter
+                        && let Ok(bytes) = std::fs::read(&output_path)
+                    {
+                        let media_type = match format.to_ascii_lowercase().as_str() {
+                            "stl" => "model/stl",
+                            "obj" => "model/obj",
+                            "3mf" => "model/3mf",
+                            "step" => "application/step",
+                            _ => "application/octet-stream",
+                        };
+                        let meta = emitter.emit_artifact(media_type, Bytes::from(bytes))?;
+                        payload["artifact_id"] = json!(meta.id);
+                    }
+                    InProcessOutput::json(&payload)
                 })
             }
         );
@@ -1456,7 +1495,7 @@ pub fn build_calibr_provider_with_roots(
             }),
             None,
             read_only_annotations(),
-            move |params, _ctx| {
+            move |params, ctx| {
                 let eng = eng.clone();
                 let params_owned = params.clone();
                 Box::pin(async move {
@@ -1464,7 +1503,7 @@ pub fn build_calibr_provider_with_roots(
                     let vel = optional_f64(&params_owned, "inlet_velocity_m_s");
                     let fluid = optional_str(&params_owned, "fluid").map(str::to_owned);
                     let res = eng
-                        .run_cfd(mode.as_deref(), vel, fluid.as_deref())
+                        .run_cfd(mode.as_deref(), vel, fluid.as_deref(), ctx.emitter.as_ref())
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
@@ -1491,13 +1530,13 @@ pub fn build_calibr_provider_with_roots(
             }),
             None,
             read_only_annotations(),
-            move |params, _ctx| {
+            move |params, ctx| {
                 let eng = eng.clone();
                 let duration_s = optional_f64(params, "duration_s");
                 let gravity_m_s2 = optional_f64(params, "gravity_m_s2");
                 Box::pin(async move {
                     let res = eng
-                        .run_mbd(duration_s, gravity_m_s2)
+                        .run_mbd(duration_s, gravity_m_s2, ctx.emitter.as_ref())
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
@@ -1539,7 +1578,9 @@ pub fn build_calibr_provider_with_roots(
                                 write_root_override.as_deref(),
                                 ctx.workspace.as_ref(),
                             )?;
-                            Some(resolve_workspace_output_path(&write_root, raw)?)
+                            let path = resolve_workspace_output_path(&write_root, raw)?;
+                            require_fs_grant(enforce_fs_grants, &ctx, &path, true)?;
+                            Some(path)
                         }
                         None => None,
                     };
@@ -1566,7 +1607,7 @@ pub fn build_calibr_provider_with_roots(
                             &res,
                         );
                     }
-                    let res = eng
+                    let mut res = eng
                         .generate_drawing(
                             title.as_deref(),
                             format.as_deref(),
@@ -1574,6 +1615,21 @@ pub fn build_calibr_provider_with_roots(
                         )
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
+                    if let Some(ref path) = output_path
+                        && let Some(ref emitter) = ctx.emitter
+                        && let Ok(bytes) = std::fs::read(path)
+                    {
+                        let media_type =
+                            match format.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                                Some("dxf") => "application/dxf",
+                                Some("pdf") => "application/pdf",
+                                _ => "image/svg+xml",
+                            };
+                        let meta = emitter.emit_artifact(media_type, Bytes::from(bytes))?;
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("artifact_id".to_owned(), json!(meta.id));
+                        }
+                    }
                     let mut out = InProcessOutput::json(&res)?;
                     if let Some(rev) = res.get("revision_tag").and_then(Value::as_str) {
                         out = out.with_revision(rev);
@@ -1604,7 +1660,7 @@ pub fn build_calibr_provider_with_roots(
                 "additionalProperties": false
             }),
             None,
-            read_only_annotations(),
+            mutating_annotations(false),
             move |params, ctx| {
                 let eng = eng.clone();
                 let write_root_override = write_root_override.clone();
@@ -1619,14 +1675,31 @@ pub fn build_calibr_provider_with_roots(
                                 write_root_override.as_deref(),
                                 ctx.workspace.as_ref(),
                             )?;
-                            Some(resolve_workspace_output_path(&write_root, raw)?)
+                            let path = resolve_workspace_output_path(&write_root, raw)?;
+                            require_fs_grant(enforce_fs_grants, &ctx, &path, true)?;
+                            Some(path)
                         }
                         None => None,
                     };
-                    let res = eng
-                        .generate_cam(tool_d, stepdown, feed, output_path.as_deref())
+                    let mut res = eng
+                        .generate_cam(
+                            tool_d,
+                            stepdown,
+                            feed,
+                            output_path.as_deref(),
+                            ctx.emitter.as_ref(),
+                        )
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
+                    if let Some(ref path) = output_path
+                        && let Some(ref emitter) = ctx.emitter
+                        && let Ok(bytes) = std::fs::read(path)
+                    {
+                        let meta = emitter.emit_artifact("text/x-gcode", Bytes::from(bytes))?;
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("artifact_id".to_owned(), json!(meta.id));
+                        }
+                    }
                     InProcessOutput::json(&res)
                 })
             }
@@ -1663,6 +1736,7 @@ pub fn build_calibr_provider_with_roots(
                         ctx.workspace.as_ref(),
                     )?;
                     let input_path = resolve_workspace_input_path(&read_root, raw_path)?;
+                    require_fs_grant(enforce_fs_grants, &ctx, &input_path, false)?;
                     if let Some(ctrl) = eng.live_controller() {
                         let (ext, cst, imported_bodies, imported_features) =
                             crate::workflows::parse_import_file_to_cst(&input_path)
@@ -1736,6 +1810,11 @@ pub fn build_calibr_provider_with_roots(
                         read_root_override.as_deref(),
                         ctx.workspace.as_ref(),
                     )?;
+                    let canonical_root =
+                        std::fs::canonicalize(&read_root).unwrap_or_else(|_| read_root.clone());
+                    let grant_target =
+                        resolve_workspace_subdir(&canonical_root, subdir.as_deref())?;
+                    require_fs_grant(enforce_fs_grants, &ctx, &grant_target, false)?;
                     let res = eng
                         .list_files(&read_root, subdir.as_deref())
                         .await
@@ -1852,6 +1931,72 @@ fn resolve_workspace_root(
         .or_else(|| workspace.map(axp_core::Workspace::root))
         .map(Path::to_path_buf)
         .ok_or(AxpError::WorkspaceRequired)
+}
+
+fn resolve_workspace_subdir(root: &Path, subdir: Option<&str>) -> Result<PathBuf, AxpError> {
+    let Some(raw) = subdir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(root.to_path_buf());
+    };
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        return Err(AxpError::InvalidParams {
+            reason: format!("subdir `{raw}` must be relative to workspace root"),
+        });
+    }
+    let mut resolved = root.to_path_buf();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => resolved.push(part),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(AxpError::InvalidParams {
+                    reason: format!("subdir `{raw}` attempts path traversal outside workspace"),
+                });
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn require_fs_grant(
+    enforce: bool,
+    ctx: &axp_core::InvocationContext,
+    target: &Path,
+    write: bool,
+) -> Result<(), AxpError> {
+    if !enforce {
+        return Ok(());
+    }
+    let abs_cap = if write {
+        RuntimeCapability::FsWrite(target.to_path_buf())
+    } else {
+        RuntimeCapability::FsRead(target.to_path_buf())
+    };
+    if ctx.effective_capabilities.permits(&abs_cap) {
+        return Ok(());
+    }
+    if let Some(ws) = ctx.workspace.as_ref() {
+        let ws_root = std::fs::canonicalize(ws.root()).unwrap_or_else(|_| ws.root().to_path_buf());
+        if let Ok(rel) = target.strip_prefix(&ws_root) {
+            let rel_cap = if write {
+                RuntimeCapability::FsWriteWorkspace(rel.to_path_buf())
+            } else {
+                RuntimeCapability::FsReadWorkspace(rel.to_path_buf())
+            };
+            if ctx.effective_capabilities.permits(&rel_cap) {
+                return Ok(());
+            }
+        }
+    }
+    Err(AxpError::CapabilityDenied {
+        required: if write {
+            "fs.write($workspace)".to_owned()
+        } else {
+            "fs.read($workspace)".to_owned()
+        },
+    })
 }
 
 fn snap_view_for_preset(view: &mut crate::engine::ActiveViewSnapshot, preset: &str) {

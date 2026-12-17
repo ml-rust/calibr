@@ -8,3 +8,10 @@ femr = { path = "../femr" }
 vidr = { path = "../vidr/crates/vidr" }
 containr = { path = "../containr" }
 rav1r = { path = "../rav1r" }
+# Optional local AXP checkout (must match v1.0.0-beta.1 versions):
+# axp-proto = { path = "../axp/crates/axp-proto" }
+# axp-core = { path = "../axp/crates/axp-core" }
+# axp-sandbox = { path = "../axp/crates/axp-sandbox" }
+# axp-transport = { path = "../axp/crates/axp-transport" }
+# axp-studio = { path = "../axp/crates/axp-studio" }
+# axp-client = { path = "../axp/crates/axp-client" }

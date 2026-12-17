@@ -1,9 +1,9 @@
-//! Independent AXP `0.2.0` oracle auditor and typed friction ticket emitter.
+//! Independent AXP `1.0.0` (with `0.2.0` fallback) oracle auditor and typed friction ticket emitter.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use axp_proto::{JobStartResponse, JobStatusProto, SessionAuditEventKind};
+use axp_proto::{ErrorDetail, ErrorKind, JobStartResponse, JobStatusProto, SessionAuditEventKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -101,7 +101,7 @@ pub enum AuditorError {
     },
 }
 
-/// Independent AXP `0.2.0` auditor opening a fresh verification session against the server.
+/// Independent AXP `1.0.0` (with `0.2.0` fallback) auditor opening a fresh verification session against the server.
 #[derive(Debug, Clone, Default)]
 pub struct IndependentAuditor {
     workspace_subdir: String,
@@ -116,7 +116,7 @@ impl IndependentAuditor {
         }
     }
 
-    /// Opens a fresh AXP `0.2.0` session against `base_url` and checks all scenario oracles.
+    /// Opens a fresh AXP `1.0.0` (with `0.2.0` fallback) session against `base_url` and checks all scenario oracles.
     ///
     /// # Errors
     ///
@@ -148,7 +148,7 @@ impl IndependentAuditor {
         let mut artifacts_checked = BTreeMap::new();
 
         let friction = compute_friction(actor_trace);
-        check_retry_budget(scenario, &friction, &mut checks, &mut tickets);
+        check_retry_budget(scenario, &friction, actor_trace, &mut checks, &mut tickets);
 
         let summary = session.read_state("state://project/summary").await?;
         let topology = session.read_state("state://model/topology").await?;
@@ -237,9 +237,17 @@ fn compute_friction(actor_trace: Option<&ActorRunTrace>) -> FrictionMetrics {
             .entry(call.capability.clone())
             .or_insert(0) += 1;
         if !call.ok {
-            let lower = call.summary.to_ascii_lowercase();
-            if lower.contains("schema") || lower.contains("invalid params") {
+            if call
+                .error_detail
+                .as_ref()
+                .is_some_and(is_schema_error_detail)
+            {
                 schema_errors += 1;
+            } else {
+                let lower = call.summary.to_ascii_lowercase();
+                if lower.contains("schema") || lower.contains("invalid params") {
+                    schema_errors += 1;
+                }
             }
         }
     }
@@ -279,9 +287,46 @@ fn compute_friction(actor_trace: Option<&ActorRunTrace>) -> FrictionMetrics {
     }
 }
 
+fn is_schema_error_detail(detail: &ErrorDetail) -> bool {
+    if detail.kind == ErrorKind::InvalidParams {
+        return true;
+    }
+    detail
+        .details
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| {
+            matches!(
+                reason,
+                "unknown_field" | "duplicate_field" | "unknown_grant" | "schema_validation"
+            )
+        })
+}
+
+fn format_error_detail(detail: &ErrorDetail) -> String {
+    let mut parts = vec![
+        format!("kind={:?}", detail.kind),
+        format!("retryable={}", detail.retryable),
+    ];
+    if let Some(field_path) = detail.field_path.as_deref() {
+        parts.push(format!("field_path={field_path}"));
+    }
+    if let Some(reason) = detail
+        .details
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+    {
+        parts.push(format!("details.reason={reason}"));
+    }
+    parts.join(", ")
+}
+
 fn check_retry_budget(
     scenario: &ScenarioSpec,
     friction: &FrictionMetrics,
+    actor_trace: Option<&ActorRunTrace>,
     checks: &mut Vec<OracleCheckResult>,
     tickets: &mut Vec<DogfoodTicket>,
 ) {
@@ -289,10 +334,29 @@ fn check_retry_budget(
         return;
     };
     let passed = friction.retry_count <= max_retries;
-    let detail = format!(
-        "retry_count={} (max_retries={max_retries}, failed_jobs={})",
-        friction.retry_count, friction.failed_jobs
-    );
+    let structured_details: Vec<String> = actor_trace
+        .into_iter()
+        .flat_map(|t| t.calls.iter())
+        .filter(|c| !c.ok)
+        .filter_map(|c| {
+            c.error_detail
+                .as_ref()
+                .map(|d| format!("{}[{}]", c.capability, format_error_detail(d)))
+        })
+        .collect();
+    let detail = if structured_details.is_empty() {
+        format!(
+            "retry_count={} (max_retries={max_retries}, failed_jobs={})",
+            friction.retry_count, friction.failed_jobs
+        )
+    } else {
+        format!(
+            "retry_count={} (max_retries={max_retries}, failed_jobs={}); error_details=[{}]",
+            friction.retry_count,
+            friction.failed_jobs,
+            structured_details.join("; ")
+        )
+    };
     if !passed {
         tickets.push(DogfoodTicket {
             category: if friction.schema_errors > 0 {
@@ -1082,9 +1146,13 @@ async fn invoke_json_tool(
         Some(JobStatusProto::Exited { code }) => {
             Err(format!("{capability} exited with non-zero code {code}"))
         }
-        Some(JobStatusProto::Failed { reason, .. }) => {
-            Err(format!("{capability} failed: {reason}"))
-        }
+        Some(JobStatusProto::Failed { reason, detail }) => match detail {
+            Some(d) => Err(format!(
+                "{capability} failed: {reason} ({})",
+                format_error_detail(&d)
+            )),
+            None => Err(format!("{capability} failed: {reason}")),
+        },
         Some(JobStatusProto::Killed) => Err(format!("{capability} was killed")),
         Some(JobStatusProto::AwaitingApproval {
             approval_id,
@@ -1129,5 +1197,60 @@ mod tests {
         }
         assert!(verify_png_has_rendered_pixels(&two_tone, 4, 4).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn friction_and_retry_budget_classify_error_detail_as_axp_schema() {
+        use crate::actor::{ActorRunTrace, ToolCallRecord};
+        use crate::scenario::{OracleSpec, ScenarioSpec};
+        use axp_proto::SessionId;
+
+        let mut detail = ErrorDetail::new(ErrorKind::InvalidParams);
+        detail.retryable = false;
+        detail.field_path = Some("/params/extra".to_owned());
+        detail.details = Some(serde_json::json!({ "reason": "unknown_field" }));
+
+        let trace = ActorRunTrace {
+            session_id: SessionId("sess_test".to_owned()),
+            scenario_id: "test_schema".to_owned(),
+            discovered_capabilities: Vec::new(),
+            state_uris: Vec::new(),
+            calls: vec![ToolCallRecord {
+                capability: "calibr.doc.apply_cst".to_owned(),
+                params: serde_json::json!({}),
+                ok: false,
+                summary: "validation error".to_owned(),
+                error_detail: Some(detail),
+                artifacts: Vec::new(),
+            }],
+            retry_count: 1,
+            session_audit_events: Vec::new(),
+        };
+
+        let friction = compute_friction(Some(&trace));
+        assert_eq!(friction.schema_errors, 1);
+
+        let scenario = ScenarioSpec {
+            id: "test_schema".to_owned(),
+            brief: String::new(),
+            initial_cst: None,
+            checks: OracleSpec {
+                max_retries: Some(0),
+                ..OracleSpec::default()
+            },
+        };
+        let mut checks = Vec::new();
+        let mut tickets = Vec::new();
+        check_retry_budget(
+            &scenario,
+            &friction,
+            Some(&trace),
+            &mut checks,
+            &mut tickets,
+        );
+        assert_eq!(tickets.len(), 1);
+        assert_eq!(tickets[0].category, TicketCategory::AxpSchema);
+        assert!(tickets[0].evidence.contains("field_path=/params/extra"));
+        assert!(tickets[0].evidence.contains("details.reason=unknown_field"));
     }
 }

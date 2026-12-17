@@ -1393,14 +1393,18 @@ impl CadSessionEngine {
         mode: Option<&str>,
         inlet_velocity_m_s: Option<f64>,
         fluid: Option<&str>,
+        emitter: Option<&axp_core::JobEmitter>,
     ) -> Result<Value, CalibrAxpError> {
+        if let Some(em) = emitter {
+            em.emit_progress(10.0, "Preparing CFD simulation", None);
+        }
         let mode_owned = mode.map(str::to_owned);
         let fluid_owned = fluid.map(str::to_owned);
         let eval = {
             let guard = self.read_inner();
             guard.evaluation.clone()
         };
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             compute_cfd_for_eval(
                 eval.as_deref(),
                 mode_owned.as_deref(),
@@ -1409,7 +1413,11 @@ impl CadSessionEngine {
             )
         })
         .await
-        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
+        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
+        if let Some(em) = emitter {
+            em.emit_progress(100.0, "CFD simulation complete", None);
+        }
+        Ok(res)
     }
 
     /// Runs `calibr-mbd` rigid-body dynamics simulation on active evaluated bodies.
@@ -1417,7 +1425,11 @@ impl CadSessionEngine {
         &self,
         duration_s: Option<f64>,
         gravity_m_s2: Option<f64>,
+        emitter: Option<&axp_core::JobEmitter>,
     ) -> Result<Value, CalibrAxpError> {
+        if let Some(em) = emitter {
+            em.emit_progress(10.0, "Preparing MBD rigid-body simulation", None);
+        }
         let (eval, mates) = {
             let guard = self.read_inner();
             let eval = guard.evaluation.clone().ok_or_else(|| {
@@ -1427,12 +1439,16 @@ impl CadSessionEngine {
             })?;
             (eval, guard.assembly_mates.clone())
         };
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let joints = stored_mates_to_mbd_joints(&eval, &mates);
             compute_mbd_for_eval_with_joints(&eval, &joints, duration_s, gravity_m_s2)
         })
         .await
-        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
+        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
+        if let Some(em) = emitter {
+            em.emit_progress(100.0, "MBD simulation complete", None);
+        }
+        Ok(res)
     }
 
     /// Projects orthographic + isometric views using `calibr-draw`, attaches the
@@ -1614,7 +1630,15 @@ impl CadSessionEngine {
         stepdown_mm: Option<f64>,
         feed_mm_min: Option<f64>,
         output_path: Option<&Path>,
+        emitter: Option<&axp_core::JobEmitter>,
     ) -> Result<Value, CalibrAxpError> {
+        if let Some(em) = emitter {
+            em.emit_progress(
+                10.0,
+                "Generating CNC roughing and finishing toolpaths",
+                None,
+            );
+        }
         let eval = {
             let guard = self.read_inner();
             guard.evaluation.clone().ok_or_else(|| {
@@ -1624,7 +1648,7 @@ impl CadSessionEngine {
             })?
         };
         let path_opt = output_path.map(Path::to_path_buf);
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             compute_cam_for_eval(
                 &eval,
                 tool_diameter_mm,
@@ -1634,7 +1658,11 @@ impl CadSessionEngine {
             )
         })
         .await
-        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
+        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
+        if let Some(em) = emitter {
+            em.emit_progress(100.0, "CAM toolpath generation complete", None);
+        }
+        Ok(res)
     }
 
     /// Imports a CAD file (`.calibr`, `.step`, `.stp`, `.fcstd`, `.3dm`, `.f3d`, `.f3z`,

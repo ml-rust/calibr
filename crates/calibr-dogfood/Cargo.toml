@@ -9,8 +9,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-axp-client = { version = "0.7.0", default-features = false, features = ["tls"] }
-axp-proto = { version = "0.7.0", features = ["rkyv"] }
+axp-client = { workspace = true, features = ["tls"] }
+axp-proto = { workspace = true, features = ["rkyv"] }
 png = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

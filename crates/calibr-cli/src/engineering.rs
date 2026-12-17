@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
-use std::net::SocketAddr;
 use std::path::Path;
 
 use cadr::brep::{BrepModel, SolidId};
@@ -24,7 +23,6 @@ use calibr::sim::{
     solve_tet_elastoplastic_nonlinear, solve_tet_modal, solve_tet_orthotropic_static,
     solve_tet_static_with_config, solve_tet_thermal, solve_tet_thermomechanical,
 };
-use calibr_axp::{CalibrAxpHost, build_loopback_router};
 use clap::ValueEnum;
 use matlr::{ElasticLaw, FailureCriterion, HyperelasticLaw, MaterialRegistry, PlasticLaw};
 use numr::dtype::DType;
@@ -36,7 +34,7 @@ use crate::commands::{
     CliError, copy_solid_into_model, read_and_parse, stem_or_default, write_output_bytes,
 };
 
-const DEFAULT_MCP_DOCUMENT: &str = concat!(
+pub(crate) const DEFAULT_MCP_DOCUMENT: &str = concat!(
     "calibr 1\n",
     "units mm\n",
     "lifecycle in_work\n",
@@ -1404,64 +1402,6 @@ pub fn cmd_fea(
     Ok(out)
 }
 
-/// Builds an in-process [`CalibrAxpHost`] and its loopback [`axum::Router`] for `file` and `token`.
-pub fn build_axp_host_and_router(
-    file: Option<&Path>,
-    token: &str,
-) -> Result<(CalibrAxpHost, axum::Router), CliError> {
-    if token.trim().is_empty() {
-        return Err(CliError::InvalidArgs(
-            "AXP bootstrap token must not be empty".to_string(),
-        ));
-    }
-    let doc = match file {
-        Some(path) => read_and_parse(path)?,
-        None => CstDocument::parse(DEFAULT_MCP_DOCUMENT)?,
-    };
-    let workspace_root = match file.and_then(Path::parent) {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::env::current_dir().map_err(|source| CliError::Io {
-            path: ".".to_string(),
-            source,
-        })?,
-    };
-    let host = CalibrAxpHost::new(doc, None)?;
-    let router = build_loopback_router(host.runtime().clone(), token, &workspace_root)?;
-    Ok((host, router))
-}
-
-/// Starts the loopback AXP HTTP JSON-RPC + SSE host server bound to `bind` with bearer `token`.
-pub fn cmd_axp(file: Option<&Path>, bind: &str, token: &str) -> Result<String, CliError> {
-    let addr: SocketAddr = bind.parse().map_err(|err| {
-        CliError::InvalidArgs(format!("invalid AXP bind address `{bind}`: {err}"))
-    })?;
-    if !addr.ip().is_loopback() {
-        return Err(CliError::InvalidArgs(format!(
-            "AXP server must bind to a loopback address (127.0.0.1 or ::1), got `{bind}`"
-        )));
-    }
-    let (_host, router) = build_axp_host_and_router(file, token)?;
-    let rt = tokio::runtime::Runtime::new().map_err(|source| CliError::Io {
-        path: "tokio-runtime".to_string(),
-        source,
-    })?;
-    rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|source| CliError::Io {
-                path: addr.to_string(),
-                source,
-            })?;
-        axum::serve(listener, router)
-            .await
-            .map_err(|source| CliError::Io {
-                path: addr.to_string(),
-                source,
-            })
-    })?;
-    Ok(String::new())
-}
-
 /// Runs the `calibr` MCP JSON-RPC 2.0 server either for a single `--call <json>` request or
 /// over newline-delimited stdin/stdout (`--stdio`, default when `--call` is omitted).
 pub fn cmd_mcp(
@@ -2765,7 +2705,18 @@ mod tests {
         assert!(hyper_val["hyperelastic_jacobian"].as_f64().unwrap_or(0.0) > 0.0);
 
         // 5. AXP host & loopback router wiring
-        let (_host, _router) = build_axp_host_and_router(Some(&part_path), "test-bootstrap-token")?;
+        let (_host, _router) =
+            crate::axp_cmd::build_axp_host_and_router(Some(&part_path), "test-bootstrap-token")?;
+        let state_dir = part_path
+            .parent()
+            .ok_or_else(|| CliError::InvalidArgs("missing parent dir".to_string()))?
+            .join("axp-state");
+        let (_durable_host, _state) = crate::axp_cmd::build_axp_host_and_state(
+            Some(&part_path),
+            "test-bootstrap-token",
+            Some("1.0.0"),
+            Some(&state_dir),
+        )?;
         let axp_cli = Cli::try_parse_from([
             "calibr",
             "axp",
@@ -2775,6 +2726,10 @@ mod tests {
             "127.0.0.1:7777",
             "--token",
             "test-bootstrap-token",
+            "--min-protocol-version",
+            "1.0.0",
+            "--state-dir",
+            &state_dir.display().to_string(),
         ])?;
         assert!(matches!(
             axp_cli.command,

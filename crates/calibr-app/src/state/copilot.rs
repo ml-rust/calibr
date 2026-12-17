@@ -6,6 +6,8 @@ use std::sync::OnceLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 use axp_proto::EnforcementTier;
+#[cfg(not(target_arch = "wasm32"))]
+use axp_transport::{AppState, serve_with_shutdown};
 use cadr::brep::TessellationLod;
 use calibr::ai::{
     BodyDiff, CadCommand, DiffStatus, ModelDiff, OptimizeGoal, all_command_metadata,
@@ -18,8 +20,11 @@ use calibr::view::{CadScene, DiffHighlight, DiffTag, DisplayMaterial, SceneBody}
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
     STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY, STATE_URI_SKETCH_DIAGNOSTICS,
-    STATE_URI_TOOLING_REVIEW, build_loopback_router,
+    STATE_URI_TOOLING_REVIEW, build_loopback_policy,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::copilot_types::DetachedAxpServerHandle;
 
 use super::evaluate::unquote_cst_string;
 use super::{CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, StudioState};
@@ -61,10 +66,21 @@ impl StudioState {
             .and_then(Path::parent)
             .map_or_else(std::env::temp_dir, Path::to_path_buf);
 
+        if let Some(prev) = self.copilot.detached_server_handle.take() {
+            prev.shutdown();
+        }
+
         let host = self.ensure_axp_host()?;
         self.sync_live_axp_engine();
-        let router = build_loopback_router(host.runtime().clone(), &token, &workspace_root)
-            .map_err(|err| AppError::Render(format!("Assistant loopback router failed: {err}")))?;
+        let policy = build_loopback_policy(&token, &workspace_root)
+            .map_err(|err| AppError::Render(format!("Assistant loopback policy failed: {err}")))?;
+        let app_state = AppState::with_runtime(host.runtime().clone())
+            .try_with_policy(policy)
+            .map_err(|err| {
+                AppError::Render(format!(
+                    "Assistant loopback policy validation failed: {err}"
+                ))
+            })?;
 
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         std_listener.set_nonblocking(true)?;
@@ -72,13 +88,22 @@ impl StudioState {
         let endpoint = format!("http://{addr}");
 
         let rt = shared_axp_tokio_rt()?;
+        let listener = {
+            let _guard = rt.enter();
+            tokio::net::TcpListener::from_std(std_listener)?
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         rt.spawn(async move {
-            if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
-                let _ = axum::serve(listener, router).await;
-            }
+            let _ = serve_with_shutdown(listener, app_state, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
         });
 
         self.copilot.detached_endpoint = Some(endpoint.clone());
+        self.copilot.detached_server_handle = Some(std::sync::Arc::new(
+            DetachedAxpServerHandle::new(shutdown_tx),
+        ));
         Ok((endpoint, token))
     }
 

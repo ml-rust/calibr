@@ -57,10 +57,10 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 wgpu_context = "0.11"
-axp-client = { version = "0.7.0", default-features = false, features = ["tls"] }
-axp-core = { version = "0.7.0", default-features = false }
-axp-proto = { version = "0.7.0", features = ["rkyv"] }
-axp-transport = { version = "0.7.0", default-features = false, features = ["sonic"] }
+axp-client = { workspace = true, features = ["tls"] }
+axp-core = { workspace = true }
+axp-proto = { workspace = true, features = ["rkyv"] }
+axp-transport = { workspace = true, features = ["sonic"] }
 axum = "0.8"
 calibr-axp = { path = "../calibr-axp" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

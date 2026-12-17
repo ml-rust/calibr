@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use axp_core::CapToken;
 pub use axp_proto::LocalEndpointManifest;
-use axp_transport::{BasePath, LocalEndpointGuard};
+use axp_transport::{AppState, BasePath, LocalEndpointGuard, serve_with_shutdown};
 pub use axp_transport::{default_local_run_dir, prune_stale_manifests};
 use calibr_axp::{
     CalibrAxpHost, StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
-    build_loopback_router,
+    build_loopback_policy,
 };
 
 use crate::components::tool_strip::{active_tool_groups, is_sketch_ribbon_gated};
@@ -26,10 +26,12 @@ pub const CALIBR_LOCAL_APP_NAME: &str = "calibr";
 
 /// RAII guard for the opt-in loopback AXP HTTP/SSE server and its local discovery manifest.
 ///
-/// Dropping this guard aborts the background server task and automatically removes
-/// `<pid>.json` (and `latest.json` if it still points to this PID) via [`LocalEndpointGuard`].
+/// Dropping this guard signals graceful shutdown to the background server task and automatically
+/// removes `<pid>.json` (and `latest.json` if it still points to this PID) via
+/// [`LocalEndpointGuard`].
 #[derive(Debug)]
 pub struct AutomationServerGuard {
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     server_task: tokio::task::JoinHandle<()>,
     endpoint_guard: LocalEndpointGuard,
 }
@@ -56,7 +58,11 @@ impl AutomationServerGuard {
 
 impl Drop for AutomationServerGuard {
     fn drop(&mut self) {
-        self.server_task.abort();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        } else {
+            self.server_task.abort();
+        }
     }
 }
 
@@ -105,18 +111,27 @@ fn start_live_automation_server_inner(
         .ok()
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
-    let router = build_loopback_router(host.runtime().clone(), &token, &workspace_root)
-        .map_err(|err| AppError::Render(format!("automation router init failed: {err}")))?;
+    let policy = build_loopback_policy(&token, &workspace_root)
+        .map_err(|err| AppError::Render(format!("automation policy init failed: {err}")))?;
+    let app_state = AppState::with_runtime(host.runtime().clone())
+        .try_with_policy(policy)
+        .map_err(|err| AppError::Render(format!("automation policy validation failed: {err}")))?;
 
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     std_listener.set_nonblocking(true)?;
     let addr = std_listener.local_addr()?;
 
     let rt = shared_axp_tokio_rt()?;
+    let listener = {
+        let _guard = rt.enter();
+        tokio::net::TcpListener::from_std(std_listener)?
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server_task = rt.spawn(async move {
-        if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
-            let _ = axum::serve(listener, router).await;
-        }
+        let _ = serve_with_shutdown(listener, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
     });
 
     let title = Some("Calibr Studio".to_owned());
@@ -127,6 +142,7 @@ fn start_live_automation_server_inner(
             format!("http://{addr}"),
             Some(token),
             title,
+            axp_proto::PROTOCOL_VERSION,
         ),
         None => LocalEndpointGuard::publish(
             CALIBR_LOCAL_APP_NAME,
@@ -134,18 +150,21 @@ fn start_live_automation_server_inner(
             &BasePath::default(),
             Some(token),
             title,
+            axp_proto::PROTOCOL_VERSION,
         ),
     };
 
     let endpoint_guard = match publish_res {
         Ok(guard) => guard,
         Err(err) => {
+            let _ = shutdown_tx.send(());
             server_task.abort();
             return Err(AppError::StdIo(err));
         }
     };
 
     Ok(AutomationServerGuard {
+        shutdown_tx: Some(shutdown_tx),
         server_task,
         endpoint_guard,
     })
@@ -1470,16 +1489,20 @@ mod tests {
         let app_dir = dir.join(CALIBR_LOCAL_APP_NAME);
         let _ = std::fs::create_dir_all(&app_dir);
         let stale_pid_path = app_dir.join("999999999.json");
-        let stale_manifest = LocalEndpointManifest {
-            protocol: "axp".to_owned(),
-            protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
-            app: CALIBR_LOCAL_APP_NAME.to_owned(),
-            pid: 999_999_999,
-            started_at_millis: 1,
-            url: "http://127.0.0.1:1".to_owned(),
-            bootstrap_token: Some("ct_00".to_owned()),
-            title: Some("Calibr Studio".to_owned()),
-        };
+        let stale_manifest = LocalEndpointManifest::new(
+            "axp",
+            axp_proto::PROTOCOL_VERSION,
+            CALIBR_LOCAL_APP_NAME,
+            999_999_999,
+            1,
+            "http://127.0.0.1:1",
+        )
+        .with_supported_versions(vec![
+            axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+            axp_proto::PROTOCOL_VERSION.to_owned(),
+        ])
+        .with_bootstrap_token("ct_00")
+        .with_title("Calibr Studio");
         let payload = serde_json::to_vec(&stale_manifest).unwrap_or_default();
         let _ = std::fs::write(&stale_pid_path, &payload);
         let latest_path = app_dir.join("latest.json");

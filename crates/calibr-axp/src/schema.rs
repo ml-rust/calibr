@@ -1,7 +1,5 @@
 //! Strict JSON Schemas and runtime parameter validation for `calibr-axp` capabilities.
 
-use std::collections::BTreeMap;
-
 use axp_core::Error as AxpError;
 use serde_json::{Value, json};
 
@@ -85,7 +83,7 @@ fn sketch_point_ref_schema() -> Value {
         "properties": {
             "segment_id": { "type": ["integer", "null"], "minimum": 0 },
             "point_id": { "type": ["integer", "null"], "minimum": 0 },
-            "handle": { "type": ["string", "null"], "enum": ["start", "end", "center"] }
+            "handle": { "type": ["string", "null"], "enum": ["start", "end", "center", null] }
         },
         "additionalProperties": false
     })
@@ -877,7 +875,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
             props(&[
                 (
                     "plane",
-                    json!({ "type": ["string", "null"], "enum": ["xy", "xz", "yz", "selected_face"] }),
+                    json!({ "type": ["string", "null"], "enum": ["xy", "xz", "yz", "selected_face", null] }),
                 ),
                 ("offset_mm", json!({ "type": ["number", "null"] })),
                 (
@@ -988,7 +986,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                     "mate_kind",
                     json!({
                         "type": ["string", "null"],
-                        "enum": ["coincident", "concentric", "distance", "parallel", "perpendicular"]
+                        "enum": ["coincident", "concentric", "distance", "parallel", "perpendicular", null]
                     }),
                 ),
                 ("offset_mm", json!({ "type": ["number", "null"] })),
@@ -1019,7 +1017,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 ("show_title_block", json!({ "type": ["boolean", "null"] })),
                 (
                     "export_format",
-                    json!({ "type": ["string", "null"], "enum": ["svg", "dxf", "pdf"] }),
+                    json!({ "type": ["string", "null"], "enum": ["svg", "dxf", "pdf", null] }),
                 ),
                 ("export_path", json!({ "type": ["string", "null"] })),
             ]),
@@ -1051,7 +1049,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
             props(&[
                 (
                     "mode",
-                    json!({ "type": ["string", "null"], "enum": ["pipe", "aero", "thermal"] }),
+                    json!({ "type": ["string", "null"], "enum": ["pipe", "aero", "thermal", null] }),
                 ),
                 (
                     "inlet_velocity_m_s",
@@ -1071,7 +1069,8 @@ pub(crate) fn studio_action_input_schema() -> Value {
                             "water_20c",
                             "air_20c",
                             "oil_iso_vg46",
-                            "glycol_50_50"
+                            "glycol_50_50",
+                            null
                         ]
                     }),
                 ),
@@ -1156,7 +1155,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                     "kind",
                     json!({
                         "type": ["string", "null"],
-                        "enum": ["fixed", "roller", "pin", "prescribed_displacement", "symmetry", "elastic_winkler"]
+                        "enum": ["fixed", "roller", "pin", "prescribed_displacement", "symmetry", "elastic_winkler", null]
                     }),
                 ),
                 ("face_set", json!({ "type": ["string", "null"] })),
@@ -1171,7 +1170,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 ("name", json!({ "type": ["string", "null"] })),
                 (
                     "patch_kind",
-                    json!({ "type": ["string", "null"], "enum": ["circular", "rect"] }),
+                    json!({ "type": ["string", "null"], "enum": ["circular", "rect", null] }),
                 ),
                 ("center_mm", nullable_vec3_schema()),
                 (
@@ -1241,7 +1240,8 @@ pub(crate) fn studio_action_input_schema() -> Value {
                             "bearing",
                             "remote_force",
                             "gravity",
-                            "centrifugal"
+                            "centrifugal",
+                            null
                         ]
                     }),
                 ),
@@ -1257,7 +1257,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 ("name", json!({ "type": ["string", "null"] })),
                 (
                     "patch_kind",
-                    json!({ "type": ["string", "null"], "enum": ["circular", "rect"] }),
+                    json!({ "type": ["string", "null"], "enum": ["circular", "rect", null] }),
                 ),
                 ("center_mm", nullable_vec3_schema()),
                 (
@@ -1301,7 +1301,8 @@ pub(crate) fn studio_action_input_schema() -> Value {
                             "consistent_couple",
                             "rigid_rbe2",
                             "distributing_rbe3",
-                            "deformable_rbe3"
+                            "deformable_rbe3",
+                            null
                         ]
                     }),
                 ),
@@ -1341,7 +1342,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 ),
                 (
                     "patch_kind",
-                    json!({ "type": ["string", "null"], "enum": ["circular", "rect"] }),
+                    json!({ "type": ["string", "null"], "enum": ["circular", "rect", null] }),
                 ),
                 ("center_mm", nullable_vec3_schema()),
                 (
@@ -1784,15 +1785,32 @@ pub(crate) fn validate_params_against_schema(
                 reason: format!("capability `{capability_name}` expects a JSON object for params"),
             });
         }
-        return Ok(());
+        let empty = Value::Object(serde_json::Map::new());
+        return validate_with_axp_core(capability_name, &empty, input_schema);
     }
-    let Some(obj) = params.as_object() else {
+    if !params.is_object() {
         return Err(AxpError::InvalidParams {
             reason: format!("capability `{capability_name}` expects a JSON object for params"),
         });
-    };
+    }
 
-    validate_object_against_schema(capability_name, obj, input_schema)
+    validate_with_axp_core(capability_name, params, input_schema)
+}
+
+fn branch_action_name(branch: &Value) -> Option<&str> {
+    branch
+        .get("properties")
+        .and_then(|p| p.get("action"))
+        .and_then(|a| a.get("enum"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+}
+
+fn format_valid_actions(branches: &[Value]) -> String {
+    let mut actions: Vec<&str> = branches.iter().filter_map(branch_action_name).collect();
+    actions.sort_unstable();
+    actions.join(", ")
 }
 
 fn validate_one_of_action(
@@ -1800,25 +1818,11 @@ fn validate_one_of_action(
     params: &Value,
     branches: &[Value],
 ) -> Result<(), AxpError> {
-    let mut by_action: BTreeMap<&str, &Value> = BTreeMap::new();
-    for branch in branches {
-        if let Some(action_name) = branch
-            .get("properties")
-            .and_then(|p| p.get("action"))
-            .and_then(|a| a.get("enum"))
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_str)
-        {
-            by_action.insert(action_name, branch);
-        }
-    }
-
     let Some(obj) = params.as_object() else {
         return Err(AxpError::InvalidParams {
             reason: format!(
                 "capability `{capability_name}` expects a JSON object with `action` in [{}]",
-                format_valid_actions(&by_action)
+                format_valid_actions(branches)
             ),
         });
     };
@@ -1827,235 +1831,103 @@ fn validate_one_of_action(
         return Err(AxpError::InvalidParams {
             reason: format!(
                 "capability `{capability_name}` requires string `action`; valid actions: {}",
-                format_valid_actions(&by_action)
+                format_valid_actions(branches)
             ),
         });
     };
 
-    let Some(branch_schema) = by_action.get(action).copied() else {
+    let Some(branch_schema) = branches
+        .iter()
+        .find(|branch| branch_action_name(branch) == Some(action))
+    else {
         return Err(AxpError::InvalidParams {
             reason: format!(
                 "capability `{capability_name}` received unknown action `{action}`; valid actions: {}",
-                format_valid_actions(&by_action)
+                format_valid_actions(branches)
             ),
         });
     };
 
-    validate_object_against_schema(capability_name, obj, branch_schema)
+    validate_with_axp_core(capability_name, params, branch_schema)
 }
 
-fn format_valid_actions(by_action: &BTreeMap<&str, &Value>) -> String {
-    let valid_actions: Vec<&str> = by_action.keys().copied().collect();
-    valid_actions.join(", ")
-}
-
-fn validate_object_against_schema(
+fn validate_with_axp_core(
     capability_name: &str,
-    obj: &serde_json::Map<String, Value>,
+    instance: &Value,
     schema: &Value,
 ) -> Result<(), AxpError> {
-    let allow_additional = schema
-        .get("additionalProperties")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let props = schema.get("properties").and_then(Value::as_object);
-    if !allow_additional {
-        let mut unknown: Vec<&str> = obj
-            .keys()
-            .filter(|k| props.is_none_or(|p| !p.contains_key(*k)))
-            .map(String::as_str)
-            .collect();
-        unknown.sort_unstable();
-        if !unknown.is_empty() {
-            return Err(AxpError::InvalidParams {
-                reason: format!(
-                    "capability `{capability_name}` received unknown parameter(s): {}; allowed: [{}]",
-                    unknown.join(", "),
-                    format_allowed_keys(props)
-                ),
-            });
-        }
-    }
-
-    if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        for req in required.iter().filter_map(Value::as_str) {
-            if !obj.contains_key(req) {
-                return Err(AxpError::InvalidParams {
-                    reason: format!(
-                        "capability `{capability_name}` missing required parameter `{req}`; allowed: [{}]",
-                        format_allowed_keys(props)
-                    ),
-                });
+    let effective_schema: std::borrow::Cow<'_, Value> =
+        if schema.get("additionalProperties").is_none()
+            && schema.get("type").and_then(Value::as_str) == Some("object")
+        {
+            let mut strict = schema.clone();
+            if let Some(obj) = strict.as_object_mut() {
+                obj.insert("additionalProperties".to_owned(), Value::Bool(false));
             }
-        }
-    }
-    if let Some(props_map) = props {
-        for (key, val) in obj {
-            if let Some(prop_schema) = props_map.get(key) {
-                validate_property_value(capability_name, key, val, prop_schema)?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn format_allowed_keys(props: Option<&serde_json::Map<String, Value>>) -> String {
-    let mut allowed_keys: Vec<&str> = props
-        .map(|p| p.keys().map(String::as_str).collect())
-        .unwrap_or_default();
-    allowed_keys.sort_unstable();
-    allowed_keys.join(", ")
-}
-
-fn validate_property_value(
-    capability_name: &str,
-    key: &str,
-    val: &Value,
-    prop_schema: &Value,
-) -> Result<(), AxpError> {
-    if let Some(type_val) = prop_schema.get("type") {
-        let matches_type = match type_val {
-            Value::String(t) => value_matches_type(val, t),
-            Value::Array(types) => types
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|t| value_matches_type(val, t)),
-            _ => true,
+            std::borrow::Cow::Owned(strict)
+        } else {
+            std::borrow::Cow::Borrowed(schema)
         };
-        if !matches_type {
-            return Err(AxpError::InvalidParams {
-                reason: format!(
-                    "capability `{capability_name}` parameter `{key}` has invalid type; expected {type_val}"
-                ),
-            });
+    axp_core::validate_schema(&effective_schema, instance).map_err(|err| {
+        AxpError::InvalidParams {
+            reason: format!("capability `{capability_name}` {err}"),
         }
-    }
+    })?;
+    validate_exclusive_bounds(capability_name, &effective_schema, instance, "")
+}
 
-    if val.is_null() {
-        return Ok(());
-    }
-
-    if let Some(enum_vals) = prop_schema.get("enum").and_then(Value::as_array)
-        && !enum_vals.contains(val)
-    {
-        let opts: Vec<String> = enum_vals
-            .iter()
-            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-            .collect();
-        return Err(AxpError::InvalidParams {
-            reason: format!(
-                "capability `{capability_name}` parameter `{key}` must be one of [{}]",
-                opts.join(", ")
-            ),
-        });
-    }
-
-    if let Some(arr) = val.as_array() {
-        if let Some(min_items) = prop_schema.get("minItems").and_then(Value::as_u64)
-            && (arr.len() as u64) < min_items
-        {
-            return Err(AxpError::InvalidParams {
-                reason: format!(
-                    "capability `{capability_name}` parameter `{key}` requires at least {min_items} items"
-                ),
-            });
-        }
-        if let Some(max_items) = prop_schema.get("maxItems").and_then(Value::as_u64)
-            && (arr.len() as u64) > max_items
-        {
-            return Err(AxpError::InvalidParams {
-                reason: format!(
-                    "capability `{capability_name}` parameter `{key}` allows at most {max_items} items"
-                ),
-            });
-        }
-        if let Some(item_schema) = prop_schema.get("items") {
-            for item in arr {
-                validate_property_value(capability_name, key, item, item_schema)?;
-            }
-        }
-    }
-
-    if let Some(num) = val.as_f64() {
-        if let Some(min) = prop_schema.get("minimum").and_then(Value::as_f64)
-            && num < min
-        {
-            return Err(AxpError::InvalidParams {
-                reason: format!(
-                    "capability `{capability_name}` parameter `{key}` must be >= {min}"
-                ),
-            });
-        }
-        if let Some(excl_min) = prop_schema.get("exclusiveMinimum").and_then(Value::as_f64)
+fn validate_exclusive_bounds(
+    capability_name: &str,
+    schema: &Value,
+    instance: &Value,
+    path: &str,
+) -> Result<(), AxpError> {
+    if let Some(num) = instance.as_f64() {
+        let label = if path.is_empty() { "params" } else { path };
+        if let Some(excl_min) = schema.get("exclusiveMinimum").and_then(Value::as_f64)
             && num <= excl_min
         {
             return Err(AxpError::InvalidParams {
                 reason: format!(
-                    "capability `{capability_name}` parameter `{key}` must be > {excl_min}"
+                    "capability `{capability_name}` parameter `{label}` must be > {excl_min}"
                 ),
             });
         }
-        if let Some(max) = prop_schema.get("maximum").and_then(Value::as_f64)
-            && num > max
+        if let Some(excl_max) = schema.get("exclusiveMaximum").and_then(Value::as_f64)
+            && num >= excl_max
         {
             return Err(AxpError::InvalidParams {
                 reason: format!(
-                    "capability `{capability_name}` parameter `{key}` must be <= {max}"
+                    "capability `{capability_name}` parameter `{label}` must be < {excl_max}"
                 ),
             });
         }
     }
-    if let Some(obj) = val.as_object() {
-        let disallow_additional = prop_schema
-            .get("additionalProperties")
-            .and_then(Value::as_bool)
-            == Some(false);
-        let child_props = prop_schema.get("properties").and_then(Value::as_object);
-        for (child_key, child_val) in obj {
-            if let Some(props_map) = child_props {
-                if let Some(child_schema) = props_map.get(child_key) {
-                    validate_property_value(
-                        capability_name,
-                        &format!("{key}.{child_key}"),
-                        child_val,
-                        child_schema,
-                    )?;
-                } else if disallow_additional {
-                    return Err(AxpError::InvalidParams {
-                        reason: format!(
-                            "capability `{capability_name}` parameter `{key}` has unknown property `{child_key}`"
-                        ),
-                    });
-                }
-            } else if disallow_additional {
-                return Err(AxpError::InvalidParams {
-                    reason: format!(
-                        "capability `{capability_name}` parameter `{key}` has unknown property `{child_key}`"
-                    ),
-                });
+    if let Some(arr) = instance.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        for (idx, item) in arr.iter().enumerate() {
+            let item_path = if path.is_empty() {
+                format!("[{idx}]")
+            } else {
+                format!("{path}[{idx}]")
+            };
+            validate_exclusive_bounds(capability_name, item_schema, item, &item_path)?;
+        }
+    }
+    if let Some(obj) = instance.as_object()
+        && let Some(props) = schema.get("properties").and_then(Value::as_object)
+    {
+        for (key, val) in obj {
+            if let Some(prop_schema) = props.get(key) {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                validate_exclusive_bounds(capability_name, prop_schema, val, &child_path)?;
             }
         }
     }
-
     Ok(())
-}
-
-fn value_matches_type(val: &Value, expected: &str) -> bool {
-    match expected {
-        "null" => val.is_null(),
-        "boolean" => val.is_boolean(),
-        "string" => val.is_string(),
-        "number" => val.is_number(),
-        "integer" => {
-            val.is_i64()
-                || val.is_u64()
-                || val
-                    .as_f64()
-                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
-        }
-        "array" => val.is_array(),
-        "object" => val.is_object(),
-        _ => true,
-    }
 }

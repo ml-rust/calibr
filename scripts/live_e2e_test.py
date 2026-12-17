@@ -1023,6 +1023,13 @@ def case_discovery(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
     url = manifest.get("url")
     bootstrap_token = manifest.get("bootstrap_token")
     ctx.check_eq("manifest_protocol", manifest.get("protocol"), "axp")
+    ctx.check_eq("manifest_protocol_version", manifest.get("protocol_version"), "1.0.0")
+    supported = manifest.get("supported_versions", [])
+    ctx.check(
+        "manifest_supported_versions_v1_0",
+        isinstance(supported, list) and "1.0.0" in supported,
+        f"supported_versions={supported!r}",
+    )
     ctx.check("manifest_url_present", isinstance(url, str) and url.startswith("http://"), f"url={url!r}")
     ctx.check(
         "manifest_bootstrap_token_present",
@@ -1079,6 +1086,13 @@ def case_discovery(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
             doc = json.loads(body)
             endpoints = doc.get("endpoints", {})
             ctx.check_eq("l0_json_protocol", doc.get("protocol"), "axp")
+            ctx.check_eq("l0_json_protocol_version", doc.get("protocol_version"), "1.0.0")
+            doc_supported = doc.get("supported_versions", [])
+            ctx.check(
+                "l0_json_supported_versions_v1_0",
+                isinstance(doc_supported, list) and "1.0.0" in doc_supported,
+                f"supported_versions={doc_supported!r}",
+            )
             ctx.check_eq("l0_json_title", doc.get("title"), "Calibr Studio")
             ctx.check_eq("l0_json_endpoints_rpc", endpoints.get("rpc"), "/")
             ctx.check_eq(
@@ -1191,6 +1205,13 @@ def case_smoke(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
     disc = harness.run_cu(["discover"])
     endpoints = disc.get("endpoints", {})
     ctx.check_eq("discover_protocol", disc.get("protocol"), "axp")
+    ctx.check_eq("discover_protocol_version", disc.get("protocol_version"), "1.0.0")
+    disc_supported = disc.get("supported_versions", [])
+    ctx.check(
+        "discover_supported_versions_v1_0",
+        isinstance(disc_supported, list) and "1.0.0" in disc_supported,
+        f"supported_versions={disc_supported!r}",
+    )
     ctx.check_eq("discover_title", disc.get("title"), "Calibr Studio")
     ctx.check_eq("discover_endpoints_rpc", endpoints.get("rpc"), "/")
     ctx.check_eq("discover_endpoints_state_subscribe", endpoints.get("state_subscribe"), "/state/subscribe")

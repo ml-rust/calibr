@@ -9,8 +9,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use axp_proto::{
-    DiscoveryDocument, JobStatusProto, LocalEndpointManifest, SessionCloseRequest, SessionId,
-    SessionOpenRequest, StateReadRequest, StateSubscribeRequest,
+    ArtifactRef, DiscoveryDocument, ErrorDetail, JobAttachRequest, JobEventFrame, JobStartResponse,
+    JobStatusProto, LocalEndpointManifest, SessionCloseRequest, SessionId, SessionOpenRequest,
+    StateReadRequest, StateSubscribeRequest,
 };
 use calibr_app::CALIBR_LOCAL_APP_NAME;
 use calibr_axp::{
@@ -403,14 +404,11 @@ impl CuClient {
     ) -> Result<Self, String> {
         validate_manifest(&manifest)?;
         let client = match timeout_ms {
-            Some(ms) => {
-                let http = reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(10))
+            Some(ms) => axp_client::Client::builder(&manifest.url).and_then(|builder| {
+                builder
                     .timeout(Duration::from_millis(ms.saturating_add(5_000)))
                     .build()
-                    .map_err(|err| format!("failed to build HTTP client: {err}"))?;
-                axp_client::Client::with_http_client(&manifest.url, http)
-            }
+            }),
             None => axp_client::Client::new(&manifest.url),
         }
         .map_err(|err| format!("failed to build AXP client for '{}': {err}", manifest.url))?;
@@ -472,39 +470,32 @@ impl CuClient {
     }
 
     async fn open_session(&self) -> Result<CuSession, String> {
-        let mut profiles = std::collections::BTreeMap::new();
-        for profile in [
-            "axp.core",
-            "axp.execution",
-            "axp.state",
-            "axp.artifact",
-            calibr_axp::CALIBR_CAD_PROFILE,
-        ] {
-            profiles.insert(profile.to_owned(), vec!["0.2".to_owned()]);
-        }
-        let req = SessionOpenRequest {
-            protocol_version: Some(axp_proto::PROTOCOL_VERSION.to_owned()),
-            resources: Some(Vec::new()),
-            profiles: Some(profiles),
-            required_profiles: Some(vec![
-                "axp.core".to_owned(),
-                "axp.execution".to_owned(),
-                "axp.state".to_owned(),
-                "axp.artifact".to_owned(),
-                calibr_axp::CALIBR_CAD_PROFILE.to_owned(),
-            ]),
-            ..SessionOpenRequest::default()
+        let negotiated_version = match axp_client::select_protocol_version_from_manifest(
+            &self.manifest,
+        ) {
+            Some(version) => version,
+            None => {
+                let discovery = self.discover().await?;
+                axp_client::select_protocol_version_from_discovery(&discovery).ok_or_else(|| {
+                    format!(
+                        "server at {} does not advertise a supported AXP protocol version (manifest={:?}, discovery={:?})",
+                        self.manifest.url,
+                        self.manifest.supported_versions,
+                        discovery.supported_versions
+                    )
+                })?
+            }
         };
+        let req = build_session_open_request(&negotiated_version)?;
         let opened = match self.manifest.bootstrap_token.as_deref() {
             Some(token) => self.client.open_session_with_token(&req, token).await,
             None => self.client.open_session(&req).await,
         }
         .map_err(|err| format!("session.open failed against {}: {err}", self.manifest.url))?;
-        if opened.protocol_version.as_deref() != Some(axp_proto::PROTOCOL_VERSION) {
+        if opened.protocol_version.as_deref() != Some(negotiated_version.as_str()) {
             return Err(format!(
                 "session.open negotiated unsupported protocol_version {:?}, expected {:?}",
-                opened.protocol_version,
-                axp_proto::PROTOCOL_VERSION
+                opened.protocol_version, negotiated_version
             ));
         }
         if !opened
@@ -560,10 +551,10 @@ impl CuClient {
 impl CuSession {
     async fn close(&self) -> Result<(), String> {
         self.client
-            .close_session(&SessionCloseRequest {
-                session_id: self.session_id.clone(),
-                cap_token: self.cap_token.clone(),
-            })
+            .close_session(&SessionCloseRequest::new(
+                self.session_id.clone(),
+                self.cap_token.clone(),
+            ))
             .await
             .map(|_| ())
             .map_err(|err| format!("session.close failed: {err}"))
@@ -572,11 +563,11 @@ impl CuSession {
     async fn read_state_json<T: DeserializeOwned>(&self, uri: &str) -> Result<T, String> {
         let entry = self
             .client
-            .read_state(&StateReadRequest {
-                session_id: self.session_id.clone(),
-                cap_token: self.cap_token.clone(),
-                uri: uri.to_owned(),
-            })
+            .read_state(&StateReadRequest::new(
+                self.session_id.clone(),
+                &self.cap_token,
+                uri,
+            ))
             .await
             .map_err(|err| format!("state.read `{uri}` failed: {err}"))?;
         serde_json::from_value(entry.value)
@@ -604,13 +595,13 @@ impl CuSession {
         prefix: Option<String>,
         from_seq: u64,
     ) -> Result<axp_client::StateSubscription, String> {
+        let mut req = StateSubscribeRequest::new(self.session_id.clone(), &self.cap_token)
+            .with_from_seq(from_seq);
+        if let Some(prefix) = prefix {
+            req = req.with_prefix(prefix);
+        }
         self.client
-            .subscribe_state(&StateSubscribeRequest {
-                session_id: self.session_id.clone(),
-                cap_token: self.cap_token.clone(),
-                prefix,
-                from_seq,
-            })
+            .subscribe_state(&req)
             .await
             .map_err(|err| format!("state.subscribe failed: {err}"))
     }
@@ -633,6 +624,10 @@ impl CuSession {
             )
             .await
             .map_err(|err| format!("job.start calibr.ui.action failed: {err}"))?;
+        let resp =
+            await_terminal_job_response(&self.client, &self.session_id, &self.cap_token, resp)
+                .await
+                .map_err(|err| format!("job.attach calibr.ui.action failed: {err}"))?;
 
         match resp.status {
             Some(JobStatusProto::Exited { code: 0 }) => {
@@ -657,9 +652,11 @@ impl CuSession {
                     ))
                 }
             }
-            Some(JobStatusProto::Failed { reason, .. }) => {
-                Err(format!("calibr.ui.action failed: {reason}"))
-            }
+            Some(JobStatusProto::Failed { reason, detail }) => Err(format_job_failed_error(
+                "calibr.ui.action",
+                &reason,
+                detail.as_ref(),
+            )),
             Some(JobStatusProto::Killed) => Err("calibr.ui.action job was killed".to_owned()),
             Some(JobStatusProto::AwaitingApproval {
                 approval_id,
@@ -673,13 +670,14 @@ impl CuSession {
         }
     }
 
-    async fn capture_screenshot(
+    async fn capture_screenshot_to_writer<W: std::io::Write>(
         &self,
         mode: &str,
         width: Option<u32>,
         height: Option<u32>,
         timeout_ms: u64,
-    ) -> Result<(serde_json::Value, String, Vec<u8>), String> {
+        writer: &mut W,
+    ) -> Result<(serde_json::Value, String, u64), String> {
         if width == Some(0) || height == Some(0) {
             return Err("screenshot --width and --height must be greater than 0".to_owned());
         }
@@ -705,6 +703,10 @@ impl CuSession {
             )
             .await
             .map_err(|err| format!("job.start calibr.view.screenshot failed: {err}"))?;
+        let resp =
+            await_terminal_job_response(&self.client, &self.session_id, &self.cap_token, resp)
+                .await
+                .map_err(|err| format!("job.attach calibr.view.screenshot failed: {err}"))?;
 
         match resp.status {
             Some(JobStatusProto::Exited { code: 0 }) => {
@@ -717,19 +719,26 @@ impl CuSession {
                     .or_else(|| resp.artifacts.first().map(|a| a.artifact_id.as_str()))
                     .ok_or_else(|| "calibr.view.screenshot result missing artifact_id".to_owned())?
                     .to_owned();
-                let (media_type, bytes) = self
+                let (media_type, byte_len) = self
                     .client
-                    .get_artifact(&self.session_id, &self.cap_token, &artifact_id)
+                    .download_artifact_to_writer(
+                        &self.session_id,
+                        &self.cap_token,
+                        &artifact_id,
+                        writer,
+                    )
                     .await
                     .map_err(|err| format!("GET /artifacts/{artifact_id} failed: {err}"))?;
-                Ok((result, media_type, bytes))
+                Ok((result, media_type, byte_len))
             }
             Some(JobStatusProto::Exited { code }) => {
                 Err(format!("calibr.view.screenshot exited with code {code}"))
             }
-            Some(JobStatusProto::Failed { reason, .. }) => {
-                Err(format!("calibr.view.screenshot failed: {reason}"))
-            }
+            Some(JobStatusProto::Failed { reason, detail }) => Err(format_job_failed_error(
+                "calibr.view.screenshot",
+                &reason,
+                detail.as_ref(),
+            )),
             Some(JobStatusProto::Killed) => Err("calibr.view.screenshot job was killed".to_owned()),
             Some(JobStatusProto::AwaitingApproval {
                 approval_id,
@@ -742,6 +751,122 @@ impl CuSession {
             )),
         }
     }
+}
+
+fn build_session_open_request(protocol_version: &str) -> Result<SessionOpenRequest, String> {
+    let (base, profile_version) = if axp_proto::parse_v1_minor(protocol_version).is_some() {
+        (SessionOpenRequest::v1_0(), "1.0")
+    } else if protocol_version == axp_proto::PROTOCOL_VERSION_0_2 {
+        (SessionOpenRequest::v0_2(), "0.2")
+    } else {
+        return Err(format!(
+            "unsupported AXP protocol_version `{protocol_version}`"
+        ));
+    };
+
+    let required_profiles = vec![
+        "axp.core".to_owned(),
+        "axp.execution".to_owned(),
+        "axp.state".to_owned(),
+        "axp.artifact".to_owned(),
+        calibr_axp::CALIBR_CAD_PROFILE.to_owned(),
+    ];
+    let mut profiles = std::collections::BTreeMap::new();
+    for profile in &required_profiles {
+        profiles.insert(profile.clone(), vec![profile_version.to_owned()]);
+    }
+    Ok(base
+        .with_profiles(profiles)
+        .with_required_profiles(required_profiles))
+}
+
+async fn await_terminal_job_response(
+    client: &axp_client::Client,
+    session_id: &SessionId,
+    cap_token: &str,
+    mut resp: JobStartResponse,
+) -> Result<JobStartResponse, axp_client::Error> {
+    if !matches!(
+        resp.status,
+        None | Some(JobStatusProto::Pending | JobStatusProto::Running)
+    ) {
+        return Ok(resp);
+    }
+
+    let req = JobAttachRequest::new(session_id.clone(), cap_token, resp.job_id.clone());
+    let mut stream = client.attach_job_events_stream(&req).await?;
+    while let Some(frame) = stream.next_event().await? {
+        if apply_job_event_frame(&mut resp, frame) {
+            break;
+        }
+    }
+    Ok(resp)
+}
+
+fn apply_job_event_frame(resp: &mut JobStartResponse, frame: JobEventFrame) -> bool {
+    match frame {
+        JobEventFrame::Result {
+            value,
+            revision,
+            undo_token,
+            ..
+        } => {
+            resp.result = Some(value);
+            resp.revision = revision;
+            resp.undo_token = undo_token;
+            false
+        }
+        JobEventFrame::Artifact {
+            artifact_id,
+            media_type,
+            byte_len,
+            ..
+        } => {
+            if !resp.artifacts.iter().any(|a| a.artifact_id == artifact_id) {
+                resp.artifacts
+                    .push(ArtifactRef::new(artifact_id, media_type, byte_len));
+            }
+            false
+        }
+        JobEventFrame::AwaitingApproval {
+            approval_id,
+            summary,
+            ..
+        } => {
+            resp.status = Some(JobStatusProto::AwaitingApproval {
+                approval_id,
+                summary,
+            });
+            true
+        }
+        JobEventFrame::Terminal { status, .. } => {
+            resp.status = Some(status);
+            true
+        }
+        JobEventFrame::Progress { .. } | JobEventFrame::Log { .. } | _ => false,
+    }
+}
+
+fn format_job_failed_error(capability: &str, reason: &str, detail: Option<&ErrorDetail>) -> String {
+    let Some(detail) = detail else {
+        return format!("{capability} failed: {reason}");
+    };
+    let mut parts = vec![
+        format!("kind={:?}", detail.kind),
+        format!("retryable={}", detail.retryable),
+    ];
+    if let Some(field_path) = detail.field_path.as_deref() {
+        parts.push(format!("field_path={field_path}"));
+    }
+    if let Some(detail_reason) = detail
+        .details
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(serde_json::Value::as_str)
+    {
+        parts.push(format!("details.reason={detail_reason}"));
+    }
+    format!("{capability} failed: {reason} ({})", parts.join(", "))
 }
 
 fn print_pretty_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -917,9 +1042,6 @@ async fn capture_screenshot_to_path(
     height: Option<u32>,
 ) -> Result<serde_json::Value, String> {
     let timeout_ms = screenshot_timeout_ms(mode);
-    let (meta, media_type, bytes) = session
-        .capture_screenshot(mode, width, height, timeout_ms)
-        .await?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -930,8 +1052,14 @@ async fn capture_screenshot_to_path(
             )
         })?;
     }
-    std::fs::write(path, &bytes)
-        .map_err(|err| format!("failed to write screenshot '{}': {err}", path.display()))?;
+    let file = std::fs::File::create(path)
+        .map_err(|err| format!("failed to create screenshot '{}': {err}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let (meta, media_type, byte_len) = session
+        .capture_screenshot_to_writer(mode, width, height, timeout_ms, &mut writer)
+        .await?;
+    std::io::Write::flush(&mut writer)
+        .map_err(|err| format!("failed to flush screenshot '{}': {err}", path.display()))?;
     Ok(json!({
         "ok": true,
         "action": "screenshot",
@@ -939,7 +1067,7 @@ async fn capture_screenshot_to_path(
         "mode": meta.get("mode").and_then(serde_json::Value::as_str).unwrap_or(mode),
         "artifact_id": meta.get("artifact_id"),
         "media_type": media_type,
-        "byte_len": bytes.len(),
+        "byte_len": byte_len,
         "width": meta.get("width"),
         "height": meta.get("height"),
     }))
@@ -1291,16 +1419,20 @@ mod tests {
     use super::*;
 
     fn sample_manifest(protocol: &str, url: &str) -> LocalEndpointManifest {
-        LocalEndpointManifest {
-            protocol: protocol.to_owned(),
-            protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
-            app: CALIBR_LOCAL_APP_NAME.to_owned(),
-            pid: std::process::id(),
-            started_at_millis: 1,
-            url: url.to_owned(),
-            bootstrap_token: Some("ct_test_token".to_owned()),
-            title: Some("Calibr Studio".to_owned()),
-        }
+        LocalEndpointManifest::new(
+            protocol,
+            axp_proto::PROTOCOL_VERSION,
+            CALIBR_LOCAL_APP_NAME,
+            std::process::id(),
+            1,
+            url,
+        )
+        .with_supported_versions(vec![
+            axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+            axp_proto::PROTOCOL_VERSION.to_owned(),
+        ])
+        .with_bootstrap_token("ct_test_token")
+        .with_title("Calibr Studio")
     }
 
     #[test]
@@ -1321,6 +1453,86 @@ mod tests {
             validate_manifest(&sample_manifest("axp", "http://user:pass@127.0.0.1:8080")).is_err()
         );
         assert!(validate_manifest(&sample_manifest("axp", "file:///etc/passwd")).is_err());
+    }
+
+    #[test]
+    fn protocol_negotiation_and_error_detail_formatting_cover_v1_and_v0_2() -> Result<(), String> {
+        let v1_manifest = sample_manifest("axp", "http://127.0.0.1:41234");
+        assert_eq!(
+            axp_client::select_protocol_version_from_manifest(&v1_manifest).as_deref(),
+            Some("1.0.0")
+        );
+        let v1_req = build_session_open_request("1.0.0")?;
+        assert_eq!(v1_req.protocol_version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            v1_req
+                .profiles
+                .as_ref()
+                .and_then(|p| p.get(calibr_axp::CALIBR_CAD_PROFILE))
+                .map(Vec::as_slice),
+            Some(&["1.0".to_owned()][..])
+        );
+
+        let v02_manifest = LocalEndpointManifest::new(
+            "axp",
+            axp_proto::PROTOCOL_VERSION_0_2,
+            CALIBR_LOCAL_APP_NAME,
+            std::process::id(),
+            1,
+            "http://127.0.0.1:41234",
+        )
+        .with_supported_versions(vec![axp_proto::PROTOCOL_VERSION_0_2.to_owned()]);
+        assert_eq!(
+            axp_client::select_protocol_version_from_manifest(&v02_manifest).as_deref(),
+            Some("0.2.0")
+        );
+        let v02_req = build_session_open_request("0.2.0")?;
+        assert_eq!(v02_req.protocol_version.as_deref(), Some("0.2.0"));
+        assert_eq!(
+            v02_req
+                .profiles
+                .as_ref()
+                .and_then(|p| p.get(calibr_axp::CALIBR_CAD_PROFILE))
+                .map(Vec::as_slice),
+            Some(&["0.2".to_owned()][..])
+        );
+        assert!(build_session_open_request("0.1.0").is_err());
+
+        let mut detail = ErrorDetail::new(axp_proto::ErrorKind::InvalidParams);
+        detail.retryable = false;
+        detail.field_path = Some("/params/extra".to_owned());
+        detail.details = Some(json!({ "reason": "unknown_field" }));
+        let msg = format_job_failed_error("calibr.ui.action", "validation failed", Some(&detail));
+        assert!(msg.contains("kind=InvalidParams"));
+        assert!(msg.contains("retryable=false"));
+        assert!(msg.contains("field_path=/params/extra"));
+        assert!(msg.contains("details.reason=unknown_field"));
+
+        let job_id = axp_proto::JobId("job_cu".to_owned());
+        let mut resp = JobStartResponse::new(job_id.clone());
+        resp.status = Some(JobStatusProto::Running);
+        assert!(!apply_job_event_frame(
+            &mut resp,
+            JobEventFrame::Result {
+                job_id: job_id.clone(),
+                seq: 1,
+                ts_millis: 10,
+                value: json!({ "summary": "ok" }),
+                revision: None,
+                undo_token: None,
+            }
+        ));
+        assert!(apply_job_event_frame(
+            &mut resp,
+            JobEventFrame::Terminal {
+                job_id,
+                seq: 2,
+                ts_millis: 20,
+                status: JobStatusProto::Exited { code: 0 },
+            }
+        ));
+        assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+        Ok(())
     }
 
     fn parse_action_args(argv: &[&str]) -> Result<StudioAction, String> {
@@ -1549,6 +1761,7 @@ mod tests {
             format!("http://{addr}"),
             Some(token),
             Some("Calibr Studio".to_owned()),
+            axp_proto::PROTOCOL_VERSION_0_2,
         )
         .map_err(|err| format!("publish_in failed: {err}"))?;
 
@@ -1714,6 +1927,7 @@ mod tests {
             format!("http://{addr}"),
             Some(token),
             Some("Calibr Studio".to_owned()),
+            axp_proto::PROTOCOL_VERSION_0_2,
         )
         .map_err(|err| format!("publish_in failed: {err}"))?;
 

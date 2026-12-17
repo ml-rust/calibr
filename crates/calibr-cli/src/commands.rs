@@ -23,9 +23,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::axp_cmd::{AxpArgs, cmd_axp};
 use crate::engineering::{
     CliBackend, CliBoundaryAxis, CliBuildAxis, CliDrawingStandard, CliFeaStudy, CliLoadDir,
-    CliPreconditioner, cmd_axp, cmd_dfm, cmd_draw, cmd_fea, cmd_mcp,
+    CliPreconditioner, cmd_dfm, cmd_draw, cmd_fea, cmd_mcp,
 };
 use crate::manufacturing::{CliAccelKind, CliPostDialect, cmd_accel, cmd_cam};
 use crate::physics::{CliCfdMode, CliMbdPreset, CliMbdSolver, cmd_cfd, cmd_mbd};
@@ -230,17 +231,7 @@ pub enum Command {
         json: bool,
     },
     /// Run the loopback AXP HTTP JSON-RPC + SSE host server backed by `calibr-axp`.
-    Axp {
-        /// Optional `.calibr` document path loaded into the AXP host session.
-        #[arg(long)]
-        file: Option<PathBuf>,
-        /// Loopback bind address (e.g. `127.0.0.1:7777`).
-        #[arg(long, default_value = "127.0.0.1:7777")]
-        bind: String,
-        /// Bearer bootstrap token for authenticating AXP HTTP requests.
-        #[arg(long)]
-        token: String,
-    },
+    Axp(AxpArgs),
     /// Run the local MCP JSON-RPC 2.0 server over stdio or execute a single request.
     Mcp {
         /// Optional `.calibr` document path loaded into the MCP server.
@@ -697,7 +688,7 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             export_inp.as_deref(),
             json,
         ),
-        Command::Axp { file, bind, token } => cmd_axp(file.as_deref(), &bind, &token),
+        Command::Axp(args) => cmd_axp(args),
         Command::Mcp { doc, stdio, call } => cmd_mcp(doc.as_deref(), stdio, call.as_deref()),
         Command::Mbd {
             preset,

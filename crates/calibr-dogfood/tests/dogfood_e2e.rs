@@ -1,4 +1,4 @@
-//! End-to-end pure-AXP `0.2.0` dogfooding tests for `calibr-dogfood`.
+//! End-to-end pure-AXP `1.0.0` dogfooding tests for `calibr-dogfood`.
 
 use std::path::PathBuf;
 use std::sync::Arc;

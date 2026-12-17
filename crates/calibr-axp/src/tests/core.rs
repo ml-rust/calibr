@@ -525,7 +525,8 @@ async fn loopback_router_enforces_bootstrap_token_and_dispatches() -> TestResult
         "id": 1,
         "method": "session.open",
         "params": {
-            "workspace": dir.path().to_string_lossy(),
+            "protocol_version": axp_proto::PROTOCOL_VERSION,
+            "resources": [],
             "sandbox_tier": "dev-none",
             "capabilities": ["tool:calibr.hygiene.audit"]
         }

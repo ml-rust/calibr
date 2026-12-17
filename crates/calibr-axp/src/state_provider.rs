@@ -226,11 +226,7 @@ impl UriRevisions {
         ];
         all.into_iter()
             .filter(|(uri, _, _)| prefix.is_none_or(|p| uri.starts_with(p)))
-            .map(|(uri, content_type, revision)| StateSummary {
-                uri: uri.to_owned(),
-                content_type: content_type.to_owned(),
-                revision,
-            })
+            .map(|(uri, content_type, revision)| StateSummary::new(uri, content_type, revision))
             .collect()
     }
 }
@@ -522,12 +518,7 @@ impl StateProvider for CadEngineStateProvider {
             _ => return None,
         };
 
-        Some(StateEntry {
-            uri: uri.to_owned(),
-            content_type: content_type.to_owned(),
-            revision,
-            value,
-        })
+        Some(StateEntry::new(uri, content_type, revision, value))
     }
 }
 

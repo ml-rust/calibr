@@ -385,7 +385,7 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
     assert_eq!(discovery.title, "Calibr Studio");
 
     let http_sess = axp_http
-        .open_session_with_token(&SessionOpenRequest::default(), token)
+        .open_session_with_token(&SessionOpenRequest::v1_0(), token)
         .await?;
     let (sid, _) = host
         .open_ai_session(&workspace_root, EnforcementTier::DevNone, None)
@@ -397,20 +397,17 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         let cap_token = http_sess.cap_token.clone();
         async move {
             let resp = client
-                .start_job(&JobStartRequest {
-                    session_id,
-                    cap_token,
-                    payload: JobPayload::Capability {
-                        name: "calibr.ui.action".to_owned(),
-                        params: serde_json::to_value(&action)?,
-                    },
-                    cwd: None,
-                    capabilities: Vec::new(),
-                    idempotency_key: None,
-                    dry_run: false,
-                    expected_revision: None,
-                    wait_ms: Some(10_000),
-                })
+                .start_job(
+                    &JobStartRequest::new(
+                        session_id,
+                        cap_token,
+                        JobPayload::Capability {
+                            name: "calibr.ui.action".to_owned(),
+                            params: serde_json::to_value(&action)?,
+                        },
+                    )
+                    .with_wait_ms(10_000),
+                )
                 .await?;
             assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
             let val = resp.result.ok_or("missing 1-RTT calibr.ui.action result")?;
@@ -624,11 +621,11 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
 
     // Step 10 (HTTP AXP state.read): Live studio state and host presence match mutated StudioState!
     let state_entry = axp_http
-        .read_state(&StateReadRequest {
-            session_id: http_sess.session_id.clone(),
-            cap_token: http_sess.cap_token.clone(),
-            uri: STATE_URI_STUDIO_STATE.to_owned(),
-        })
+        .read_state(&StateReadRequest::new(
+            http_sess.session_id.clone(),
+            &http_sess.cap_token,
+            STATE_URI_STUDIO_STATE,
+        ))
         .await?;
     let snap: StudioAutomationState = serde_json::from_value(state_entry.value)?;
     assert_eq!(snap.body_count, 1);
@@ -636,11 +633,11 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
     assert_eq!(snap.active_view.projection, "Orthographic");
 
     let presence_entry = axp_http
-        .read_state(&StateReadRequest {
-            session_id: http_sess.session_id.clone(),
-            cap_token: http_sess.cap_token.clone(),
-            uri: HOST_PRESENCE_URI.to_owned(),
-        })
+        .read_state(&StateReadRequest::new(
+            http_sess.session_id.clone(),
+            &http_sess.cap_token,
+            HOST_PRESENCE_URI,
+        ))
         .await?;
     let presence: HostPresence = serde_json::from_value(presence_entry.value)?;
     assert_eq!(presence.actor, HostActor::Idle);
@@ -651,10 +648,10 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
     );
 
     let _ = axp_http
-        .close_session(&SessionCloseRequest {
-            session_id: http_sess.session_id,
-            cap_token: http_sess.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            http_sess.session_id,
+            http_sess.cap_token,
+        ))
         .await;
     let _ = host.close_session(&sid);
     server_handle.abort();

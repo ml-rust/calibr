@@ -1567,4 +1567,116 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn mounting_bracket_edge_sweep_zero_inverted_and_fea_valid() -> Result<(), StudioCoreError> {
+        use calibr_features::BodyRole;
+        use calibr_sim::{
+            DirichletBc, ElementOrder, IsotropicMaterial, StaticSolverConfig,
+            generate_tet_mesh_from_solid, solve_tet_static_with_config,
+        };
+        use numr::dtype::DType;
+        use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+
+        let mut session = StudioCoreSession::new_bracket()?;
+        let _ = session.load_sample("mounting-bracket")?;
+        let primary_body = session
+            .eval()
+            .bodies
+            .values()
+            .find(|body| body.open_shell.is_none() && body.role != BodyRole::Hole)
+            .ok_or(StudioCoreError::EmptyScene)?;
+
+        let cpu = CpuClient::new(CpuDevice::new());
+        let mat = IsotropicMaterial::steel();
+        let cfg = StaticSolverConfig::default();
+
+        for edge_mm in [6.0_f64, 10.0, 14.0, 16.0, 20.0, 25.0] {
+            let t0 = std::time::Instant::now();
+            let mesh = generate_tet_mesh_from_solid(
+                &primary_body.solid.model,
+                primary_body.solid.solid,
+                edge_mm,
+                ElementOrder::Tet4,
+            )?;
+            let mesh_ms = t0.elapsed().as_millis();
+            let rep = mesh.quality_report();
+            eprintln!(
+                "[mounting-bracket sweep] edge={edge_mm:.1}mm elems={} nodes={} \
+                 inverted={} min_sj={:.4e} min_vol_mm3={:.4e} min_det_j={:.4e} time={}ms",
+                rep.element_count,
+                rep.node_count,
+                rep.inverted_elements,
+                rep.min_scaled_jacobian,
+                rep.min_volume_mm3,
+                rep.min_gauss_det_j,
+                mesh_ms
+            );
+
+            assert!(
+                rep.is_valid,
+                "mounting-bracket failed quality at edge={edge_mm}mm: {rep:?}"
+            );
+            assert_eq!(rep.inverted_elements, 0);
+            assert!(rep.min_volume_mm3 > 0.0);
+            assert!(rep.min_gauss_det_j > 0.0);
+            assert!(rep.min_scaled_jacobian > 0.0);
+
+            // Solve static FEA via femr (runs full femr tet_mesh_quality / MM_TO_M check).
+            let fixed_nodes: BTreeSet<usize> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(ni, p)| (p[0] <= 2.0).then_some(ni))
+                .collect();
+            let load_nodes: Vec<usize> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(ni, p)| (!fixed_nodes.contains(&ni) && p[0] >= 58.0).then_some(ni))
+                .collect();
+            assert!(fixed_nodes.len() >= 3 && !load_nodes.is_empty());
+
+            let bc = DirichletBc {
+                nodes: fixed_nodes,
+                fix_xyz: [true, true, true],
+                prescribed_mm: [0.0, 0.0, 0.0],
+            };
+            let per_node_fz = -1000.0 / (load_nodes.len() as f64);
+            let loads: Vec<calibr_sim::NodalLoad> = load_nodes
+                .into_iter()
+                .map(|node| calibr_sim::NodalLoad {
+                    node,
+                    force_n: [0.0, 0.0, per_node_fz],
+                })
+                .collect();
+
+            let fea = solve_tet_static_with_config::<CpuRuntime>(
+                &mesh,
+                &mat,
+                &[bc],
+                &loads,
+                &[],
+                &cfg,
+                &cpu,
+                DType::F64,
+            )?;
+            assert!(fea.max_displacement_mm.is_finite() && fea.max_displacement_mm > 0.0);
+            assert!(fea.max_von_mises_mpa.is_finite() && fea.max_von_mises_mpa > 0.0);
+        }
+
+        // Also check Tet10Curved at the previously failing 16.0 mm coarse edge size.
+        let mesh10 = generate_tet_mesh_from_solid(
+            &primary_body.solid.model,
+            primary_body.solid.solid,
+            16.0,
+            ElementOrder::Tet10Curved,
+        )?;
+        let rep10 = mesh10.quality_report();
+        assert!(
+            rep10.is_valid && rep10.inverted_elements == 0 && rep10.min_gauss_det_j > 0.0,
+            "mounting-bracket Tet10Curved failed at 16.0mm: {rep10:?}"
+        );
+        Ok(())
+    }
 }

@@ -202,41 +202,17 @@ pub(crate) fn run_fea_study(
     let dz = (bmax[2] - bmin[2]).abs().max(1.0);
     let min_span = dx.min(dy).min(dz);
     let max_ext = dx.max(dy).max(dz);
-    let base_edge_mm = (min_span * 0.45)
+    let target_edge_mm = (min_span * 0.45)
         .max(3.0)
         .min(max_ext * 0.14)
         .clamp(3.0, 14.0);
 
-    let mut mesh = None;
-    let mut last_mesh_err = None;
-    for scale in [1.0_f64, 0.75, 0.55] {
-        let edge_mm = (base_edge_mm * scale).max(2.0);
-        match generate_tet_mesh_from_solid(
-            &primary_body.solid.model,
-            primary_body.solid.solid,
-            edge_mm,
-            ElementOrder::Tet4,
-        ) {
-            Ok(m) => {
-                mesh = Some(m);
-                break;
-            }
-            Err(err) => {
-                last_mesh_err = Some(err);
-            }
-        }
-    }
-    let mesh = match mesh {
-        Some(m) => m,
-        None => {
-            if let Some(err) = last_mesh_err {
-                return Err(err.into());
-            }
-            return Err(StudioCoreError::InvalidInput(
-                "tetrahedral meshing failed".to_string(),
-            ));
-        }
-    };
+    let mesh = generate_tet_mesh_from_solid(
+        &primary_body.solid.model,
+        primary_body.solid.solid,
+        target_edge_mm,
+        ElementOrder::Tet4,
+    )?;
 
     let (axis, fixed_nodes, load_nodes) = select_cantilever_boundary_sets(&mesh)?;
     let bc = DirichletBc {

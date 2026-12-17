@@ -1,11 +1,50 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Calibr Web Studio — Browser Parametric CAD &amp; FP64 FEA Sandbox</title>
+  <script>
+    (function () {
+      try {
+        const saved = localStorage.getItem("calibr-web-theme");
+        document.documentElement.dataset.theme =
+          saved === "dark" || saved === "light" ? saved : "light";
+      } catch (_) {
+        document.documentElement.dataset.theme = "light";
+      }
+    })();
+  </script>
   <style>
     :root,
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg-app: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-viewport: #f1f5f9;
+      --bg-elevated: #f8fafc;
+      --bg-hover: #f1f5f9;
+      --bg-input: #ffffff;
+      --bg-hud: rgba(255, 255, 255, 0.92);
+      --border-subtle: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --text-inverse: #ffffff;
+      --accent: #0d9488;
+      --accent-hover: #0f766e;
+      --accent-soft: #e6f7f5;
+      --accent-border: rgba(13, 148, 136, 0.36);
+      --success: #047857;
+      --success-soft: rgba(4, 120, 87, 0.12);
+      --warning: #b45309;
+      --warning-soft: rgba(180, 83, 9, 0.12);
+      --danger: #b91c1c;
+      --danger-soft: rgba(185, 28, 28, 0.10);
+      --shadow-bar: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+
     [data-theme="dark"] {
       color-scheme: dark;
       --bg-app: #181c20;
@@ -32,34 +71,6 @@
       --danger: #ff8580;
       --danger-soft: rgba(255, 133, 128, 0.18);
       --shadow-bar: 0 1px 4px rgba(0, 0, 0, 0.34);
-    }
-
-    [data-theme="light"] {
-      color-scheme: light;
-      --bg-app: #f5f7f9;
-      --bg-surface: #ffffff;
-      --bg-viewport: #eceff4;
-      --bg-elevated: #eef2f5;
-      --bg-hover: #e4eaef;
-      --bg-input: #ffffff;
-      --bg-hud: rgba(255, 255, 255, 0.92);
-      --border-subtle: #d8dee4;
-      --border-strong: #b4c0cc;
-      --text-primary: #202830;
-      --text-secondary: #596773;
-      --text-muted: #52606d;
-      --text-inverse: #ffffff;
-      --accent: #076d67;
-      --accent-hover: #0a827b;
-      --accent-soft: #ddf2ef;
-      --accent-border: rgba(7, 109, 103, 0.36);
-      --success: #047857;
-      --success-soft: rgba(4, 120, 87, 0.12);
-      --warning: #925500;
-      --warning-soft: rgba(146, 85, 0, 0.14);
-      --danger: #b42318;
-      --danger-soft: rgba(180, 35, 24, 0.12);
-      --shadow-bar: 0 1px 3px rgba(15, 23, 42, 0.08);
     }
 
     * {
@@ -246,30 +257,46 @@
     .viewport-stage {
       position: relative;
       background: var(--bg-viewport);
-      display: grid;
-      place-items: center;
       overflow: hidden;
       min-width: 0;
       min-height: 0;
+      touch-action: none;
     }
 
-    #studio-canvas {
+    .viewport-canvas {
+      position: absolute;
+      inset: 0;
       display: block;
       width: 100%;
       height: 100%;
       cursor: grab;
       touch-action: none;
+      z-index: 1;
     }
 
-    #studio-canvas:active {
+    .viewport-canvas[hidden] {
+      display: none;
+    }
+
+    .viewport-canvas:active {
       cursor: grabbing;
     }
 
-    .hud-pill {
+    .hud-bottom {
       position: absolute;
       left: 12px;
+      right: 12px;
       bottom: 12px;
-      max-width: calc(100% - 24px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    .hud-pill {
+      max-width: 100%;
       padding: 5px 10px;
       border-radius: 6px;
       background: var(--bg-hud);
@@ -281,6 +308,16 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    #status-bar {
+      flex: 0 1 auto;
+      min-width: 0;
+    }
+
+    #perf-pill {
+      flex: 0 0 auto;
+      color: var(--text-primary);
     }
 
     .hud-pill.error {
@@ -302,6 +339,7 @@
       font-weight: 500;
       pointer-events: none;
       backdrop-filter: blur(6px);
+      z-index: 2;
     }
 
     /* Right Inspector Panel */
@@ -557,7 +595,7 @@
     <div class="header-group">
       <button id="btn-fit" type="button" title="Fit model in viewport">Fit</button>
       <button id="btn-iso" type="button" title="Reset to Isometric view">Iso</button>
-      <button id="btn-theme" type="button" title="Toggle Light / Dark theme">Light Mode</button>
+      <button id="theme-toggle" type="button" title="Toggle Light / Dark theme">Dark Mode</button>
       <div class="divider"></div>
       <button id="btn-step" type="button">STEP</button>
       <button id="btn-stl" type="button">STL</button>
@@ -566,10 +604,14 @@
 
   <main>
     <section class="viewport-stage" id="viewport-stage">
-      <canvas id="studio-canvas" width="960" height="640"></canvas>
+      <canvas id="viewport-gpu" class="viewport-canvas" width="960" height="640"></canvas>
+      <canvas id="viewport-2d" class="viewport-canvas" width="960" height="640" hidden></canvas>
       <div class="hud-title-chip" id="model-subtitle">Initializing WASM kernel...</div>
-      <div class="hud-pill" id="status-bar">
-        Left-drag: Orbit · Middle / Shift+drag: Pan · Scroll: Zoom · ViewCube: 26-Zone Snap
+      <div class="hud-bottom">
+        <div class="hud-pill" id="status-bar">
+          Left-drag: Orbit · Middle / Shift+drag: Pan · Scroll: Zoom · ViewCube: 26-Zone Snap
+        </div>
+        <div class="hud-pill mono" id="perf-pill">Initializing...</div>
       </div>
     </section>
 
@@ -670,15 +712,17 @@
     import init, { WebStudioHandle } from "./pkg/calibr_web.js";
 
     const stage = document.getElementById("viewport-stage");
-    const canvas = document.getElementById("studio-canvas");
-    const ctx = canvas.getContext("2d");
+    const gpuCanvas = document.getElementById("viewport-gpu");
+    const cpuCanvas = document.getElementById("viewport-2d");
+    const ctx2d = cpuCanvas.getContext("2d");
     const sampleSelect = document.getElementById("sample-select");
     const shadingSelect = document.getElementById("shading-mode");
     const mode3dBtn = document.getElementById("mode-3d");
     const modeDrawBtn = document.getElementById("mode-drawing");
-    const themeBtn = document.getElementById("btn-theme");
+    const themeToggleBtn = document.getElementById("theme-toggle");
     const subtitleEl = document.getElementById("model-subtitle");
     const statusEl = document.getElementById("status-bar");
+    const perfPillEl = document.getElementById("perf-pill");
     const paramListEl = document.getElementById("param-list");
     const revBadgeEl = document.getElementById("rev-badge");
     const metricBodiesEl = document.getElementById("metric-bodies");
@@ -704,19 +748,70 @@
 
     const DEFAULT_HINT =
       "Left-drag: Orbit · Middle / Shift+drag: Pan · Scroll: Zoom · ViewCube: 26-Zone Snap";
+    const THEME_STORAGE_KEY = "calibr-web-theme";
 
-    let currentTheme = "dark";
+    let currentTheme = "light";
     let currentDpr = 1.0;
+    let targetCssW = 960;
+    let targetCssH = 640;
+    let targetPhysW = 960;
+    let targetPhysH = 640;
+    let activeBackend = "CPU";
+    let isInteracting = false;
+    let settleTimer = null;
     let sectionAxis = "y";
     let feaPlotMode = "von_mises";
     let hasFeaResult = false;
+    let feaRanInWorker = false;
     let prevViewcubeHover = false;
     let renderScheduled = false;
     let samplesCatalog = [];
+    let lastParametersKey = "";
+    let activeFeaJobId = 0;
+    let activeDrawingJobId = 0;
+    let wantsDrawingMode = false;
+    const drawingSheetCache = new Map();
+
+    let computeWorker = null;
+    let workerAvailable = typeof Worker !== "undefined";
+    let workerNextId = 1;
+    const workerPending = new Map();
+
+    function readSavedTheme() {
+      try {
+        const saved = localStorage.getItem(THEME_STORAGE_KEY);
+        return saved === "dark" || saved === "light" ? saved : "light";
+      } catch (_) {
+        return "light";
+      }
+    }
+
+    function writeSavedTheme(theme) {
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, theme);
+      } catch (_) {}
+    }
+
+    function applyUiTheme(theme) {
+      currentTheme = theme === "dark" ? "dark" : "light";
+      document.documentElement.dataset.theme = currentTheme;
+      themeToggleBtn.textContent = currentTheme === "dark" ? "Light Mode" : "Dark Mode";
+    }
 
     function setStatus(message, isError = false) {
       statusEl.textContent = message;
       statusEl.classList.toggle("error", isError);
+    }
+
+    function setViewportCursor(cursor) {
+      stage.style.cursor = cursor;
+      gpuCanvas.style.cursor = cursor;
+      cpuCanvas.style.cursor = cursor;
+    }
+
+    function showCanvasMode(useGpu) {
+      gpuCanvas.hidden = !useGpu;
+      cpuCanvas.hidden = useGpu;
     }
 
     function downloadBlob(filename, blob) {
@@ -728,8 +823,87 @@
       URL.revokeObjectURL(url);
     }
 
-    await init();
+    function ensureWorker() {
+      if (!workerAvailable) return null;
+      if (computeWorker) return computeWorker;
+      try {
+        const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+        worker.addEventListener("message", (event) => {
+          const msg = event.data;
+          if (!msg || msg.id === undefined || msg.id === null) return;
+          const entry = workerPending.get(msg.id);
+          if (!entry) return;
+          workerPending.delete(msg.id);
+          if (msg.ok) {
+            entry.resolve(msg.result);
+          } else {
+            entry.reject(new Error(msg.error || "Worker task failed"));
+          }
+        });
+        const failWorker = (reason) => {
+          workerAvailable = false;
+          computeWorker = null;
+          for (const [, entry] of workerPending) {
+            entry.reject(new Error(reason));
+          }
+          workerPending.clear();
+          try {
+            worker.terminate();
+          } catch (_) {}
+        };
+        worker.addEventListener("error", (ev) => {
+          failWorker(ev.message || "Web Worker initialization failed");
+        });
+        worker.addEventListener("messageerror", () => {
+          failWorker("Web Worker message serialization failed");
+        });
+        computeWorker = worker;
+        return worker;
+      } catch (_) {
+        workerAvailable = false;
+        computeWorker = null;
+        return null;
+      }
+    }
+
+    function callWorker(type, payload) {
+      const worker = ensureWorker();
+      if (!worker) {
+        return Promise.reject(new Error("Web Worker unavailable"));
+      }
+      const id = workerNextId++;
+      return new Promise((resolve, reject) => {
+        workerPending.set(id, { resolve, reject });
+        try {
+          worker.postMessage({ id, type, payload });
+        } catch (err) {
+          workerPending.delete(id);
+          reject(err);
+        }
+      });
+    }
+
+    const wasmExports = await init();
     const studio = new WebStudioHandle();
+    applyUiTheme(readSavedTheme());
+    studio.set_theme(currentTheme);
+
+    function updateViewportMetrics() {
+      const rect = stage.getBoundingClientRect();
+      const cssW = Math.max(240, Math.floor(rect.width));
+      const cssH = Math.max(200, Math.floor(rect.height));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+      const physW = Math.max(1, Math.round(cssW * dpr));
+      const physH = Math.max(1, Math.round(cssH * dpr));
+      const changed =
+        physW !== targetPhysW || physH !== targetPhysH || dpr !== currentDpr;
+      targetCssW = cssW;
+      targetCssH = cssH;
+      currentDpr = dpr;
+      targetPhysW = physW;
+      targetPhysH = physH;
+      return changed;
+    }
 
     function populateSamples() {
       samplesCatalog = JSON.parse(studio.list_samples());
@@ -747,11 +921,54 @@
 
     function renderFrameImmediate() {
       renderScheduled = false;
-      const w = Math.max(1, canvas.width);
-      const h = Math.max(1, canvas.height);
-      const pixels = studio.render_rgba_frame(w, h);
-      const image = new ImageData(new Uint8ClampedArray(pixels), w, h);
-      ctx.putImageData(image, 0, 0);
+      const t0 = performance.now();
+      const isDrawing = studio.is_drawing_mode();
+      const physW = Math.max(1, targetPhysW);
+      const physH = Math.max(1, targetPhysH);
+
+      let renderedOnGpu = false;
+      if (activeBackend !== "CPU" && !isDrawing) {
+        showCanvasMode(true);
+        if (gpuCanvas.width !== physW || gpuCanvas.height !== physH) {
+          gpuCanvas.width = physW;
+          gpuCanvas.height = physH;
+        }
+        studio.set_dpi_scale(currentDpr);
+        try {
+          renderedOnGpu = studio.render_gpu_frame(physW, physH);
+        } catch (err) {
+          activeBackend = "CPU";
+          renderedOnGpu = false;
+          setStatus(`GPU render fallback to CPU: ${err}`, true);
+        }
+      }
+
+      if (!renderedOnGpu) {
+        showCanvasMode(false);
+        const useScaledCpu = activeBackend === "CPU" && !isDrawing && isInteracting;
+        const renderScale = useScaledCpu ? 0.5 : 1.0;
+        const rw = Math.max(1, Math.round(physW * renderScale));
+        const rh = Math.max(1, Math.round(physH * renderScale));
+        studio.set_dpi_scale(currentDpr * renderScale);
+
+        if (cpuCanvas.width !== rw || cpuCanvas.height !== rh) {
+          cpuCanvas.width = rw;
+          cpuCanvas.height = rh;
+        }
+
+        const len = studio.render_rgba_in_place(rw, rh);
+        const ptr = studio.rgba_ptr();
+        const rawBuffer = wasmExports.memory.buffer;
+        const view = new Uint8ClampedArray(rawBuffer, ptr, len);
+        const imageData =
+          typeof SharedArrayBuffer !== "undefined" && rawBuffer instanceof SharedArrayBuffer
+            ? new ImageData(new Uint8ClampedArray(view), rw, rh)
+            : new ImageData(view, rw, rh);
+        ctx2d.putImageData(imageData, 0, 0);
+      }
+
+      const elapsed = performance.now() - t0;
+      perfPillEl.textContent = `${activeBackend} · ${elapsed.toFixed(1)} ms`;
     }
 
     function scheduleRender() {
@@ -760,7 +977,38 @@
       requestAnimationFrame(renderFrameImmediate);
     }
 
+    function beginInteraction() {
+      if (activeBackend !== "CPU" || studio.is_drawing_mode()) return;
+      isInteracting = true;
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+      }
+      settleTimer = setTimeout(() => {
+        settleTimer = null;
+        if (isInteracting) {
+          isInteracting = false;
+          scheduleRender();
+        }
+      }, 120);
+    }
+
+    function settleInteraction() {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (isInteracting) {
+        isInteracting = false;
+        scheduleRender();
+      }
+    }
+
     function syncParameterRows(params) {
+      const nextKey = JSON.stringify(params || {});
+      if (nextKey === lastParametersKey) {
+        return;
+      }
+      lastParametersKey = nextKey;
       paramListEl.textContent = "";
       const entries = Object.entries(params || {});
       if (entries.length === 0) {
@@ -791,8 +1039,13 @@
 
         const applyParam = () => {
           try {
+            activeFeaJobId++;
+            activeDrawingJobId++;
+            feaRanInWorker = false;
             const raw = studio.set_parameter(name, input.value);
-            syncSummary(JSON.parse(raw));
+            const summary = JSON.parse(raw);
+            wantsDrawingMode = Boolean(summary.drawing_mode);
+            syncSummary(summary);
             scheduleRender();
             setStatus(`Updated ${name} = ${input.value}`);
           } catch (err) {
@@ -879,47 +1132,33 @@
       syncFeaReadouts(summary.fea, summary.fea_plot_mode);
     }
 
-    function resizeCanvas() {
-      const rect = stage.getBoundingClientRect();
-      const cssW = Math.max(240, Math.floor(rect.width));
-      const cssH = Math.max(200, Math.floor(rect.height));
-      currentDpr = Math.min(window.devicePixelRatio || 1, 2.0);
-      const physW = Math.max(1, Math.round(cssW * currentDpr));
-      const physH = Math.max(1, Math.round(cssH * currentDpr));
-      if (canvas.width !== physW || canvas.height !== physH) {
-        canvas.width = physW;
-        canvas.height = physH;
-        studio.set_dpi_scale(currentDpr);
-        studio.fit_all(physW / physH);
-        renderFrameImmediate();
+    const ro = new ResizeObserver(() => {
+      if (updateViewportMetrics()) {
+        scheduleRender();
       }
-    }
+    });
 
-    const ro = new ResizeObserver(() => resizeCanvas());
-    ro.observe(stage);
-
-    function canvasPhysicalCoords(e) {
-      const rect = canvas.getBoundingClientRect();
-      const sx = canvas.width / Math.max(1, rect.width);
-      const sy = canvas.height / Math.max(1, rect.height);
-      return [(e.clientX - rect.left) * sx, (e.clientY - rect.top) * sy];
+    function stageCoords(e) {
+      const rect = stage.getBoundingClientRect();
+      const cssW = Math.max(1, rect.width);
+      const cssH = Math.max(1, rect.height);
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      return { cssW, cssH, localX, localY };
     }
 
     let dragMode = null;
-    let startX = 0;
-    let startY = 0;
     let lastX = 0;
     let lastY = 0;
     let movedPx = 0;
 
-    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    stage.addEventListener("contextmenu", (e) => e.preventDefault());
 
-    canvas.addEventListener("pointerdown", (e) => {
+    stage.addEventListener("pointerdown", (e) => {
       if (e.button === 1) {
         e.preventDefault();
       }
-      const isDrawing = modeDrawBtn.classList.contains("active");
-      if (isDrawing) return;
+      if (studio.is_drawing_mode()) return;
 
       if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
         dragMode = "pan";
@@ -931,28 +1170,36 @@
         return;
       }
 
-      startX = e.clientX;
-      startY = e.clientY;
       lastX = e.clientX;
       lastY = e.clientY;
       movedPx = 0;
-      canvas.setPointerCapture(e.pointerId);
+      setViewportCursor("grabbing");
+      stage.setPointerCapture(e.pointerId);
     });
 
-    canvas.addEventListener("pointermove", (e) => {
-      const isDrawing = modeDrawBtn.classList.contains("active");
-      if (isDrawing) {
-        canvas.style.cursor = "default";
+    stage.addEventListener("pointermove", (e) => {
+      if (studio.is_drawing_mode()) {
+        setViewportCursor("default");
         return;
       }
 
       if (!dragMode) {
-        const [px, py] = canvasPhysicalCoords(e);
-        const hov = studio.hover_viewcube(px, py, canvas.width, canvas.height, currentDpr);
-        canvas.style.cursor = hov ? "pointer" : "grab";
-        if (hov !== prevViewcubeHover) {
-          prevViewcubeHover = hov;
-          scheduleRender();
+        const { cssW, cssH, localX, localY } = stageCoords(e);
+        const inViewCubeBox =
+          localX >= cssW - 96 && localY <= 96 && localX <= cssW && localY >= 0;
+        if (inViewCubeBox || prevViewcubeHover) {
+          const px = localX * currentDpr;
+          const py = localY * currentDpr;
+          const vpW = Math.max(1, Math.round(cssW * currentDpr));
+          const vpH = Math.max(1, Math.round(cssH * currentDpr));
+          const hov = studio.hover_viewcube(px, py, vpW, vpH, currentDpr);
+          setViewportCursor(hov ? "pointer" : "grab");
+          if (hov !== prevViewcubeHover) {
+            prevViewcubeHover = hov;
+            scheduleRender();
+          }
+        } else {
+          setViewportCursor("grab");
         }
         return;
       }
@@ -963,37 +1210,57 @@
       lastX = e.clientX;
       lastY = e.clientY;
 
+      beginInteraction();
       if (dragMode === "orbit") {
         studio.orbit(dxPx * 0.0085, dyPx * 0.0085);
       } else if (dragMode === "pan") {
-        const hCss = Math.max(1, canvas.clientHeight);
+        const hCss = Math.max(1, targetCssH);
         studio.pan(dxPx / hCss, dyPx / hCss);
       }
       scheduleRender();
     });
 
-    canvas.addEventListener("pointerup", (e) => {
+    stage.addEventListener("pointerup", (e) => {
       if (dragMode === "orbit" && movedPx < 4.5 && !e.shiftKey) {
-        const [px, py] = canvasPhysicalCoords(e);
-        if (studio.click_viewcube(px, py, canvas.width, canvas.height, currentDpr)) {
-          scheduleRender();
+        const { cssW, cssH, localX, localY } = stageCoords(e);
+        if (localX >= cssW - 96 && localY <= 96 && localX <= cssW && localY >= 0) {
+          const px = localX * currentDpr;
+          const py = localY * currentDpr;
+          const vpW = Math.max(1, Math.round(cssW * currentDpr));
+          const vpH = Math.max(1, Math.round(cssH * currentDpr));
+          if (studio.click_viewcube(px, py, vpW, vpH, currentDpr)) {
+            scheduleRender();
+          }
         }
       }
       dragMode = null;
-      if (canvas.hasPointerCapture(e.pointerId)) {
-        canvas.releasePointerCapture(e.pointerId);
+      setViewportCursor(studio.is_drawing_mode() ? "default" : "grab");
+      settleInteraction();
+      if (stage.hasPointerCapture(e.pointerId)) {
+        stage.releasePointerCapture(e.pointerId);
       }
     });
 
-    canvas.addEventListener("pointercancel", () => {
+    stage.addEventListener("pointercancel", () => {
       dragMode = null;
+      setViewportCursor(studio.is_drawing_mode() ? "default" : "grab");
+      settleInteraction();
     });
 
-    canvas.addEventListener(
+    stage.addEventListener("pointerleave", () => {
+      if (!dragMode && prevViewcubeHover) {
+        studio.hover_viewcube(-1, -1, targetPhysW, targetPhysH, currentDpr);
+        prevViewcubeHover = false;
+        scheduleRender();
+      }
+    });
+
+    stage.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
-        if (modeDrawBtn.classList.contains("active")) return;
+        if (studio.is_drawing_mode()) return;
+        beginInteraction();
         const factor = e.deltaY > 0 ? 1.09 : 0.92;
         studio.zoom(factor);
         scheduleRender();
@@ -1003,9 +1270,13 @@
 
     sampleSelect.addEventListener("change", () => {
       try {
+        activeFeaJobId++;
+        activeDrawingJobId++;
+        feaRanInWorker = false;
+        wantsDrawingMode = false;
         const raw = studio.load_sample(sampleSelect.value);
         syncSummary(JSON.parse(raw));
-        studio.fit_all(canvas.width / canvas.height);
+        studio.fit_all(targetPhysW / targetPhysH);
         scheduleRender();
         setStatus(DEFAULT_HINT);
       } catch (err) {
@@ -1014,9 +1285,12 @@
     });
 
     mode3dBtn.addEventListener("click", () => {
+      wantsDrawingMode = false;
+      activeDrawingJobId++;
       try {
         studio.set_drawing_mode(false);
         syncSummary(JSON.parse(studio.summary_json()));
+        setViewportCursor("grab");
         scheduleRender();
         setStatus(DEFAULT_HINT);
       } catch (err) {
@@ -1024,15 +1298,63 @@
       }
     });
 
-    modeDrawBtn.addEventListener("click", () => {
+    modeDrawBtn.addEventListener("click", async () => {
+      wantsDrawingMode = true;
+      const jobId = ++activeDrawingJobId;
+      const curSummary = JSON.parse(studio.summary_json());
+      const jobDocHash = curSummary.doc_hash;
+      const cacheKey = `${curSummary.sample_id || ""}::${jobDocHash}`;
+
+      const cachedSheet = drawingSheetCache.get(cacheKey);
+      if (cachedSheet) {
+        try {
+          syncSummary(JSON.parse(studio.apply_drawing_sheet_json(cachedSheet)));
+          setViewportCursor("default");
+          scheduleRender();
+          setStatus("ISO A3 Engineering Drawing (Third-Angle HLR Projection)");
+        } catch (err) {
+          wantsDrawingMode = false;
+          setStatus(String(err), true);
+        }
+        return;
+      }
+
+      setStatus("Projecting 4-View Drawing...");
       try {
-        setStatus("Projecting 4-view ISO A3 engineering drawing...");
-        studio.set_drawing_mode(true);
-        syncSummary(JSON.parse(studio.summary_json()));
+        const res = await callWorker("build_drawing", {
+          cst: studio.export_cst(),
+          sampleId: curSummary.sample_id,
+        });
+        drawingSheetCache.set(cacheKey, res.sheetJson);
+        if (!wantsDrawingMode || jobId !== activeDrawingJobId) return;
+        if (JSON.parse(studio.summary_json()).doc_hash !== jobDocHash) return;
+
+        syncSummary(JSON.parse(studio.apply_drawing_sheet_json(res.sheetJson)));
+        setViewportCursor("default");
         scheduleRender();
         setStatus("ISO A3 Engineering Drawing (Third-Angle HLR Projection)");
       } catch (err) {
-        setStatus(String(err), true);
+        if (!wantsDrawingMode || jobId !== activeDrawingJobId) return;
+        if (!workerAvailable) {
+          try {
+            if (JSON.parse(studio.summary_json()).doc_hash !== jobDocHash) return;
+            studio.set_drawing_mode(true);
+            const sheetJson = studio.export_drawing_sheet_json();
+            if (sheetJson && sheetJson !== "null") {
+              drawingSheetCache.set(cacheKey, sheetJson);
+            }
+            syncSummary(JSON.parse(studio.summary_json()));
+            setViewportCursor("default");
+            scheduleRender();
+            setStatus("ISO A3 Engineering Drawing (Third-Angle HLR Projection)");
+          } catch (fallbackErr) {
+            wantsDrawingMode = false;
+            setStatus(String(fallbackErr), true);
+          }
+          return;
+        }
+        wantsDrawingMode = false;
+        setStatus(err.message || String(err), true);
       }
     });
 
@@ -1046,26 +1368,26 @@
     });
 
     document.getElementById("btn-fit").addEventListener("click", () => {
-      studio.fit_all(canvas.width / canvas.height);
+      studio.fit_all(targetPhysW / targetPhysH);
       scheduleRender();
     });
 
     document.getElementById("btn-iso").addEventListener("click", () => {
       try {
         studio.snap_view("isometric");
-        studio.fit_all(canvas.width / canvas.height);
+        studio.fit_all(targetPhysW / targetPhysH);
         scheduleRender();
       } catch (err) {
         setStatus(String(err), true);
       }
     });
 
-    themeBtn.addEventListener("click", () => {
-      currentTheme = currentTheme === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", currentTheme);
-      themeBtn.textContent = currentTheme === "dark" ? "Light Mode" : "Dark Mode";
+    themeToggleBtn.addEventListener("click", () => {
+      const nextTheme = currentTheme === "dark" ? "light" : "dark";
+      applyUiTheme(nextTheme);
+      writeSavedTheme(nextTheme);
       try {
-        studio.set_theme(currentTheme);
+        studio.set_theme(nextTheme);
         scheduleRender();
       } catch (err) {
         setStatus(String(err), true);
@@ -1074,7 +1396,12 @@
 
     undoBtn.addEventListener("click", () => {
       try {
-        syncSummary(JSON.parse(studio.undo()));
+        activeFeaJobId++;
+        activeDrawingJobId++;
+        feaRanInWorker = false;
+        const summary = JSON.parse(studio.undo());
+        wantsDrawingMode = Boolean(summary.drawing_mode);
+        syncSummary(summary);
         scheduleRender();
       } catch (err) {
         setStatus(String(err), true);
@@ -1083,7 +1410,12 @@
 
     redoBtn.addEventListener("click", () => {
       try {
-        syncSummary(JSON.parse(studio.redo()));
+        activeFeaJobId++;
+        activeDrawingJobId++;
+        feaRanInWorker = false;
+        const summary = JSON.parse(studio.redo());
+        wantsDrawingMode = Boolean(summary.drawing_mode);
+        syncSummary(summary);
         scheduleRender();
       } catch (err) {
         setStatus(String(err), true);
@@ -1107,8 +1439,10 @@
       if (!secEnabledEl.checked) {
         secEnabledEl.checked = true;
       }
+      beginInteraction();
       applySection();
     });
+    secOffsetEl.addEventListener("change", settleInteraction);
     for (const btn of secAxisBtns) {
       btn.addEventListener("click", () => {
         sectionAxis = btn.dataset.axis || "y";
@@ -1122,48 +1456,119 @@
       });
     }
 
-    runFeaBtn.addEventListener("click", () => {
+    runFeaBtn.addEventListener("click", async () => {
       const loadN = Number(feaLoadEl.value);
       if (!Number.isFinite(loadN) || Math.abs(loadN) <= 1e-6) {
         setStatus("Tip load must be a finite non-zero value in Newtons.", true);
         return;
       }
-      try {
-        if (modeDrawBtn.classList.contains("active")) {
-          studio.set_drawing_mode(false);
-        }
-        setStatus("Meshing solid and solving linear static FEA (CPU FP64)...");
-        const feaRaw = studio.run_fea(feaPlotMode, loadN);
-        const fea = JSON.parse(feaRaw);
+
+      if (studio.is_drawing_mode() || wantsDrawingMode) {
+        wantsDrawingMode = false;
+        activeDrawingJobId++;
+        studio.set_drawing_mode(false);
         syncSummary(JSON.parse(studio.summary_json()));
-        syncFeaReadouts(fea, feaPlotMode);
+        setViewportCursor("grab");
         scheduleRender();
-        setStatus(
-          `FEA converged: Min FOS ${fea.min_fos.toFixed(2)} · Peak VM ${fea.peak_vm_mpa.toFixed(1)} MPa · ${fea.elements} tets`
-        );
+      }
+
+      const jobId = ++activeFeaJobId;
+      const preSummary = JSON.parse(studio.summary_json());
+      const jobDocHash = preSummary.doc_hash;
+      const cst = studio.export_cst();
+      const sampleId = preSummary.sample_id;
+      setStatus("Solving FEA...");
+
+      try {
+        const res = await callWorker("run_fea", {
+          cst,
+          sampleId,
+          plotMode: feaPlotMode,
+          loadN,
+        });
+        if (jobId !== activeFeaJobId) return;
+        if (JSON.parse(studio.summary_json()).doc_hash !== jobDocHash) return;
+
+        feaRanInWorker = true;
+        const updatedSummary = JSON.parse(studio.apply_fea_snapshot_json(res.snapshotJson));
+        syncSummary(updatedSummary);
+        scheduleRender();
+        if (updatedSummary.fea) {
+          const f = updatedSummary.fea;
+          setStatus(
+            `FEA converged: Min FOS ${Number(f.min_fos).toFixed(2)} · Peak VM ${Number(f.peak_vm_mpa).toFixed(1)} MPa · ${f.elements} tets`
+          );
+        }
       } catch (err) {
-        setStatus(String(err), true);
+        if (jobId !== activeFeaJobId) return;
+        if (!workerAvailable) {
+          try {
+            if (JSON.parse(studio.summary_json()).doc_hash !== jobDocHash) return;
+            feaRanInWorker = false;
+            const feaRaw = studio.run_fea(feaPlotMode, loadN);
+            const fea = JSON.parse(feaRaw);
+            syncSummary(JSON.parse(studio.summary_json()));
+            syncFeaReadouts(fea, feaPlotMode);
+            scheduleRender();
+            setStatus(
+              `FEA converged: Min FOS ${fea.min_fos.toFixed(2)} · Peak VM ${fea.peak_vm_mpa.toFixed(1)} MPa · ${fea.elements} tets`
+            );
+          } catch (fallbackErr) {
+            setStatus(String(fallbackErr), true);
+          }
+          return;
+        }
+        setStatus(err.message || String(err), true);
       }
     });
 
     for (const btn of feaModeBtns) {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         feaPlotMode = btn.dataset.mode || "von_mises";
         for (const b of feaModeBtns) {
           b.classList.toggle("active", b === btn);
         }
-        if (hasFeaResult) {
+        if (!hasFeaResult) return;
+
+        if (feaRanInWorker && workerAvailable) {
+          const jobId = ++activeFeaJobId;
+          const curSummary = JSON.parse(studio.summary_json());
+          const jobDocHash = curSummary.doc_hash;
+          const loadN = Number(feaLoadEl.value) || 1000;
           try {
-            studio.set_fea_plot_mode(feaPlotMode);
+            const res = await callWorker("set_fea_plot_mode", {
+              cst: studio.export_cst(),
+              sampleId: curSummary.sample_id,
+              plotMode: feaPlotMode,
+              loadN,
+            });
+            if (jobId !== activeFeaJobId) return;
+            if (JSON.parse(studio.summary_json()).doc_hash !== jobDocHash) return;
+            const updatedSummary = JSON.parse(studio.apply_fea_snapshot_json(res.snapshotJson));
+            syncSummary(updatedSummary);
             scheduleRender();
+            return;
           } catch (err) {
-            setStatus(String(err), true);
+            if (jobId !== activeFeaJobId) return;
+            if (workerAvailable) {
+              setStatus(err.message || String(err), true);
+              return;
+            }
           }
+        }
+
+        try {
+          studio.set_fea_plot_mode(feaPlotMode);
+          scheduleRender();
+        } catch (err) {
+          setStatus(String(err), true);
         }
       });
     }
 
     clearFeaBtn.addEventListener("click", () => {
+      activeFeaJobId++;
+      feaRanInWorker = false;
       studio.clear_fea();
       syncSummary(JSON.parse(studio.summary_json()));
       scheduleRender();
@@ -1189,14 +1594,23 @@
       }
     });
 
-    // Startup: populate 5 curated samples and load the first model cleanly.
+    // Startup: initialize GPU/CPU backend, populate 5 curated samples, and render once cleanly.
     populateSamples();
     try {
+      updateViewportMetrics();
+      gpuCanvas.width = targetPhysW;
+      gpuCanvas.height = targetPhysH;
+      studio.set_dpi_scale(currentDpr);
+      activeBackend = await studio.init_gpu(gpuCanvas, targetPhysW, targetPhysH);
+
+      updateViewportMetrics();
       const initialId = sampleSelect.value || "mounting-bracket";
       const raw = studio.load_sample(initialId);
       syncSummary(JSON.parse(raw));
-      resizeCanvas();
+      studio.fit_all(targetPhysW / targetPhysH);
       renderFrameImmediate();
+      ro.observe(stage);
+      setTimeout(() => ensureWorker(), 0);
       setStatus(DEFAULT_HINT);
     } catch (err) {
       setStatus(String(err), true);

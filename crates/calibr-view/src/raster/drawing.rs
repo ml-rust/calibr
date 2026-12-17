@@ -4,9 +4,8 @@ use crate::scene::{
     DrawingBalloon, DrawingBomTable, DrawingDatumTag, DrawingDetailMarker, DrawingDim2d,
     DrawingGdtFrame, DrawingSectionMarker, DrawingSheetRender, DrawingViewRender,
 };
-use crate::theme::{ThemeMode, ThemePalette, srgb_to_linear};
 
-use super::framebuffer::{AaLineArgs, DepthTestMode, FrameBuffer, RenderConfig, RenderedFrame};
+use super::framebuffer::{AaLineArgs, DepthTestMode, FrameBuffer, RenderConfig};
 use super::overlays::{
     bitmap_text_width, draw_arrowhead, draw_bitmap_text, draw_chain_line, draw_overlay_circle,
     draw_overlay_polygon, fill_rect_px, stroke_rect_px,
@@ -32,21 +31,19 @@ fn sheet_aspect_ratio(size_label: &str) -> f32 {
     }
 }
 
-pub(super) fn render_drawing_sheet_frame(
+pub(super) fn render_drawing_sheet_frame_into(
     sheet: &DrawingSheetRender,
     config: &RenderConfig,
-) -> RenderedFrame {
-    let white_palette = ThemePalette::for_mode(ThemeMode::Light);
-    let mut fb = FrameBuffer::new(
+    fb: &mut FrameBuffer,
+    out: &mut Vec<u8>,
+) {
+    // Crisp pure white engineering paper (#FFFFFF), whose linear value is [1, 1, 1].
+    fb.reset_for(
         config.width,
         config.height,
-        config.supersample,
-        &white_palette,
+        u32::from(config.supersample.max(1)),
+        [1.0, 1.0, 1.0, 1.0],
     );
-    // Crisp pure white engineering paper (#FFFFFF).
-    let white_lin = srgb_to_linear([1.0, 1.0, 1.0]);
-    fb.color
-        .fill([white_lin[0], white_lin[1], white_lin[2], 1.0]);
 
     let w = config.width as f32;
     let h = config.height as f32;
@@ -77,13 +74,13 @@ pub(super) fn render_drawing_sheet_frame(
     let oy1 = (oy0 + sheet_h).min(h - bot_m).max(oy0 + 1.0);
 
     // Outer ISO sheet border + inner drawing frame.
-    stroke_rect_px(&mut fb, ox0, oy0, ox1, oy1, ink, 2.0 * ui_scale);
+    stroke_rect_px(fb, ox0, oy0, ox1, oy1, ink, 2.0 * ui_scale);
     let frame_gap = (8.0 * ui_scale).min(0.1 * (ox1 - ox0).min(oy1 - oy0));
     let ix0 = ox0 + frame_gap;
     let iy0 = oy0 + frame_gap;
     let ix1 = ox1 - frame_gap;
     let iy1 = oy1 - frame_gap;
-    stroke_rect_px(&mut fb, ix0, iy0, ix1, iy1, ink, 1.0 * ui_scale);
+    stroke_rect_px(fb, ix0, iy0, ix1, iy1, ink, 1.0 * ui_scale);
 
     // Zone ticks along top/bottom/sides.
     let tick_w = 0.9 * ui_scale;
@@ -167,7 +164,7 @@ pub(super) fn render_drawing_sheet_frame(
     // Draw each projected view.
     for view in &sheet.views {
         render_drawing_view(
-            &mut fb,
+            fb,
             view,
             ix0,
             iy0,
@@ -184,7 +181,7 @@ pub(super) fn render_drawing_sheet_frame(
 
     // Bottom-right ISO Title Block.
     let tb_h = draw_iso_title_block(
-        &mut fb,
+        fb,
         &sheet.title_block,
         ix1,
         iy1,
@@ -202,13 +199,13 @@ pub(super) fn render_drawing_sheet_frame(
             [ix0 + 8.0 * ui_scale, iy0 + 6.0 * ui_scale],
             subtle_col,
             1.1 * ui_scale,
-            &mut fb,
+            fb,
         );
     }
 
     if let Some(ref bom) = sheet.bom_table {
         draw_sheet_bom_table(
-            &mut fb,
+            fb,
             bom,
             ix1,
             iy0,
@@ -220,7 +217,7 @@ pub(super) fn render_drawing_sheet_frame(
         );
     }
 
-    fb.downsample(config.width, config.height)
+    fb.downsample_into(out);
 }
 
 #[allow(clippy::too_many_arguments)]

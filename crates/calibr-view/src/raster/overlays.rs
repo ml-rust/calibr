@@ -19,108 +19,300 @@ use crate::section::SectionPlane;
 use crate::theme::{ThemeMode, ThemePalette, srgb_to_linear};
 
 use super::framebuffer::{
-    AaLineArgs, DepthTestMode, EdgeDrawOpts, FrameBuffer, clamp_inclusive_pixel_bounds,
+    AaLineArgs, DepthTestMode, EdgeDrawOpts, FrameBuffer, LinearAaLineArgs, LinearEdgeDrawOpts,
+    clamp_inclusive_pixel_bounds,
 };
 use super::mesh::smoothstep_f32;
+
+struct GroundGridParams {
+    target_x: f64,
+    target_y: f64,
+    fade_radius_sq: f64,
+    inv_fade_radius: f64,
+    max_t_sq: f64,
+    minor_step: f64,
+    major_step: f64,
+    inv_minor_step: f64,
+    inv_major_step: f64,
+    cast_shadow: bool,
+    show_grid: bool,
+    key_dir: [f64; 3],
+    scene_bounds: Option<([f64; 3], [f64; 3])>,
+    minor_lin: [f32; 3],
+    major_lin: [f32; 3],
+    minor_alpha: f32,
+    major_alpha: f32,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn shade_ground_grid_pixel(
+    px: usize,
+    py: usize,
+    hit_x: f64,
+    hit_y: f64,
+    r_dist_sq: f64,
+    t: f64,
+    horizon_fade: f32,
+    params: &GroundGridParams,
+    fb: &mut FrameBuffer,
+) {
+    if params.cast_shadow {
+        let att = ground_plane_shadow_attenuation(
+            [hit_x, hit_y, 0.0],
+            0.0,
+            params.key_dir,
+            params.scene_bounds,
+        );
+        if att < 0.999 {
+            fb.blend_pixel(px, py, [0.0, 0.0, 0.0], (1.0 - att) * 0.55);
+        }
+    }
+    if !params.show_grid || horizon_fade <= 0.0 {
+        return;
+    }
+
+    let r_dist = r_dist_sq.sqrt();
+    let norm_d = ((r_dist * params.inv_fade_radius).clamp(0.0, 1.0)) as f32;
+    let exp_fade = (-2.8_f32 * norm_d * norm_d).exp() * (1.0 - smoothstep_f32(0.72, 1.0, norm_d));
+    let dist_fade = exp_fade * horizon_fade;
+    let line_tol = (t * 0.0022).max(params.minor_step * 0.012);
+
+    let dx_major = (hit_x * params.inv_major_step).fract().abs();
+    let dy_major = (hit_y * params.inv_major_step).fract().abs();
+    let d_major = dx_major
+        .min(1.0 - dx_major)
+        .min(dy_major.min(1.0 - dy_major))
+        * params.major_step;
+    let major_tol = line_tol * 1.4;
+
+    if d_major <= major_tol {
+        let cov = (1.0 - d_major / major_tol).clamp(0.0, 1.0) as f32;
+        fb.blend_pixel(
+            px,
+            py,
+            params.major_lin,
+            params.major_alpha * cov * dist_fade,
+        );
+        return;
+    }
+
+    let dx_minor = (hit_x * params.inv_minor_step).fract().abs();
+    let dy_minor = (hit_y * params.inv_minor_step).fract().abs();
+    let d_minor = dx_minor
+        .min(1.0 - dx_minor)
+        .min(dy_minor.min(1.0 - dy_minor))
+        * params.minor_step;
+    if d_minor <= line_tol {
+        let cov = (1.0 - d_minor / line_tol).clamp(0.0, 1.0) as f32;
+        fb.blend_pixel(
+            px,
+            py,
+            params.minor_lin,
+            params.minor_alpha * cov * dist_fade,
+        );
+    }
+}
 
 pub(super) fn rasterize_ground_grid(
     scene: &CadScene,
     palette: &ThemePalette,
-    vp: &[[f64; 4]; 4],
     aspect: f64,
     key_dir: [f64; 3],
     fb: &mut FrameBuffer,
 ) {
+    if fb.sw == 0 || fb.sh == 0 {
+        return;
+    }
+    let cast_shadow = scene.enable_ground_shadow || scene.shading == ShadingMode::RealisticPbr;
+    if !cast_shadow && !scene.show_grid {
+        return;
+    }
+
     let dist = norm3(sub3(scene.camera.target, scene.camera.eye)).max(1.0);
     let step_exp = (dist * 0.12).log10().floor();
     let minor_step = 10.0_f64.powf(step_exp).max(1.0);
     let major_step = minor_step * 5.0;
     let fade_radius = dist * 4.5;
-    let cast_shadow = scene.enable_ground_shadow || scene.shading == ShadingMode::RealisticPbr;
+    let max_t = fade_radius * 3.0;
     let scene_bounds = if cast_shadow {
         scene.bounding_box()
     } else {
         None
     };
 
-    let minor_lin = srgb_to_linear([
-        palette.grid_minor[0],
-        palette.grid_minor[1],
-        palette.grid_minor[2],
-    ]);
-    let major_lin = srgb_to_linear([
-        palette.grid_major[0],
-        palette.grid_major[1],
-        palette.grid_major[2],
-    ]);
+    let params = GroundGridParams {
+        target_x: scene.camera.target[0],
+        target_y: scene.camera.target[1],
+        fade_radius_sq: fade_radius * fade_radius,
+        inv_fade_radius: 1.0 / fade_radius,
+        max_t_sq: max_t * max_t,
+        minor_step,
+        major_step,
+        inv_minor_step: 1.0 / minor_step,
+        inv_major_step: 1.0 / major_step,
+        cast_shadow,
+        show_grid: scene.show_grid,
+        key_dir,
+        scene_bounds,
+        minor_lin: srgb_to_linear([
+            palette.grid_minor[0],
+            palette.grid_minor[1],
+            palette.grid_minor[2],
+        ]),
+        major_lin: srgb_to_linear([
+            palette.grid_major[0],
+            palette.grid_major[1],
+            palette.grid_major[2],
+        ]),
+        minor_alpha: palette.grid_minor[3],
+        major_alpha: palette.grid_major[3],
+    };
 
-    for py in 0..fb.sh {
-        let ndc_y = 1.0 - 2.0 * (((py as f64) + 0.5) / (fb.sh as f64));
-        for px in 0..fb.sw {
-            let ndc_x = 2.0 * (((px as f64) + 0.5) / (fb.sw as f64)) - 1.0;
-            let (ray_o, ray_d) = scene.camera.screen_ray(ndc_x, ndc_y, aspect);
-            if ray_d[2].abs() <= 1e-6 {
-                continue;
-            }
-            let t = -ray_o[2] / ray_d[2];
-            if t <= 0.0 || t > fade_radius * 3.0 {
-                continue;
-            }
-            let hit = add3(ray_o, scale3(ray_d, t));
-            let r_dist = (hit[0] - scene.camera.target[0]).hypot(hit[1] - scene.camera.target[1]);
-            if r_dist > fade_radius {
-                continue;
-            }
-            let clip = mul_mat4_vec4(vp, [hit[0], hit[1], 0.0, 1.0]);
-            if clip[3] <= 1e-6 {
-                continue;
-            }
-            let z_grid = (clip[2] / clip[3]) as f32;
-            let idx = py * fb.sw + px;
-            if !(0.0..=1.0).contains(&z_grid) || z_grid > fb.depth[idx] {
-                continue;
-            }
+    let aspect = if aspect.is_finite() && aspect > 1e-6 {
+        aspect
+    } else {
+        1.0
+    };
+    let (s, u, f) = scene.camera.basis();
+    let eye = scene.camera.eye;
+    let near = scene.camera.near.max(1e-6);
+    let far = scene.camera.far.max(near + 1e-3);
+    let inv_nf = 1.0 / (far - near);
+    let inv_sw = 1.0 / (fb.sw as f64);
+    let inv_sh = 1.0 / (fb.sh as f64);
+    let sw = fb.sw;
+    let sh = fb.sh;
 
-            if cast_shadow {
-                let att = ground_plane_shadow_attenuation(hit, 0.0, key_dir, scene_bounds);
-                if att < 0.999 {
-                    fb.blend_pixel(px, py, [0.0, 0.0, 0.0], (1.0 - att) * 0.55);
+    match scene.camera.projection {
+        ProjectionMode::Perspective => {
+            let eye_z = eye[2];
+            if eye_z == 0.0 {
+                return;
+            }
+            let tan_half = (0.5 * scene.camera.fov_y).tan().max(1e-6);
+            let x_scale = aspect * tan_half;
+            let dx_vec = scale3(s, 2.0 * inv_sw * x_scale);
+            let x_start_vec = scale3(s, (inv_sw - 1.0) * x_scale);
+            let far_inv_nf = far * inv_nf;
+            let near_over_eye_z = near / eye_z;
+            let last_x_f = (sw - 1) as f64;
+
+            for py in 0..sh {
+                let ndc_y = 1.0 - 2.0 * (((py as f64) + 0.5) * inv_sh);
+                let base_row = add3(add3(f, scale3(u, ndc_y * tan_half)), x_start_vec);
+                let z_left = base_row[2];
+                let z_right = base_row[2] + last_x_f * dx_vec[2];
+                if eye_z * z_left >= 0.0 && eye_z * z_right >= 0.0 {
+                    continue;
+                }
+
+                let row_start = py * sw;
+                let mut dir = base_row;
+                for px in 0..sw {
+                    let dir_z = dir[2];
+                    if eye_z * dir_z < 0.0 && (cast_shadow || dir_z.abs() > 0.0199) {
+                        let z_grid = (far_inv_nf * (1.0 + dir_z * near_over_eye_z)) as f32;
+                        let idx = row_start + px;
+                        if (0.0..=1.0).contains(&z_grid) && z_grid <= fb.depth[idx] {
+                            let t_raw = -eye_z / dir_z;
+                            if t_raw > 1e-6 {
+                                let ray_len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir_z * dir_z;
+                                if dir_z * dir_z > 1e-12 * ray_len_sq
+                                    && t_raw * t_raw * ray_len_sq <= params.max_t_sq
+                                {
+                                    let hit_x = eye[0] + dir[0] * t_raw;
+                                    let hit_y = eye[1] + dir[1] * t_raw;
+                                    let dx_t = hit_x - params.target_x;
+                                    let dy_t = hit_y - params.target_y;
+                                    let r_dist_sq = dx_t * dx_t + dy_t * dy_t;
+                                    if r_dist_sq <= params.fade_radius_sq {
+                                        let ray_len = ray_len_sq.sqrt();
+                                        let t = t_raw * ray_len;
+                                        let horizon_fade = smoothstep_f32(
+                                            0.02,
+                                            0.22,
+                                            (dir_z.abs() / ray_len) as f32,
+                                        );
+                                        shade_ground_grid_pixel(
+                                            px,
+                                            py,
+                                            hit_x,
+                                            hit_y,
+                                            r_dist_sq,
+                                            t,
+                                            horizon_fade,
+                                            &params,
+                                            fb,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dir[0] += dx_vec[0];
+                    dir[1] += dx_vec[1];
+                    dir[2] += dx_vec[2];
                 }
             }
-            if !scene.show_grid {
-                continue;
+        }
+        ProjectionMode::Orthographic => {
+            if f[2].abs() <= 1e-6 {
+                return;
             }
-
-            let norm_d = ((r_dist / fade_radius).clamp(0.0, 1.0)) as f32;
-            let exp_fade =
-                (-2.8_f32 * norm_d * norm_d).exp() * (1.0 - smoothstep_f32(0.72, 1.0, norm_d));
-            let ray_len = norm3(ray_d).max(1e-12);
-            let horizon_fade = smoothstep_f32(0.02, 0.22, (ray_d[2].abs() / ray_len) as f32);
-            let dist_fade = exp_fade * horizon_fade;
-            let line_tol = (t * 0.0022).max(minor_step * 0.012);
-
-            let dx_major = (hit[0] / major_step).fract().abs();
-            let dy_major = (hit[1] / major_step).fract().abs();
-            let d_major = dx_major
-                .min(1.0 - dx_major)
-                .min(dy_major.min(1.0 - dy_major))
-                * major_step;
-
-            if d_major <= line_tol * 1.4 {
-                let cov = (1.0 - d_major / (line_tol * 1.4)).clamp(0.0, 1.0) as f32;
-                fb.blend_pixel(px, py, major_lin, palette.grid_major[3] * cov * dist_fade);
-                continue;
+            let ray_len = norm3(f).max(1e-12);
+            let horizon_fade = smoothstep_f32(0.02, 0.22, (f[2].abs() / ray_len) as f32);
+            if !cast_shadow && horizon_fade <= 0.0 {
+                return;
             }
+            let inv_fz = -1.0 / f[2];
+            let hh = scene.camera.ortho_half_height.max(1e-6);
+            let hw = hh * aspect;
+            let dx_o = scale3(s, 2.0 * inv_sw * hw);
+            let x_start_o = scale3(s, (inv_sw - 1.0) * hw);
+            let last_x_f = (sw - 1) as f64;
 
-            let dx_minor = (hit[0] / minor_step).fract().abs();
-            let dy_minor = (hit[1] / minor_step).fract().abs();
-            let d_minor = dx_minor
-                .min(1.0 - dx_minor)
-                .min(dy_minor.min(1.0 - dy_minor))
-                * minor_step;
-            if d_minor <= line_tol {
-                let cov = (1.0 - d_minor / line_tol).clamp(0.0, 1.0) as f32;
-                fb.blend_pixel(px, py, minor_lin, palette.grid_minor[3] * cov * dist_fade);
+            for py in 0..sh {
+                let ndc_y = 1.0 - 2.0 * (((py as f64) + 0.5) * inv_sh);
+                let row_o = add3(add3(eye, scale3(u, ndc_y * hh)), x_start_o);
+                let t_left = row_o[2] * inv_fz;
+                let t_right = (row_o[2] + last_x_f * dx_o[2]) * inv_fz;
+                if (t_left <= 0.0 && t_right <= 0.0) || (t_left > max_t && t_right > max_t) {
+                    continue;
+                }
+
+                let row_start = py * sw;
+                let mut ray_o = row_o;
+                for px in 0..sw {
+                    let t = ray_o[2] * inv_fz;
+                    if t > 0.0 && t <= max_t {
+                        let z_grid = ((t - near) * inv_nf) as f32;
+                        let idx = row_start + px;
+                        if (0.0..=1.0).contains(&z_grid) && z_grid <= fb.depth[idx] {
+                            let hit_x = ray_o[0] + f[0] * t;
+                            let hit_y = ray_o[1] + f[1] * t;
+                            let dx_t = hit_x - params.target_x;
+                            let dy_t = hit_y - params.target_y;
+                            let r_dist_sq = dx_t * dx_t + dy_t * dy_t;
+                            if r_dist_sq <= params.fade_radius_sq {
+                                shade_ground_grid_pixel(
+                                    px,
+                                    py,
+                                    hit_x,
+                                    hit_y,
+                                    r_dist_sq,
+                                    t,
+                                    horizon_fade,
+                                    &params,
+                                    fb,
+                                );
+                            }
+                        }
+                    }
+                    ray_o[0] += dx_o[0];
+                    ray_o[1] += dx_o[1];
+                    ray_o[2] += dx_o[2];
+                }
             }
         }
     }
@@ -169,7 +361,8 @@ pub(super) fn draw_corner_triad_scaled(scene: &CadScene, dpi_scale: f32, fb: &mu
     ];
 
     type TriadAxis<'a> = (f64, f32, f32, f32, [f32; 4], &'a str);
-    let mut axes: Vec<TriadAxis<'_>> = Vec::with_capacity(3);
+    let mut axes: [TriadAxis<'_>; 3] = [(0.0, 0.0, 0.0, 0.0, [0.0; 4], ""); 3];
+    let mut axes_len = 0usize;
     for (axis, col, lbl, is_z) in raw_axes {
         let sx = dot3(axis, s) as f32;
         let sy = dot3(axis, u) as f32;
@@ -181,12 +374,13 @@ pub(super) fn draw_corner_triad_scaled(scene: &CadScene, dpi_scale: f32, fb: &mu
             continue;
         }
         let depth = dot3(axis, scale3(f, -1.0));
-        axes.push((depth, dx, dy, proj_len, col, lbl));
+        axes[axes_len] = (depth, dx, dy, proj_len, col, lbl);
+        axes_len += 1;
     }
-    axes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    axes[..axes_len].sort_by(|a, b| a.0.total_cmp(&b.0));
 
     draw_overlay_circle(origin, 2.2 * scale, center_col, 1.0 * scale, true, fb);
-    for (_, dx, dy, proj_len, col, lbl) in axes {
+    for &(_, dx, dy, proj_len, col, lbl) in &axes[..axes_len] {
         let tip = [origin[0] + dx, origin[1] + dy];
         fb.draw_aa_line(AaLineArgs {
             a: [origin[0] * ss, origin[1] * ss],
@@ -233,7 +427,7 @@ pub(super) fn draw_body_occluded_edges(
         ThemeMode::Dark => palette.rim,
         ThemeMode::Light => palette.crease,
     };
-    let hidden_col = [base_col[0], base_col[1], base_col[2], 0.45];
+    let hidden_lin = srgb_to_linear([base_col[0], base_col[1], base_col[2]]);
 
     for edge in body.display_edges() {
         let is_hov = scene.hover.body_id == Some(body.id) && scene.hover.edge_id == Some(edge.edge);
@@ -249,18 +443,20 @@ pub(super) fn draw_body_occluded_edges(
             ) else {
                 continue;
             };
-            if let Some(len_px) = draw_3d_clipped_edge(
+            if let Some(len_px) = draw_3d_clipped_edge_linear(
                 &a,
                 &b,
                 planes,
                 vp,
-                EdgeDrawOpts {
-                    color: hidden_col,
+                LinearEdgeDrawOpts {
+                    color_lin: hidden_lin,
+                    alpha: 0.45,
                     width: 1.0,
                     dashed: true,
                     dash_offset_px,
                     depth_bias: 2.2e-4,
                     depth_mode: DepthTestMode::OccludedOnly,
+                    rim: None,
                 },
                 fb,
             ) {
@@ -286,6 +482,34 @@ pub(super) fn draw_body_edges(
         }
     }
 
+    let select_lin = srgb_to_linear([palette.select[0], palette.select[1], palette.select[2]]);
+    let hover_lin = srgb_to_linear([palette.hover[0], palette.hover[1], palette.hover[2]]);
+    let rim_lin = srgb_to_linear([palette.rim[0], palette.rim[1], palette.rim[2]]);
+    let crease_col = if scene.theme == ThemeMode::Dark
+        && matches!(
+            scene.shading,
+            ShadingMode::HiddenLine | ShadingMode::Wireframe
+        ) {
+        palette.rim
+    } else {
+        palette.crease
+    };
+    let crease_lin = srgb_to_linear([crease_col[0], crease_col[1], crease_col[2]]);
+    let dark_shaded_rim = (scene.theme == ThemeMode::Dark
+        && scene.shading == ShadingMode::ShadedWithEdges)
+        .then_some((rim_lin, 0.45_f32, 2.1_f32));
+    let tan_alpha = if scene.shading == ShadingMode::Wireframe {
+        0.85
+    } else {
+        0.28
+    };
+    let tan_lin = srgb_to_linear([palette.tangent[0], palette.tangent[1], palette.tangent[2]]);
+    let free_lin = srgb_to_linear([
+        palette.free_boundary[0],
+        palette.free_boundary[1],
+        palette.free_boundary[2],
+    ]);
+
     for edge in body.display_edges() {
         let is_hov = scene.hover.body_id == Some(body.id) && scene.hover.edge_id == Some(edge.edge);
         let is_sel = edge_selected.contains(&edge.edge);
@@ -294,6 +518,52 @@ pub(super) fn draw_body_edges(
             continue;
         }
 
+        let opts = if is_sel {
+            LinearEdgeDrawOpts {
+                color_lin: select_lin,
+                alpha: palette.select[3],
+                width: 2.6,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 3e-4,
+                depth_mode,
+                rim: None,
+            }
+        } else if is_hov {
+            LinearEdgeDrawOpts {
+                color_lin: hover_lin,
+                alpha: palette.hover[3],
+                width: 2.4,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 3e-4,
+                depth_mode,
+                rim: None,
+            }
+        } else if edge.is_sharp {
+            LinearEdgeDrawOpts {
+                color_lin: crease_lin,
+                alpha: crease_col[3],
+                width: 1.35,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 2.2e-4,
+                depth_mode,
+                rim: dark_shaded_rim,
+            }
+        } else {
+            LinearEdgeDrawOpts {
+                color_lin: tan_lin,
+                alpha: tan_alpha,
+                width: 0.9,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 1.5e-4,
+                depth_mode,
+                rim: None,
+            }
+        };
+
         for pair in edge.vertex_indices.windows(2) {
             let (Some(&a), Some(&b)) = (
                 body.mesh.welded_positions.get(pair[0]),
@@ -301,126 +571,26 @@ pub(super) fn draw_body_edges(
             ) else {
                 continue;
             };
-            if is_sel {
-                let _ = draw_3d_clipped_edge(
-                    &a,
-                    &b,
-                    planes,
-                    vp,
-                    EdgeDrawOpts {
-                        color: palette.select,
-                        width: 2.6,
-                        dashed: false,
-                        dash_offset_px: 0.0,
-                        depth_bias: 3e-4,
-                        depth_mode,
-                    },
-                    fb,
-                );
-            } else if is_hov {
-                let _ = draw_3d_clipped_edge(
-                    &a,
-                    &b,
-                    planes,
-                    vp,
-                    EdgeDrawOpts {
-                        color: palette.hover,
-                        width: 2.4,
-                        dashed: false,
-                        dash_offset_px: 0.0,
-                        depth_bias: 3e-4,
-                        depth_mode,
-                    },
-                    fb,
-                );
-            } else if edge.is_sharp {
-                if scene.theme == ThemeMode::Dark && scene.shading == ShadingMode::ShadedWithEdges {
-                    let rim = [palette.rim[0], palette.rim[1], palette.rim[2], 0.45];
-                    let _ = draw_3d_clipped_edge(
-                        &a,
-                        &b,
-                        planes,
-                        vp,
-                        EdgeDrawOpts {
-                            color: rim,
-                            width: 2.1,
-                            dashed: false,
-                            dash_offset_px: 0.0,
-                            depth_bias: 1.6e-4,
-                            depth_mode,
-                        },
-                        fb,
-                    );
-                }
-                let crease_col = if scene.theme == ThemeMode::Dark
-                    && matches!(
-                        scene.shading,
-                        ShadingMode::HiddenLine | ShadingMode::Wireframe
-                    ) {
-                    palette.rim
-                } else {
-                    palette.crease
-                };
-                let _ = draw_3d_clipped_edge(
-                    &a,
-                    &b,
-                    planes,
-                    vp,
-                    EdgeDrawOpts {
-                        color: crease_col,
-                        width: 1.35,
-                        dashed: false,
-                        dash_offset_px: 0.0,
-                        depth_bias: 2.2e-4,
-                        depth_mode,
-                    },
-                    fb,
-                );
-            } else {
-                let tan_alpha = if scene.shading == ShadingMode::Wireframe {
-                    0.85
-                } else {
-                    0.28
-                };
-                let tan_col = [
-                    palette.tangent[0],
-                    palette.tangent[1],
-                    palette.tangent[2],
-                    tan_alpha,
-                ];
-                let _ = draw_3d_clipped_edge(
-                    &a,
-                    &b,
-                    planes,
-                    vp,
-                    EdgeDrawOpts {
-                        color: tan_col,
-                        width: 0.9,
-                        dashed: false,
-                        dash_offset_px: 0.0,
-                        depth_bias: 1.5e-4,
-                        depth_mode,
-                    },
-                    fb,
-                );
-            }
+            let _ = draw_3d_clipped_edge_linear(&a, &b, planes, vp, opts, fb);
         }
     }
 
     // Bright magenta free-boundary edges on open surfaces.
     for &(a, b) in &body.open_boundary_edges {
-        let _ = draw_3d_clipped_edge(
+        let _ = draw_3d_clipped_edge_linear(
             &a,
             &b,
             planes,
             vp,
-            EdgeDrawOpts {
-                color: palette.free_boundary,
+            LinearEdgeDrawOpts {
+                color_lin: free_lin,
+                alpha: palette.free_boundary[3],
                 width: 2.2,
                 dashed: false,
                 dash_offset_px: 0.0,
                 depth_bias: 3.2e-4,
                 depth_mode,
+                rim: None,
             },
             fb,
         );
@@ -433,6 +603,34 @@ pub(super) fn draw_3d_clipped_edge(
     planes: &[SectionPlane],
     vp: &[[f64; 4]; 4],
     opts: EdgeDrawOpts,
+    fb: &mut FrameBuffer,
+) -> Option<f32> {
+    let color_lin = srgb_to_linear([opts.color[0], opts.color[1], opts.color[2]]);
+    draw_3d_clipped_edge_linear(
+        a_in,
+        b_in,
+        planes,
+        vp,
+        LinearEdgeDrawOpts {
+            color_lin,
+            alpha: opts.color[3],
+            width: opts.width,
+            dashed: opts.dashed,
+            dash_offset_px: opts.dash_offset_px,
+            depth_bias: opts.depth_bias,
+            depth_mode: opts.depth_mode,
+            rim: None,
+        },
+        fb,
+    )
+}
+
+pub(super) fn draw_3d_clipped_edge_linear(
+    a_in: &[f64; 3],
+    b_in: &[f64; 3],
+    planes: &[SectionPlane],
+    vp: &[[f64; 4]; 4],
+    opts: LinearEdgeDrawOpts,
     fb: &mut FrameBuffer,
 ) -> Option<f32> {
     let mut a = *a_in;
@@ -487,17 +685,19 @@ pub(super) fn draw_3d_clipped_edge(
     let seg_len_px = (sx1 - sx0).hypot(sy1 - sy0) / fb.ss;
     let use_depth = !matches!(opts.depth_mode, DepthTestMode::None);
 
-    fb.draw_aa_line(AaLineArgs {
+    fb.draw_aa_line_linear(LinearAaLineArgs {
         a: [sx0, sy0],
         b: [sx1, sy1],
         za: use_depth.then_some((ca[2] / ca[3]) as f32),
         zb: use_depth.then_some((cb[2] / cb[3]) as f32),
-        color: opts.color,
+        color_lin: opts.color_lin,
+        alpha: opts.alpha,
         width: opts.width,
         dashed: opts.dashed,
         dash_offset_px: opts.dash_offset_px,
         depth_bias: opts.depth_bias,
         depth_mode: opts.depth_mode,
+        rim: opts.rim,
     });
     Some(seg_len_px)
 }
@@ -1021,14 +1221,16 @@ pub(super) fn draw_viewcube_scaled(scene: &CadScene, dpi_scale: f32, fb: &mut Fr
         ([3, 2, 1, 0], [0.0, 0.0, -1.0], "D"),
     ];
 
-    let mut visible_faces: Vec<(f64, [usize; 4], &str)> = faces
-        .into_iter()
-        .filter_map(|(idxs, normal, lbl)| {
-            let facing = dot3(normal, scale3(f, -1.0));
-            (facing > 0.02).then_some((facing, idxs, lbl))
-        })
-        .collect();
-    visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut visible_faces: [(f64, [usize; 4], &str); 6] = [(0.0, [0; 4], ""); 6];
+    let mut visible_len = 0usize;
+    for (idxs, normal, lbl) in faces {
+        let facing = dot3(normal, scale3(f, -1.0));
+        if facing > 0.02 {
+            visible_faces[visible_len] = (facing, idxs, lbl);
+            visible_len += 1;
+        }
+    }
+    visible_faces[..visible_len].sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let (base_fill, border_col, text_col) = crate::theme::viewcube_colors(scene.theme);
     let vc_x0 = logical_w - margin - size;
@@ -1036,7 +1238,7 @@ pub(super) fn draw_viewcube_scaled(scene: &CadScene, dpi_scale: f32, fb: &mut Fr
     let vc_y0 = margin;
     let vc_y1 = margin + size;
 
-    for (facing, idxs, lbl) in visible_faces {
+    for &(facing, idxs, lbl) in &visible_faces[..visible_len] {
         let quad = [
             [pts[idxs[0]][0], pts[idxs[0]][1]],
             [pts[idxs[1]][0], pts[idxs[1]][1]],

@@ -5,8 +5,8 @@ mod framebuffer;
 mod mesh;
 mod overlays;
 
-pub use framebuffer::{RenderConfig, RenderedFrame};
-pub use mesh::render_scene;
+pub use framebuffer::{CpuRasterScratch, RenderConfig, RenderedFrame};
+pub use mesh::{render_scene, render_scene_rgba8_into};
 pub use overlays::{ViewCubeHit, ViewCubeRegion, hit_test_viewcube, hit_test_viewcube_region};
 
 #[cfg(test)]

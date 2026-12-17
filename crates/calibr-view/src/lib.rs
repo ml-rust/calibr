@@ -57,8 +57,8 @@ pub use pbr::{
     smith_geometry_ggx,
 };
 pub use raster::{
-    RenderConfig, RenderedFrame, ViewCubeHit, ViewCubeRegion, hit_test_viewcube,
-    hit_test_viewcube_region, render_scene,
+    CpuRasterScratch, RenderConfig, RenderedFrame, ViewCubeHit, ViewCubeRegion, hit_test_viewcube,
+    hit_test_viewcube_region, render_scene, render_scene_rgba8_into,
 };
 pub use scene::{
     CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingBalloon, DrawingBomTable,

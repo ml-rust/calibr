@@ -1,14 +1,14 @@
 //! Scene triangle rasterization, PBR/FEA shading, and section cap rendering.
 
 use crate::camera::{
-    add3, dot3, mul_mat4_f64, mul_mat4_vec4, norm3, normalize_or, orthonormal_basis, scale3, sub3,
+    ProjectionMode, add3, cross3, dot3, mul_mat4_f64, mul_mat4_vec4, norm3, normalize_or,
+    orthonormal_basis, scale3, sub3,
 };
 use crate::error::ViewError;
 use crate::overlay::OverlayScene;
 use crate::pbr::{PbrBsdfParams, aces_tonemap, apply_screen_space_ao, eval_cook_torrance_pbr_ext};
 use crate::scene::{
-    CadScene, DiffHighlight, DiffTag, DisplayMaterial, FeaPlotMode, SceneBody, ShadingMode,
-    eval_fea_scalar_srgb,
+    CadScene, DiffHighlight, DiffTag, FeaPlotMode, SceneBody, ShadingMode, eval_fea_scalar_srgb,
 };
 use crate::section::{
     SectionPlane, clip_triangle_against_planes_with_scalars, collect_section_scalar_samples,
@@ -16,10 +16,10 @@ use crate::section::{
 };
 use crate::theme::{ThemeMode, ThemePalette, rgba_hex, srgb_to_linear};
 
-use super::drawing::render_drawing_sheet_frame;
+use super::drawing::render_drawing_sheet_frame_into;
 use super::framebuffer::{
-    DepthTestMode, EdgeDrawOpts, FrameBuffer, RenderConfig, RenderedFrame, ShadeContext,
-    clamp_inclusive_pixel_bounds,
+    ClipVert, CpuRasterScratch, DepthTestMode, EdgeDrawOpts, FrameBuffer, NearClippedTri,
+    RenderConfig, RenderedFrame, ShadeContext, clamp_inclusive_pixel_bounds,
 };
 use super::overlays::{
     draw_3d_clipped_edge, draw_body_edges, draw_body_occluded_edges, draw_corner_triad_scaled,
@@ -32,15 +32,49 @@ pub fn render_scene(
     overlay: Option<&OverlayScene>,
     config: &RenderConfig,
 ) -> Result<RenderedFrame, ViewError> {
+    let mut scratch = CpuRasterScratch::new();
+    let mut rgba = Vec::new();
+    render_scene_rgba8_into(scene, overlay, config, &mut scratch, &mut rgba)?;
+    Ok(RenderedFrame {
+        width: config.width,
+        height: config.height,
+        rgba,
+    })
+}
+
+/// Renders `scene` and optional 2D `overlay` into tightly packed RGBA8 bytes in `out`,
+/// reusing `scratch` and `out` buffer capacities across frames.
+pub fn render_scene_rgba8_into(
+    scene: &CadScene,
+    overlay: Option<&OverlayScene>,
+    config: &RenderConfig,
+    scratch: &mut CpuRasterScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), ViewError> {
     config.validate()?;
     scene.camera.validate()?;
 
-    let palette = ThemePalette::for_mode(scene.theme);
     if let Some(sheet) = &scene.drawing_sheet {
-        return Ok(render_drawing_sheet_frame(sheet, config));
+        render_drawing_sheet_frame_into(sheet, config, &mut scratch.fb, out);
+        return Ok(());
     }
-    let mut fb = FrameBuffer::new(config.width, config.height, config.supersample, &palette);
+
+    let palette = ThemePalette::for_mode(scene.theme);
+    let CpuRasterScratch {
+        fb,
+        active_planes,
+        all_cap_segments,
+        other_planes,
+        near_tris,
+        clip_poly,
+        clip_out,
+        tri_curv,
+        segs_2d,
+    } = scratch;
+
+    fb.reset_for_palette(config.width, config.height, config.supersample, &palette);
     let aspect = (config.width as f64) / (config.height as f64);
+    let (_, _, cam_forward) = scene.camera.basis();
     let vp = mul_mat4_f64(
         &scene.camera.proj_matrix_f64(aspect),
         &scene.camera.view_matrix_f64(),
@@ -56,7 +90,29 @@ pub fn render_scene(
         palette.hidden_line_fill[1],
         palette.hidden_line_fill[2],
     ]);
-    let active_planes = scene.section.active_planes();
+    let select_lin = srgb_to_linear([palette.select[0], palette.select[1], palette.select[2]]);
+    let hover_lin = srgb_to_linear([palette.hover[0], palette.hover[1], palette.hover[2]]);
+    let draft_core_lin = srgb_to_linear([0.14, 0.72, 0.36]);
+    let draft_cavity_lin = srgb_to_linear([0.18, 0.48, 0.88]);
+    let draft_marginal_lin = srgb_to_linear([0.95, 0.76, 0.12]);
+    let amb_base = match scene.theme {
+        ThemeMode::Dark => 0.24,
+        ThemeMode::Light => 0.32,
+    };
+
+    active_planes.clear();
+    for plane in &scene.section.planes {
+        if plane.enabled
+            && plane.origin.iter().all(|v| v.is_finite())
+            && plane.normal.iter().all(|v| v.is_finite())
+            && norm3(plane.normal) > 1e-12
+        {
+            active_planes.push(*plane);
+            if active_planes.len() == 6 {
+                break;
+            }
+        }
+    }
 
     // 1. Opaque and translucent solid shading passes.
     if scene.shading != ShadingMode::Wireframe {
@@ -73,22 +129,92 @@ pub fn render_scene(
                     if body.is_fastener && scene.section.exclude_fasteners {
                         &[]
                     } else {
-                        &active_planes
+                        active_planes.as_slice()
                     };
+                let albedo_lin = srgb_to_linear(body.material.base_rgb);
+                let rough = body.material.roughness.clamp(0.08, 0.96);
+                let metal = body.material.metallic.clamp(0.0, 1.0);
+                let diffuse_tint_lin = [
+                    albedo_lin[0] * (1.0 - 0.55 * metal),
+                    albedo_lin[1] * (1.0 - 0.55 * metal),
+                    albedo_lin[2] * (1.0 - 0.55 * metal),
+                ];
+                let f0_matte = [
+                    0.04 * (1.0 - metal) + albedo_lin[0] * metal,
+                    0.04 * (1.0 - metal) + albedo_lin[1] * metal,
+                    0.04 * (1.0 - metal) + albedo_lin[2] * metal,
+                ];
+                let diff_tint_lin = match body.diff_tag {
+                    DiffTag::Unchanged => None,
+                    DiffTag::Added => Some(srgb_to_linear([
+                        palette.diff_added[0],
+                        palette.diff_added[1],
+                        palette.diff_added[2],
+                    ])),
+                    DiffTag::Removed => Some(srgb_to_linear([
+                        palette.diff_removed[0],
+                        palette.diff_removed[1],
+                        palette.diff_removed[2],
+                    ])),
+                    DiffTag::Modified => Some(srgb_to_linear([
+                        palette.diff_modified[0],
+                        palette.diff_modified[1],
+                        palette.diff_modified[2],
+                    ])),
+                };
+                let diff_highlight_lin = match body.diff_highlight {
+                    DiffHighlight::None => None,
+                    DiffHighlight::Added => Some(srgb_to_linear([0.18_f32, 0.82, 0.45])),
+                    DiffHighlight::Removed => Some(srgb_to_linear([0.92_f32, 0.25, 0.25])),
+                };
+
                 let ctx = ShadeContext {
                     scene,
-                    palette: &palette,
                     body,
                     vp,
                     eye: scene.camera.eye,
+                    cam_forward,
                     key_dir,
                     fill_dir,
                     rim_dir,
                     pull_dir,
                     zebra_axis,
                     hidden_line_lin,
+                    select_lin,
+                    hover_lin,
+                    albedo_lin,
+                    diffuse_tint_lin,
+                    f0_matte,
+                    amb_base,
+                    spec_pow_broad: ((1.0 - rough) * 48.0 + 4.0).max(2.0),
+                    spec_pow_tight: ((1.0 - rough) * 140.0 + 14.0).max(6.0),
+                    spec_weight_broad: 0.28 * (1.0 - 0.5 * rough),
+                    spec_weight_tight: 0.35 * (1.0 - rough),
+                    diff_tint_lin,
+                    diff_highlight_lin,
+                    draft_core_lin,
+                    draft_cavity_lin,
+                    draft_marginal_lin,
+                    pbr_params: PbrBsdfParams {
+                        metallic: body.material.metallic,
+                        roughness: body.material.roughness,
+                        ior: body.material.ior,
+                        transmission: body.material.transmission,
+                        clearcoat: body.material.clearcoat,
+                        clearcoat_roughness: body.material.clearcoat_roughness,
+                        anisotropy: body.material.anisotropy,
+                    },
                 };
-                rasterize_body_triangles(&ctx, body_planes, is_translucent, &mut fb);
+                rasterize_body_triangles(
+                    &ctx,
+                    body_planes,
+                    is_translucent,
+                    near_tris,
+                    clip_poly,
+                    clip_out,
+                    tri_curv,
+                    fb,
+                );
             }
         }
         if scene.enable_ssao || scene.shading == ShadingMode::RealisticPbr {
@@ -98,7 +224,7 @@ pub fn render_scene(
     }
 
     // 2. Solid hatched section caps + cut boundary outlines.
-    let mut all_cap_segments: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
+    all_cap_segments.clear();
     if !active_planes.is_empty() && scene.shading != ShadingMode::Wireframe {
         for body in scene.bodies.values() {
             if !body.visible || (body.is_fastener && scene.section.exclude_fasteners) {
@@ -115,12 +241,13 @@ pub fn render_scene(
                         body,
                         &palette,
                         plane,
-                        &active_planes,
+                        active_planes,
                         p_idx,
                         &segs,
+                        segs_2d,
                         &vp,
                         aspect,
-                        &mut fb,
+                        fb,
                     );
                 }
                 for (a, b) in segs {
@@ -132,7 +259,7 @@ pub fn render_scene(
 
     // 3. Depth-tested infinite metric reference grid + optional ground-plane shadow.
     if scene.show_grid || scene.enable_ground_shadow || scene.shading == ShadingMode::RealisticPbr {
-        rasterize_ground_grid(scene, &palette, &vp, aspect, key_dir, &mut fb);
+        rasterize_ground_grid(scene, &palette, aspect, key_dir, fb);
     }
 
     // 4. Crisp anti-aliased depth-biased B-Rep edges, hidden-line occluded dashes, free
@@ -151,9 +278,9 @@ pub fn render_scene(
                 if body.is_fastener && scene.section.exclude_fasteners {
                     &[]
                 } else {
-                    &active_planes
+                    active_planes.as_slice()
                 };
-            draw_body_occluded_edges(scene, &palette, body, body_planes, &vp, &mut fb);
+            draw_body_occluded_edges(scene, &palette, body, body_planes, &vp, fb);
         }
     }
     for body in scene.bodies.values() {
@@ -163,18 +290,17 @@ pub fn render_scene(
         let body_planes: &[SectionPlane] = if body.is_fastener && scene.section.exclude_fasteners {
             &[]
         } else {
-            &active_planes
+            active_planes.as_slice()
         };
-        draw_body_edges(scene, &palette, body, body_planes, &vp, depth_mode, &mut fb);
+        draw_body_edges(scene, &palette, body, body_planes, &vp, depth_mode, fb);
     }
     let cap_outline_col = if scene.section.show_caps {
         rgba_hex(0x111827, 255)
     } else {
         palette.cut
     };
-    let mut other_planes = Vec::with_capacity(active_planes.len());
     let mut cached_p_idx = usize::MAX;
-    for (p_idx, a, b) in all_cap_segments {
+    for &(p_idx, a, b) in all_cap_segments.iter() {
         if p_idx != cached_p_idx {
             other_planes.clear();
             for (idx, &pl) in active_planes.iter().enumerate() {
@@ -187,7 +313,7 @@ pub fn render_scene(
         let _ = draw_3d_clipped_edge(
             &a,
             &b,
-            &other_planes,
+            other_planes,
             &vp,
             EdgeDrawOpts {
                 color: cap_outline_col,
@@ -197,20 +323,23 @@ pub fn render_scene(
                 depth_bias: 2.5e-4,
                 depth_mode,
             },
-            &mut fb,
+            fb,
         );
     }
 
     if !scene.overlay_meshes.is_empty() {
         rasterize_overlay_meshes(
             scene,
-            &active_planes,
+            active_planes,
             &vp,
             scene.camera.eye,
             key_dir,
             fill_dir,
             rim_dir,
-            &mut fb,
+            near_tris,
+            clip_poly,
+            clip_out,
+            fb,
         );
     }
 
@@ -228,7 +357,7 @@ pub fn render_scene(
                 depth_bias: 1.8e-4,
                 depth_mode,
             },
-            &mut fb,
+            fb,
         );
     }
 
@@ -236,16 +365,16 @@ pub fn render_scene(
 
     // 5. Retained 2D overlay primitives.
     if let Some(ov) = overlay {
-        draw_overlay_scene(ov, scene.theme, dpi_scale, &mut fb);
+        draw_overlay_scene(ov, scene.theme, dpi_scale, fb);
     }
 
     // 6. Screen-space corner orientation triad (bottom-left), 76x76 ViewCube (top-right),
     //    and optional FEA scalar colorbar legend.
     if scene.show_triad {
-        draw_corner_triad_scaled(scene, dpi_scale, &mut fb);
+        draw_corner_triad_scaled(scene, dpi_scale, fb);
     }
     if scene.show_viewcube {
-        draw_viewcube_scaled(scene, dpi_scale, &mut fb);
+        draw_viewcube_scaled(scene, dpi_scale, fb);
     }
     if let Some(legend) = &scene.scalar_legend {
         draw_scalar_colorbar(
@@ -254,11 +383,12 @@ pub fn render_scene(
             scene.theme,
             scene.show_viewcube,
             dpi_scale,
-            &mut fb,
+            fb,
         );
     }
 
-    Ok(fb.downsample(config.width, config.height))
+    fb.downsample_into(out);
+    Ok(())
 }
 
 #[inline]
@@ -280,7 +410,7 @@ fn body_is_translucent(scene: &CadScene, body: &SceneBody) -> bool {
         || is_selected_xray
 }
 
-fn compute_vertex_curvature_proxy(body: &SceneBody) -> Vec<f32> {
+fn compute_vertex_curvature_proxy_into(body: &SceneBody, tri_curv: &mut Vec<f32>) {
     let n_verts = body.mesh.welded_positions.len();
     let mut normal_sum = vec![[0.0_f64; 3]; n_verts];
     let mut counts = vec![0usize; n_verts];
@@ -304,7 +434,8 @@ fn compute_vertex_curvature_proxy(body: &SceneBody) -> Vec<f32> {
         }
     }
 
-    let mut tri_curv = vec![0.0_f32; body.mesh.welded_triangles.len()];
+    tri_curv.clear();
+    tri_curv.resize(body.mesh.welded_triangles.len(), 0.0_f32);
     for (tri_idx, &[ia, ib, ic]) in body.mesh.welded_triangles.iter().enumerate() {
         let (Some(&ns), Some(&pa), Some(&pb), Some(&pc), Some(&na), Some(&nb), Some(&nc)) = (
             body.mesh.face_normals.get(tri_idx),
@@ -322,25 +453,32 @@ fn compute_vertex_curvature_proxy(body: &SceneBody) -> Vec<f32> {
         let d_avg = norm3(sub3(nb, na)) + norm3(sub3(nc, nb)) + norm3(sub3(na, nc));
         tri_curv[tri_idx] = ((d_n.max(0.5 * d_avg) * 3.0) / perim) as f32;
     }
-    tri_curv
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_body_triangles(
     ctx: &ShadeContext<'_>,
     planes: &[SectionPlane],
     translucent: bool,
+    near_tris: &mut Vec<NearClippedTri>,
+    clip_poly: &mut Vec<ClipVert>,
+    clip_out: &mut Vec<ClipVert>,
+    tri_curv: &mut Vec<f32>,
     fb: &mut FrameBuffer,
 ) {
-    let tri_curv = if ctx.scene.shading == ShadingMode::Curvature {
-        compute_vertex_curvature_proxy(ctx.body)
+    if ctx.scene.shading == ShadingMode::Curvature {
+        compute_vertex_curvature_proxy_into(ctx.body, tri_curv);
     } else {
-        Vec::new()
-    };
+        tri_curv.clear();
+    }
 
-    let mut near_tris = Vec::with_capacity(4);
-    let mut clip_poly = Vec::with_capacity(8);
-    let mut clip_out = Vec::with_capacity(8);
     let scalars = ctx.body.vertex_scalars.as_deref();
+    let cull_backfaces = !translucent
+        && !ctx.body.is_open_surface
+        && planes.is_empty()
+        && !(ctx.scene.fea_post.iso_clip_enabled && scalars.is_some());
+    let is_perspective = ctx.scene.camera.projection == ProjectionMode::Perspective;
+
     for (tri_idx, &[ia, ib, ic]) in ctx.body.mesh.welded_triangles.iter().enumerate() {
         let (Some(&pa), Some(&pb), Some(&pc), Some(&nrm), Some(&face_id)) = (
             ctx.body.mesh.welded_positions.get(ia),
@@ -369,52 +507,34 @@ fn rasterize_body_triangles(
         }
 
         if planes.is_empty() {
-            clip_tri_near_plane_into(
-                tri,
-                nrm,
-                tri_s,
-                &ctx.vp,
-                &mut clip_poly,
-                &mut clip_out,
-                &mut near_tris,
-            );
-            for clipped in &near_tris {
-                rasterize_screen_tri(ctx, face_id, curv, translucent, clipped, fb);
+            if cull_backfaces {
+                let geo_n = cross3(sub3(pb, pa), sub3(pc, pa));
+                let backfacing = if is_perspective {
+                    dot3(geo_n, sub3(ctx.eye, pa)) <= 0.0
+                } else {
+                    dot3(geo_n, ctx.cam_forward) >= 0.0
+                };
+                if backfacing {
+                    continue;
+                }
+            }
+            clip_tri_near_plane_into(tri, nrm, tri_s, &ctx.vp, clip_poly, clip_out, near_tris);
+            for clipped in near_tris.iter() {
+                rasterize_screen_tri(ctx, face_id, curv, translucent, cull_backfaces, clipped, fb);
             }
         } else {
             for (s_tri, s_nrm, s_scalars) in
                 clip_triangle_against_planes_with_scalars(tri, nrm, tri_s, planes)
             {
                 clip_tri_near_plane_into(
-                    s_tri,
-                    s_nrm,
-                    s_scalars,
-                    &ctx.vp,
-                    &mut clip_poly,
-                    &mut clip_out,
-                    &mut near_tris,
+                    s_tri, s_nrm, s_scalars, &ctx.vp, clip_poly, clip_out, near_tris,
                 );
-                for clipped in &near_tris {
-                    rasterize_screen_tri(ctx, face_id, curv, translucent, clipped, fb);
+                for clipped in near_tris.iter() {
+                    rasterize_screen_tri(ctx, face_id, curv, translucent, false, clipped, fb);
                 }
             }
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct ClipVert {
-    p: [f64; 3],
-    n: [f64; 3],
-    s: f32,
-    clip: [f64; 4],
-}
-
-struct NearClippedTri {
-    p: [[f64; 3]; 3],
-    n: [[f64; 3]; 3],
-    s: [f32; 3],
-    clip: [[f64; 4]; 3],
 }
 
 fn clip_tri_near_plane_into(
@@ -522,6 +642,7 @@ fn rasterize_screen_tri(
     face_id: cadr::brep::FaceId,
     curv: f32,
     translucent: bool,
+    cull_backfaces: bool,
     tri: &NearClippedTri,
     fb: &mut FrameBuffer,
 ) {
@@ -551,7 +672,11 @@ fn rasterize_screen_tri(
     ];
 
     let area = edge_fn_2d(scr[0], scr[1], scr[2]);
-    if area.abs() <= 1e-8 {
+    if cull_backfaces {
+        if area >= -1e-8 {
+            return;
+        }
+    } else if area.abs() <= 1e-8 {
         return;
     }
 
@@ -585,20 +710,8 @@ fn rasterize_screen_tri(
             .selection
             .selected_faces
             .contains(&(ctx.body.id, face_id));
-    let sel_lin = is_selected.then(|| {
-        srgb_to_linear([
-            ctx.palette.select[0],
-            ctx.palette.select[1],
-            ctx.palette.select[2],
-        ])
-    });
-    let hov_lin = (!is_selected && is_hovered).then(|| {
-        srgb_to_linear([
-            ctx.palette.hover[0],
-            ctx.palette.hover[1],
-            ctx.palette.hover[2],
-        ])
-    });
+    let sel_lin = is_selected.then_some(ctx.select_lin);
+    let hov_lin = (!is_selected && is_hovered).then_some(ctx.hover_lin);
 
     for py in min_y..=max_y {
         let fy = (py as f64) + 0.5;
@@ -670,8 +783,12 @@ fn rasterize_screen_tri(
 
             // Apply diff tag, ghost-diff highlight, and hover/select tints in linear space.
             if ctx.scene.shading != ShadingMode::HiddenLine {
-                lit = apply_diff_tint(lit, ctx.body.diff_tag, ctx.palette);
-                lit = apply_diff_highlight(lit, ctx.body.diff_highlight);
+                if let Some(tint) = ctx.diff_tint_lin {
+                    lit = mix_rgb(lit, tint, 0.48);
+                }
+                if let Some(hl) = ctx.diff_highlight_lin {
+                    lit = mix_rgb(lit, hl, 0.65);
+                }
                 if let Some(sel) = sel_lin {
                     lit = mix_rgb(lit, sel, 0.36);
                 } else if let Some(hov) = hov_lin {
@@ -702,7 +819,9 @@ fn rasterize_screen_tri(
                             let r0 = (eta - 1.0) / (eta + 1.0);
                             let f0_d = r0 * r0;
                             let ndv = dot3(n, view_dir).clamp(0.0, 1.0) as f32;
-                            let fresnel_v = f0_d + (1.0 - f0_d) * (1.0 - ndv).powi(5);
+                            let x = 1.0 - ndv;
+                            let x2 = x * x;
+                            let fresnel_v = f0_d + (1.0 - f0_d) * (x2 * x2 * x);
                             (1.0 - trans_eff * (1.0 - fresnel_v.max(0.14))).clamp(0.14, 1.0)
                         } else {
                             0.34
@@ -726,12 +845,11 @@ fn rasterize_overlay_meshes(
     key_dir: [f64; 3],
     fill_dir: [f64; 3],
     rim_dir: [f64; 3],
+    near_tris: &mut Vec<NearClippedTri>,
+    clip_poly: &mut Vec<ClipVert>,
+    clip_out: &mut Vec<ClipVert>,
     fb: &mut FrameBuffer,
 ) {
-    let mut near_tris = Vec::with_capacity(4);
-    let mut clip_poly = Vec::with_capacity(8);
-    let mut clip_out = Vec::with_capacity(8);
-
     for pass_translucent in [false, true] {
         for mesh in &scene.overlay_meshes {
             let alpha = mesh.color[3].clamp(0.0, 1.0);
@@ -766,12 +884,12 @@ fn rasterize_overlay_meshes(
                         nrm,
                         [0.0; 3],
                         vp,
-                        &mut clip_poly,
-                        &mut clip_out,
-                        &mut near_tris,
+                        clip_poly,
+                        clip_out,
+                        near_tris,
                     );
                     rasterize_clipped_overlay_tris(
-                        &near_tris,
+                        near_tris,
                         albedo,
                         alpha,
                         is_translucent,
@@ -789,16 +907,10 @@ fn rasterize_overlay_meshes(
                         planes,
                     ) {
                         clip_tri_near_plane_into(
-                            s_tri,
-                            s_nrm,
-                            [0.0; 3],
-                            vp,
-                            &mut clip_poly,
-                            &mut clip_out,
-                            &mut near_tris,
+                            s_tri, s_nrm, [0.0; 3], vp, clip_poly, clip_out, near_tris,
                         );
                         rasterize_clipped_overlay_tris(
-                            &near_tris,
+                            near_tris,
                             albedo,
                             alpha,
                             is_translucent,
@@ -927,9 +1039,7 @@ fn rasterize_clipped_overlay_tris(
 
 fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv: f32) -> [f32; 3] {
     match ctx.scene.shading {
-        ShadingMode::ShadedWithEdges | ShadingMode::Wireframe => {
-            shade_matte_pbr(ctx, &ctx.body.material, n, view_dir)
-        }
+        ShadingMode::ShadedWithEdges | ShadingMode::Wireframe => shade_matte_pbr(ctx, n, view_dir),
         ShadingMode::HiddenLine => {
             let base = ctx.hidden_line_lin;
             let ndotl = dot3(n, ctx.key_dir).max(0.0) as f32;
@@ -956,19 +1066,17 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
             let min_draft = ctx.scene.min_draft_deg.max(0.1);
             let sin_draft = dot3(n, ctx.pull_dir).clamp(-1.0, 1.0);
             let draft_deg = sin_draft.asin().to_degrees() as f32;
-            let srgb = if draft_deg >= min_draft {
-                [0.14, 0.72, 0.36]
+            let lin = if draft_deg >= min_draft {
+                ctx.draft_core_lin
             } else if draft_deg <= -min_draft {
-                [0.18, 0.48, 0.88]
+                ctx.draft_cavity_lin
             } else {
-                [0.95, 0.76, 0.12]
+                ctx.draft_marginal_lin
             };
             let shade = 0.65 + 0.35 * (dot3(n, ctx.key_dir).max(0.0) as f32);
-            let lin = srgb_to_linear(srgb);
             [lin[0] * shade, lin[1] * shade, lin[2] * shade]
         }
         ShadingMode::RealisticPbr => {
-            let albedo = srgb_to_linear(ctx.body.material.base_rgb);
             let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
             let v_f32 = [view_dir[0] as f32, view_dir[1] as f32, view_dir[2] as f32];
             let l_f32 = [
@@ -978,16 +1086,8 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
             ];
             let hemi_ao = (0.65 + 0.35 * (0.5 + 0.5 * n_f32[2])).clamp(0.0, 1.0);
             let hdr = eval_cook_torrance_pbr_ext(
-                albedo,
-                PbrBsdfParams {
-                    metallic: ctx.body.material.metallic,
-                    roughness: ctx.body.material.roughness,
-                    ior: ctx.body.material.ior,
-                    transmission: ctx.body.material.transmission,
-                    clearcoat: ctx.body.material.clearcoat,
-                    clearcoat_roughness: ctx.body.material.clearcoat_roughness,
-                    anisotropy: ctx.body.material.anisotropy,
-                },
+                ctx.albedo_lin,
+                ctx.pbr_params,
                 n_f32,
                 v_f32,
                 l_f32,
@@ -1000,40 +1100,19 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
     }
 }
 
-fn shade_matte_pbr(
-    ctx: &ShadeContext<'_>,
-    mat: &DisplayMaterial,
-    n: [f64; 3],
-    v: [f64; 3],
-) -> [f32; 3] {
-    let albedo = srgb_to_linear(mat.base_rgb);
-    let rough = mat.roughness.clamp(0.08, 0.96);
-    let metal = mat.metallic.clamp(0.0, 1.0);
+fn shade_matte_pbr(ctx: &ShadeContext<'_>, n: [f64; 3], v: [f64; 3]) -> [f32; 3] {
     let n_dot_v = dot3(n, v).max(1e-4) as f32;
 
     // Hemisphere ambient occlusion softly differentiates underside faces.
     let hemi = (0.5 + 0.5 * n[2]) as f32;
-    let amb_base = match ctx.scene.theme {
-        ThemeMode::Dark => 0.24,
-        ThemeMode::Light => 0.32,
-    };
     let ao = 0.55 + 0.45 * hemi;
-    let diffuse_tint = [
-        albedo[0] * (1.0 - 0.55 * metal),
-        albedo[1] * (1.0 - 0.55 * metal),
-        albedo[2] * (1.0 - 0.55 * metal),
-    ];
-
-    let f0 = [
-        0.04 * (1.0 - metal) + albedo[0] * metal,
-        0.04 * (1.0 - metal) + albedo[1] * metal,
-        0.04 * (1.0 - metal) + albedo[2] * metal,
-    ];
+    let diffuse_tint = ctx.diffuse_tint_lin;
+    let f0 = ctx.f0_matte;
 
     let mut total = [
-        diffuse_tint[0] * amb_base * ao,
-        diffuse_tint[1] * amb_base * ao,
-        diffuse_tint[2] * amb_base * ao,
+        diffuse_tint[0] * ctx.amb_base * ao,
+        diffuse_tint[1] * ctx.amb_base * ao,
+        diffuse_tint[2] * ctx.amb_base * ao,
     ];
 
     // Dual-lobe specular + Lambertian key, cool fill, and rim lighting.
@@ -1042,9 +1121,14 @@ fn shade_matte_pbr(
         (ctx.fill_dir, [0.34_f32, 0.40, 0.48]),
         (ctx.rim_dir, [0.26_f32, 0.29, 0.34]),
     ];
-    let spec_pow_broad = ((1.0 - rough) * 48.0 + 4.0).max(2.0);
-    let spec_pow_tight = ((1.0 - rough) * 140.0 + 14.0).max(6.0);
-    let fresnel = (1.0 - n_dot_v).powi(4);
+    let x = 1.0 - n_dot_v;
+    let x2 = x * x;
+    let fresnel = x2 * x2;
+    let f_term = [
+        f0[0] + (1.0 - f0[0]) * fresnel,
+        f0[1] + (1.0 - f0[1]) * fresnel,
+        f0[2] + (1.0 - f0[2]) * fresnel,
+    ];
 
     for (l_dir, l_col) in lights {
         let n_dot_l = dot3(n, l_dir).max(0.0) as f32;
@@ -1053,38 +1137,20 @@ fn shade_matte_pbr(
         }
         let h = normalize_or(add3(l_dir, v), n);
         let n_dot_h = dot3(n, h).max(0.0) as f32;
-        let lobe1 = n_dot_h.powf(spec_pow_broad) * (0.28 * (1.0 - 0.5 * rough));
-        let lobe2 = n_dot_h.powf(spec_pow_tight) * (0.35 * (1.0 - rough));
-        let spec_scalar = (lobe1 + lobe2) * n_dot_l;
+        let spec_scalar = if n_dot_h > 0.0 {
+            let lobe1 = n_dot_h.powf(ctx.spec_pow_broad) * ctx.spec_weight_broad;
+            let lobe2 = n_dot_h.powf(ctx.spec_pow_tight) * ctx.spec_weight_tight;
+            (lobe1 + lobe2) * n_dot_l
+        } else {
+            0.0
+        };
 
         for c in 0..3 {
-            let f_term = f0[c] + (1.0 - f0[c]) * fresnel;
-            total[c] += (diffuse_tint[c] * n_dot_l + f_term * spec_scalar) * l_col[c];
+            total[c] += (diffuse_tint[c] * n_dot_l + f_term[c] * spec_scalar) * l_col[c];
         }
     }
 
     total
-}
-
-fn apply_diff_tint(rgb: [f32; 3], tag: DiffTag, palette: &ThemePalette) -> [f32; 3] {
-    let tint_srgb = match tag {
-        DiffTag::Unchanged => return rgb,
-        DiffTag::Added => palette.diff_added,
-        DiffTag::Removed => palette.diff_removed,
-        DiffTag::Modified => palette.diff_modified,
-    };
-    let tint = srgb_to_linear([tint_srgb[0], tint_srgb[1], tint_srgb[2]]);
-    mix_rgb(rgb, tint, 0.48)
-}
-
-fn apply_diff_highlight(rgb: [f32; 3], highlight: DiffHighlight) -> [f32; 3] {
-    let tint_srgb = match highlight {
-        DiffHighlight::None => return rgb,
-        DiffHighlight::Added => [0.18_f32, 0.82, 0.45],
-        DiffHighlight::Removed => [0.92_f32, 0.25, 0.25],
-    };
-    let tint = srgb_to_linear(tint_srgb);
-    mix_rgb(rgb, tint, 0.65)
 }
 
 #[inline]
@@ -1129,6 +1195,7 @@ fn rasterize_section_cap(
     all_planes: &[SectionPlane],
     plane_idx: usize,
     segs: &[([f64; 3], [f64; 3])],
+    segs_2d: &mut Vec<([f64; 2], [f64; 2])>,
     vp: &[[f64; 4]; 4],
     aspect: f64,
     fb: &mut FrameBuffer,
@@ -1141,7 +1208,7 @@ fn rasterize_section_cap(
         [dot3(rel, u_ax), dot3(rel, v_ax)]
     };
 
-    let mut segs_2d = Vec::with_capacity(segs.len());
+    segs_2d.clear();
     let mut min_x = fb.sw;
     let mut max_x = 0usize;
     let mut min_y = fb.sh;
@@ -1233,7 +1300,7 @@ fn rasterize_section_cap(
             }
 
             let uv = project_uv(p_hit);
-            if !point_in_segments_even_odd(uv, &segs_2d) {
+            if !point_in_segments_even_odd(uv, segs_2d) {
                 continue;
             }
 

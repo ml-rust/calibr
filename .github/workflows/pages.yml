@@ -57,6 +57,9 @@ jobs:
         with:
           tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
 
+      - name: Install binaryen
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+
       - name: Build calibr-web WASM bundle
         run: bash scripts/ci/build_web_wasm.sh dist/calibr-web
 

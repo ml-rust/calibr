@@ -3,7 +3,7 @@
 #
 #   scripts/ci/build_web_wasm.sh [out_dir]
 #
-# Outputs index.html and pkg/ into out_dir (default: dist/calibr-web).
+# Outputs index.html, worker.js, and pkg/ into out_dir (default: dist/calibr-web).
 
 set -euo pipefail
 
@@ -29,7 +29,8 @@ else
     TARGET_DIR="$ROOT_DIR/target"
 fi
 
-cargo build -p calibr-web --target wasm32-unknown-unknown --release
+RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128" \
+    cargo build -p calibr-web --target wasm32-unknown-unknown --release
 
 WASM_PATH="$TARGET_DIR/wasm32-unknown-unknown/release/calibr_web.wasm"
 if [[ ! -f "$WASM_PATH" ]]; then
@@ -45,9 +46,18 @@ wasm-bindgen \
     "$WASM_PATH"
 
 cp crates/calibr-web/web/index.html "$OUT_DIR/index.html"
+cp crates/calibr-web/web/worker.js "$OUT_DIR/worker.js"
 
 if command -v wasm-opt >/dev/null 2>&1; then
-    wasm-opt -Oz -o "$PKG_DIR/calibr_web_bg.opt.wasm" "$PKG_DIR/calibr_web_bg.wasm"
+    wasm-opt -O3 --enable-simd \
+        --enable-bulk-memory \
+        --enable-nontrapping-float-to-int \
+        --enable-sign-ext \
+        --enable-mutable-globals \
+        --enable-reference-types \
+        --enable-multivalue \
+        -o "$PKG_DIR/calibr_web_bg.opt.wasm" \
+        "$PKG_DIR/calibr_web_bg.wasm"
     mv "$PKG_DIR/calibr_web_bg.opt.wasm" "$PKG_DIR/calibr_web_bg.wasm"
 fi
 

@@ -1538,4 +1538,33 @@ mod tests {
         assert!(!main_session.is_drawing_mode());
         Ok(())
     }
+
+    #[test]
+    fn all_curated_solid_samples_solve_fp64_fea_cleanly() -> Result<(), StudioCoreError> {
+        for sample_id in [
+            "mounting-bracket",
+            "sheet-metal-u-bracket",
+            "fea-l-bracket",
+            "parametric-coin-sorter",
+        ] {
+            let mut session = StudioCoreSession::new_bracket()?;
+            let _ = session.load_sample(sample_id)?;
+            let summary = session.run_fea("von_mises", 1000.0)?;
+            assert!(
+                summary.elements > 0 && summary.nodes > 0,
+                "sample {sample_id} produced empty mesh"
+            );
+            assert!(
+                summary.peak_vm_mpa.is_finite() && summary.peak_vm_mpa > 0.0,
+                "sample {sample_id} produced invalid peak VM: {}",
+                summary.peak_vm_mpa
+            );
+            assert!(
+                summary.min_fos.is_finite() && summary.min_fos > 0.0,
+                "sample {sample_id} produced invalid min FOS: {}",
+                summary.min_fos
+            );
+        }
+        Ok(())
+    }
 }

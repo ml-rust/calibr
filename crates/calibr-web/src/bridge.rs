@@ -1,28 +1,54 @@
 //! JSON and byte-buffer bridge wrapping [`StudioCoreSession`] for browser and `wasm32` hosts.
 
-use calibr_studio_core::{ShadingMode, StudioCoreSession, ThemeMode};
+use std::fmt;
+
+use calibr_studio_core::{FeaTransferSnapshot, ShadingMode, StudioCoreSession, ThemeMode};
+use calibr_view::DrawingSheetRender;
+#[cfg(target_arch = "wasm32")]
+use calibr_view::RenderConfig;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsValue;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
 /// Browser- and `wasm32`-ready studio session handle exposing JSON summaries,
-/// RGBA8 software frames, and STEP/IGES/STL byte exports.
+/// optional WebGPU/WebGL2 rendering, zero-copy RGBA8 software buffers, and STEP/IGES/STL exports.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-#[derive(Debug, Clone)]
 pub struct WebStudioHandle {
     session: StudioCoreSession,
+    rgba_buf: Vec<u8>,
+    #[cfg(target_arch = "wasm32")]
+    gpu: Option<crate::gpu::WebGpuViewport>,
+}
+
+impl fmt::Debug for WebStudioHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebStudioHandle")
+            .field("revision", &self.session.revision())
+            .field("backend", &self.backend_name())
+            .field("rgba_len", &self.rgba_buf.len())
+            .finish()
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl WebStudioHandle {
-    /// Creates a new browser studio handle initialized with the default parametric bracket.
+    /// Creates a new browser studio handle initialized with the default parametric bracket
+    /// in the Studio Light theme.
     ///
     /// # Errors
     ///
     /// Returns a formatted error string if default bracket construction fails.
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new() -> Result<Self, String> {
-        let session = StudioCoreSession::new_bracket().map_err(|e| e.to_string())?;
-        Ok(Self { session })
+        let mut session = StudioCoreSession::new_bracket().map_err(|e| e.to_string())?;
+        session.set_theme(ThemeMode::Light);
+        Ok(Self {
+            session,
+            rgba_buf: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            gpu: None,
+        })
     }
 
     /// Replaces the active document from a `.calibr` CST source string and returns the new summary JSON.
@@ -31,7 +57,11 @@ impl WebStudioHandle {
     ///
     /// Returns a formatted error string if parsing or evaluation fails.
     pub fn load_cst(&mut self, src: &str) -> Result<String, String> {
-        let session = StudioCoreSession::from_cst(src).map_err(|e| e.to_string())?;
+        let theme = self.session.theme();
+        let dpi_scale = self.session.dpi_scale();
+        let mut session = StudioCoreSession::from_cst(src).map_err(|e| e.to_string())?;
+        session.set_theme(theme);
+        session.set_dpi_scale(dpi_scale);
         self.session = session;
         Ok(self.summary_json())
     }
@@ -207,7 +237,32 @@ impl WebStudioHandle {
         Ok(())
     }
 
-    /// Updates the HiDPI HUD scale factor used when rendering RGBA8 frames.
+    /// Returns the active viewport color theme (`"light"` or `"dark"`).
+    #[must_use]
+    pub fn theme(&self) -> String {
+        match self.session.theme() {
+            ThemeMode::Light => "light".to_string(),
+            ThemeMode::Dark => "dark".to_string(),
+        }
+    }
+
+    /// Returns the active viewport rendering backend (`"WebGPU"`, `"WebGL2"`, or `"CPU"`).
+    #[must_use]
+    pub fn backend_name(&self) -> String {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(gpu) = self.gpu.as_ref() {
+            return gpu.backend_label().to_string();
+        }
+        "CPU".to_string()
+    }
+
+    /// Returns whether ISO A3 2D engineering drawing mode is currently active.
+    #[must_use]
+    pub fn is_drawing_mode(&self) -> bool {
+        self.session.is_drawing_mode()
+    }
+
+    /// Updates the HiDPI HUD scale factor used when rendering RGBA8 and GPU frames.
     pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
         self.session.set_dpi_scale(dpi_scale);
     }
@@ -232,6 +287,99 @@ impl WebStudioHandle {
         let mut out = Vec::new();
         self.session.render_rgba8_into(width, height, &mut out);
         out
+    }
+
+    /// Renders an RGBA8 software frame of size `width x height` into the persistent internal buffer
+    /// and returns its byte length for zero-copy WASM memory views via [`Self::rgba_ptr`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string when `width` or `height` is zero or exceeds addressable bounds.
+    pub fn render_rgba_in_place(&mut self, width: u32, height: u32) -> Result<usize, String> {
+        if width == 0 || height == 0 {
+            return Err("viewport width and height must be non-zero".to_string());
+        }
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                format!("viewport {width}x{height} RGBA buffer overflows addressable memory")
+            })?;
+        self.session
+            .render_rgba8_into(width, height, &mut self.rgba_buf);
+        if self.rgba_buf.len() != expected_bytes {
+            return Err(format!(
+                "unexpected RGBA buffer byte length {} (expected {expected_bytes})",
+                self.rgba_buf.len()
+            ));
+        }
+        Ok(self.rgba_buf.len())
+    }
+
+    /// Returns the starting byte pointer of the persistent RGBA8 buffer in linear memory.
+    #[must_use]
+    pub fn rgba_ptr(&self) -> usize {
+        self.rgba_buf.as_ptr() as usize
+    }
+
+    /// Returns the active byte length of the persistent RGBA8 buffer.
+    #[must_use]
+    pub fn rgba_len(&self) -> usize {
+        self.rgba_buf.len()
+    }
+
+    /// Serializes the active `.calibr` CST document source for Web Worker synchronization.
+    #[must_use]
+    pub fn export_cst(&self) -> String {
+        self.session.cst_source()
+    }
+
+    /// Exports active FEA vertex scalars, colorbar legend, and metrics as JSON (`"null"` if inactive).
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if JSON serialization fails.
+    pub fn export_fea_snapshot_json(&self) -> Result<String, String> {
+        serde_json::to_string(&self.session.export_fea_snapshot()).map_err(|e| e.to_string())
+    }
+
+    /// Applies a JSON-serialized FEA snapshot transferred from a Web Worker and returns updated summary JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if JSON decoding or target body matching fails.
+    pub fn apply_fea_snapshot_json(&mut self, json: &str) -> Result<String, String> {
+        let parsed: Option<FeaTransferSnapshot> =
+            serde_json::from_str(json).map_err(|e| e.to_string())?;
+        match parsed {
+            Some(snapshot) => self
+                .session
+                .apply_fea_snapshot(&snapshot)
+                .map_err(|e| e.to_string())?,
+            None => self.session.clear_fea(),
+        }
+        Ok(self.summary_json())
+    }
+
+    /// Exports the active projected ISO A3 2D drawing sheet as JSON (`"null"` if 3D mode is active).
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if JSON serialization fails.
+    pub fn export_drawing_sheet_json(&self) -> Result<String, String> {
+        serde_json::to_string(&self.session.export_drawing_sheet()).map_err(|e| e.to_string())
+    }
+
+    /// Installs or clears a pre-projected ISO A3 drawing sheet JSON transferred from a Web Worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if JSON decoding fails.
+    pub fn apply_drawing_sheet_json(&mut self, json: &str) -> Result<String, String> {
+        let sheet: Option<DrawingSheetRender> =
+            serde_json::from_str(json).map_err(|e| e.to_string())?;
+        self.session.apply_drawing_sheet(sheet);
+        Ok(self.summary_json())
     }
 
     /// Exports all evaluated B-Rep bodies as an ISO 10303-21 STEP AP242 string.
@@ -265,6 +413,61 @@ impl WebStudioHandle {
     #[must_use]
     pub fn summary_json(&self) -> String {
         self.session.summary_json().to_string()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl WebStudioHandle {
+    /// Probes WebGPU and falls back to WebGL2 on `canvas`, returning `"WebGPU"`, `"WebGL2"`, or `"CPU"`.
+    pub async fn init_gpu(
+        &mut self,
+        canvas: web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+    ) -> String {
+        match crate::gpu::WebGpuViewport::try_init(canvas, width, height).await {
+            Ok(viewport) => {
+                let label = viewport.backend_label().to_string();
+                self.gpu = Some(viewport);
+                label
+            }
+            Err(_) => {
+                self.gpu = None;
+                "CPU".to_string()
+            }
+        }
+    }
+
+    /// Renders the 3D scene directly onto the active GPU canvas when not in 2D drawing mode.
+    ///
+    /// Returns `Ok(true)` when rendered on GPU, or `Ok(false)` when caller should render via CPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string when GPU surface acquisition or rendering fails.
+    pub fn render_gpu_frame(&mut self, width: u32, height: u32) -> Result<bool, JsValue> {
+        if self.session.is_drawing_mode() {
+            return Ok(false);
+        }
+        let Some(gpu) = self.gpu.as_mut() else {
+            return Ok(false);
+        };
+        if width == 0 || height == 0 {
+            return Err(JsValue::from_str(
+                "viewport width and height must be non-zero",
+            ));
+        }
+        let dpr = self.session.dpi_scale();
+        let cfg = RenderConfig {
+            width,
+            height,
+            supersample: 1,
+            dpi_scale: dpr,
+        };
+        gpu.render_scene(self.session.scene(), &cfg, dpr)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(true)
     }
 }
 
@@ -424,6 +627,67 @@ mod tests {
         }
         assert!(draw_colors.len() > 8);
         handle.set_drawing_mode(false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn web_studio_handle_light_default_zero_copy_rgba_and_worker_snapshots() -> Result<(), String> {
+        let mut handle = WebStudioHandle::new()?;
+        assert_eq!(handle.theme(), "light");
+        assert_eq!(handle.backend_name(), "CPU");
+        assert!(!handle.is_drawing_mode());
+
+        handle.set_theme("dark")?;
+        assert_eq!(handle.theme(), "dark");
+        let summary: Value =
+            serde_json::from_str(&handle.summary_json()).map_err(|e| e.to_string())?;
+        assert_eq!(summary["theme"], "dark");
+
+        handle.set_theme("light")?;
+        assert_eq!(handle.theme(), "light");
+
+        // Zero-copy RGBA8 render in place reuses persistent allocation for equal/smaller frames.
+        assert!(handle.render_rgba_in_place(0, 100).is_err());
+        let len_a = handle.render_rgba_in_place(128, 96)?;
+        assert_eq!(len_a, 128 * 96 * 4);
+        assert_eq!(handle.rgba_len(), len_a);
+        let ptr_a = handle.rgba_ptr();
+        assert_ne!(ptr_a, 0);
+
+        handle.orbit(0.2, 0.1);
+        let len_b = handle.render_rgba_in_place(128, 96)?;
+        assert_eq!(len_b, len_a);
+        assert_eq!(handle.rgba_ptr(), ptr_a);
+        let expected = handle.render_rgba_frame(128, 96);
+        assert_eq!(handle.rgba_buf, expected);
+
+        // Worker FEA and drawing sheet JSON snapshot transfer roundtrips.
+        let _ = handle.load_sample("fea-l-bracket")?;
+        assert_eq!(handle.theme(), "light");
+        let _ = handle.run_fea("von_mises", 1000.0)?;
+        let fea_json = handle.export_fea_snapshot_json()?;
+        handle.set_drawing_mode(true)?;
+        assert!(handle.is_drawing_mode());
+        let sheet_json = handle.export_drawing_sheet_json()?;
+
+        let mut replica = WebStudioHandle::new()?;
+        let cst = handle.export_cst();
+        let _ = replica.load_cst(&cst)?;
+        assert_eq!(replica.theme(), "light");
+        let after_fea: Value = serde_json::from_str(&replica.apply_fea_snapshot_json(&fea_json)?)
+            .map_err(|e| e.to_string())?;
+        assert!(after_fea["fea"]["min_fos"].as_f64().is_some());
+
+        let after_draw: Value =
+            serde_json::from_str(&replica.apply_drawing_sheet_json(&sheet_json)?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(after_draw["drawing_mode"], true);
+        assert!(replica.is_drawing_mode());
+
+        let _ = replica.apply_fea_snapshot_json("null")?;
+        let after_clear: Value =
+            serde_json::from_str(&replica.summary_json()).map_err(|e| e.to_string())?;
+        assert!(after_clear["fea"].is_null());
         Ok(())
     }
 }

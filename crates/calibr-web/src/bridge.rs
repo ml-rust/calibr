@@ -228,8 +228,10 @@ impl WebStudioHandle {
 
     /// Renders a tightly packed RGBA8 software viewport frame of size `width x height`.
     #[must_use]
-    pub fn render_rgba_frame(&self, width: u32, height: u32) -> Vec<u8> {
-        self.session.render_rgba8(width, height)
+    pub fn render_rgba_frame(&mut self, width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.session.render_rgba8_into(width, height, &mut out);
+        out
     }
 
     /// Exports all evaluated B-Rep bodies as an ISO 10303-21 STEP AP242 string.

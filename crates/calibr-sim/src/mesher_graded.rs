@@ -1365,14 +1365,30 @@ pub(crate) fn generate_interior_points_graded(
     let dy = (bmax[1] - bmin[1]).max(1e-6);
     let dz = (bmax[2] - bmin[2]).max(1e-6);
 
-    // Uniform-sizing fast path mirrors the regular Cartesian seeding when no refinement sources exist.
-    if sizing.sources.is_empty() {
-        return generate_uniform_interior_grid(pts, surf_tris, bmin, [dx, dy, dz], sizing.h_global);
-    }
-
     let raw_tris: Vec<[usize; 3]> = surf_tris.iter().map(|&(tri, _)| tri).collect();
     let bvh = TriangleBvh::from_mesh(pts, &raw_tris);
 
+    // Uniform-sizing fast path mirrors the regular Cartesian seeding when no refinement sources exist.
+    let mut interior_pts = if sizing.sources.is_empty() {
+        generate_uniform_interior_grid(pts, surf_tris, &bvh, bmin, [dx, dy, dz], sizing.h_global)
+    } else {
+        generate_octree_interior_points(pts, surf_tris, &bvh, bmin, [dx, dy, dz], sizing)
+    };
+
+    seed_medial_interior_points(pts, surf_tris, &bvh, sizing, &mut interior_pts);
+    interior_pts
+}
+
+fn generate_octree_interior_points(
+    pts: &[[f64; 3]],
+    surf_tris: &[([usize; 3], FaceId)],
+    bvh: &TriangleBvh,
+    bmin: [f64; 3],
+    dims: [f64; 3],
+    sizing: &MeshSizingField,
+) -> Vec<[f64; 3]> {
+    let [dx, dy, dz] = dims;
+    let bmax = [bmin[0] + dx, bmin[1] + dy, bmin[2] + dz];
     let root_w = dx.max(dy).max(dz);
     let h_min = sizing.h_min();
     const MAX_OCTREE_DEPTH: u8 = 9;
@@ -1480,9 +1496,145 @@ pub(crate) fn generate_interior_points_graded(
     accepted
 }
 
+/// Seeds thickness-aware medial interior points by casting inward rays from strided surface
+/// triangles so thin slabs, flanges, webs, ribs, and counterbore ligaments receive well-spaced
+/// interior vertices even at coarse `target_edge_mm`.
+pub(crate) fn seed_medial_interior_points(
+    pts: &[[f64; 3]],
+    surf_tris: &[([usize; 3], FaceId)],
+    bvh: &TriangleBvh,
+    sizing: &MeshSizingField,
+    interior_pts: &mut Vec<[f64; 3]>,
+) {
+    const MAX_SEED_SAMPLES: usize = 4096;
+    const MAX_MEDIAL_PTS: usize = 16_384;
+
+    if surf_tris.is_empty() {
+        return;
+    }
+
+    let stride = (surf_tris.len() / MAX_SEED_SAMPLES).max(1);
+    let mut candidates: Vec<(f64, f64, [f64; 3])> = Vec::new();
+
+    for ti in (0..surf_tris.len()).step_by(stride) {
+        let (tri, _) = surf_tris[ti];
+        let p0 = pts[tri[0]];
+        let p1 = pts[tri[1]];
+        let p2 = pts[tri[2]];
+        let n_raw = cross3(sub3(p1, p0), sub3(p2, p0));
+        let n_len = norm3(n_raw);
+        if !n_len.is_finite() || n_len <= 1e-12 {
+            continue;
+        }
+        let face_normal = scale3(n_raw, n_len.recip());
+        let inward_dir = scale3(face_normal, -1.0);
+        let centroid = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        let target_edge = sizing.h(centroid);
+        let max_ray_t = 2.2 * target_edge;
+        let tri_scale = norm3(sub3(p1, p0))
+            .max(norm3(sub3(p2, p1)))
+            .max(norm3(sub3(p0, p2)));
+        let t_min = (1e-4 * tri_scale).max(1e-5);
+        if t_min >= max_ray_t {
+            continue;
+        }
+
+        let Some(hit) = bvh.ray_intersect(centroid, inward_dir, t_min, max_ray_t) else {
+            continue;
+        };
+        let local_thickness = hit.t;
+        if !local_thickness.is_finite() || local_thickness <= 1e-3 || local_thickness >= max_ray_t {
+            continue;
+        }
+
+        let cand = add3(centroid, scale3(inward_dir, 0.5 * local_thickness));
+        let min_clear = (0.22 * local_thickness).min(0.28 * target_edge);
+        let min_clear_sq = min_clear * min_clear;
+        let Some(closest) = bvh.point_distance_sq(cand) else {
+            continue;
+        };
+        if closest.distance_sq < min_clear_sq {
+            continue;
+        }
+        if winding_number(cand, pts, surf_tris) <= 0.5 {
+            continue;
+        }
+        candidates.push((local_thickness, target_edge, cand));
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Prioritize thinnest features first in deterministic spatial order.
+    candidates.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.2[2].total_cmp(&b.2[2]))
+            .then_with(|| a.2[1].total_cmp(&b.2[1]))
+            .then_with(|| a.2[0].total_cmp(&b.2[0]))
+    });
+
+    let h_min_cand = candidates
+        .iter()
+        .map(|c| c.0.min(c.1))
+        .fold(sizing.h_global, f64::min)
+        .max(1e-3);
+    let cell_size = (0.5 * sizing.h_global).max(h_min_cand);
+    let inv_cell = cell_size.recip();
+
+    let mut grid: BTreeMap<(i64, i64, i64), Vec<usize>> = BTreeMap::new();
+    for (idx, &p) in interior_pts.iter().enumerate() {
+        let gx = (p[0] * inv_cell).floor() as i64;
+        let gy = (p[1] * inv_cell).floor() as i64;
+        let gz = (p[2] * inv_cell).floor() as i64;
+        grid.entry((gx, gy, gz)).or_default().push(idx);
+    }
+
+    let mut added = 0usize;
+    for (local_thickness, target_edge, p) in candidates {
+        if added >= MAX_MEDIAL_PTS {
+            break;
+        }
+        let effective_h = local_thickness.min(target_edge);
+        let min_sep = 0.55 * effective_h;
+        let min_sep_sq = min_sep * min_sep;
+        let gx = (p[0] * inv_cell).floor() as i64;
+        let gy = (p[1] * inv_cell).floor() as i64;
+        let gz = (p[2] * inv_cell).floor() as i64;
+        let reach = ((min_sep * inv_cell).ceil() as i64).clamp(1, 2);
+
+        let mut collides = false;
+        'search: for iz in (gz - reach)..=(gz + reach) {
+            for iy in (gy - reach)..=(gy + reach) {
+                for ix in (gx - reach)..=(gx + reach) {
+                    if let Some(bucket) = grid.get(&(ix, iy, iz)) {
+                        for &other_idx in bucket {
+                            if norm_sq3(sub3(p, interior_pts[other_idx])) < min_sep_sq {
+                                collides = true;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !collides {
+            let idx = interior_pts.len();
+            interior_pts.push(p);
+            grid.entry((gx, gy, gz)).or_default().push(idx);
+            added += 1;
+        }
+    }
+}
+
 fn generate_uniform_interior_grid(
     pts: &[[f64; 3]],
     surf_tris: &[([usize; 3], FaceId)],
+    bvh: &TriangleBvh,
     bmin: [f64; 3],
     dims: [f64; 3],
     target_edge_mm: f64,
@@ -1509,8 +1661,6 @@ fn generate_uniform_interior_grid(
     }
 
     let min_clearance_sq = (0.32 * target_edge_mm) * (0.32 * target_edge_mm);
-    let raw_tris: Vec<[usize; 3]> = surf_tris.iter().map(|&(tri, _)| tri).collect();
-    let bvh = TriangleBvh::from_mesh(pts, &raw_tris);
 
     let eval_grid_point = |iz: usize, iy: usize, ix: usize| -> Option<[f64; 3]> {
         let z = bmin[2] + dz * (iz as f64) / (nz as f64);

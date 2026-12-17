@@ -149,10 +149,30 @@ impl TetMesh {
                 }
             };
 
+            let cm = [
+                scale3(c[0], quality::MM_TO_M),
+                scale3(c[1], quality::MM_TO_M),
+                scale3(c[2], quality::MM_TO_M),
+                scale3(c[3], quality::MM_TO_M),
+            ];
+            let linear_det_m = tet_det4(cm[0], cm[1], cm[2], cm[3]);
+            let vol_m3 = linear_det_m / 6.0;
+            let sj_m = tet_min_scaled_jacobian(cm);
+            let elem_min_det_j_m = match self.order {
+                ElementOrder::Tet4 => linear_det_m,
+                ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
+                    let mut pts10_m = [[0.0_f64; 3]; 10];
+                    for (slot, &ni) in pts10_m.iter_mut().zip(elem.iter()) {
+                        *slot = scale3(self.nodes[ni], quality::MM_TO_M);
+                    }
+                    tet10_min_gauss_det_j(&pts10_m)
+                }
+            };
+
             min_vol = min_vol.min(vol);
             max_vol = max_vol.max(vol);
             total_vol += vol;
-            min_sj = min_sj.min(sj);
+            min_sj = min_sj.min(sj).min(sj_m);
             min_det_j = min_det_j.min(elem_min_det_j);
 
             if !vol.is_finite()
@@ -161,8 +181,20 @@ impl TetMesh {
                 || sj <= 0.0
                 || !elem_min_det_j.is_finite()
                 || elem_min_det_j <= 0.0
+                || !vol_m3.is_finite()
+                || vol_m3 <= 0.0
+                || !sj_m.is_finite()
+                || sj_m <= 0.0
+                || !elem_min_det_j_m.is_finite()
+                || elem_min_det_j_m <= 0.0
             {
                 inverted += 1;
+                if !vol_m3.is_finite() || vol_m3 <= 0.0 {
+                    min_vol = min_vol.min(0.0);
+                }
+                if !elem_min_det_j_m.is_finite() || elem_min_det_j_m <= 0.0 {
+                    min_det_j = min_det_j.min(0.0);
+                }
             }
         }
 
@@ -760,6 +792,7 @@ pub(crate) fn generate_tet_mesh_from_solid_with_sizing(
     face_res?;
 
     del.eliminate_interior_slivers(trace)?;
+    del.optimize_mesh_quality(model, trace)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(t) = t_step.as_mut() {
         *t = std::time::Instant::now();
@@ -4059,6 +4092,9 @@ pub use graded::{
 #[path = "mesher_recovery.rs"]
 mod recovery;
 use recovery::*;
+
+#[path = "mesher_quality.rs"]
+mod quality;
 
 #[cfg(test)]
 #[path = "mesher_tests.rs"]

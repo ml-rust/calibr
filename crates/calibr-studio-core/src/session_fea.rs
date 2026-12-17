@@ -33,6 +33,21 @@ pub struct WebFeaSummary {
     pub material: String,
 }
 
+/// Serializable FEA contour and summary payload transferred between Web Worker and main-thread sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeaTransferSnapshot {
+    /// Target [`BodyId`] raw index receiving [`Self::vertex_scalars`].
+    pub body_id: u64,
+    /// Per-vertex contour scalars aligned to `body.mesh.welded_positions`.
+    pub vertex_scalars: Vec<f32>,
+    /// Active scalar colorbar legend metadata.
+    pub scalar_legend: ScalarColorbar,
+    /// Active FEA post-processing configuration.
+    pub fea_post: FeaPostConfig,
+    /// Summary metrics matching the active FEA solve.
+    pub summary: WebFeaSummary,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CachedFeaState {
     pub(crate) body_id: BodyId,

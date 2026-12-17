@@ -14,4 +14,4 @@ pub use error::StudioCoreError;
 pub use history::{CommandHistory, HistoryEntry};
 pub use samples::{CURATED_SAMPLES, SampleSummary, StudioSample, curated_samples, find_sample};
 pub use session::{SessionParameterSummary, SessionSummary, StudioCoreSession};
-pub use session_fea::WebFeaSummary;
+pub use session_fea::{FeaTransferSnapshot, WebFeaSummary};

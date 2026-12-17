@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use cadr::brep::{BrepModel, EdgeId, ShellId, SolidId, TessellationLod, Vertex, VertexId};
 use calibr_features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr_io::{IgesConfig, IoColorRgba, IoMesh, export_iges, export_stl_binary};
-use calibr_model::{CstDocument, CstItem, CstPatch, ParameterTable, PatchOp};
+use calibr_model::{BodyId, CstDocument, CstItem, CstPatch, ParameterTable, PatchOp};
 use calibr_step::{StepBody, StepBodyKind, StepExportConfig, StepPlacement, StepRgb, export_step};
 use calibr_view::{
-    CadScene, CpuRasterScratch, DisplayMaterial, OrbitCamera, ProjectionMode, RenderConfig,
-    SectionPlane, ShadingMode, StandardView, ThemeMode, hit_test_viewcube_region, render_scene,
-    render_scene_rgba8_into,
+    CadScene, CpuRasterScratch, DisplayMaterial, DrawingSheetRender, OrbitCamera, ProjectionMode,
+    RenderConfig, SectionPlane, ShadingMode, StandardView, ThemeMode, hit_test_viewcube_region,
+    render_scene, render_scene_rgba8_into,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,8 +20,8 @@ use crate::history::CommandHistory;
 use crate::samples::{SampleSummary, find_sample, list_samples as list_curated_samples};
 use crate::session_draw::build_iso_a3_drawing_sheet;
 use crate::session_fea::{
-    CachedFeaState, WebFeaSummary, apply_fea_plot_to_scene, clear_fea_scene, fea_plot_mode_name,
-    parse_fea_plot_mode, run_fea_study,
+    CachedFeaState, FeaTransferSnapshot, WebFeaSummary, apply_fea_plot_to_scene, clear_fea_scene,
+    fea_plot_mode_name, parse_fea_plot_mode, run_fea_study,
 };
 
 /// Default parametric mounting bracket `.calibr` CST document.
@@ -115,6 +115,7 @@ pub struct StudioCoreSession {
     section_offset_ratio: f64,
     drawing_mode: bool,
     last_fea: Option<CachedFeaState>,
+    synced_fea_summary: Option<WebFeaSummary>,
     raster_scratch: CpuRasterScratch,
 }
 
@@ -137,6 +138,7 @@ impl StudioCoreSession {
         let doc = CstDocument::parse(src)?;
         let eval = evaluate_doc(&doc)?;
         let mut scene = CadScene::new();
+        scene.theme = ThemeMode::Light;
         sync_scene_bodies(&mut scene, &eval)?;
         if scene.bounding_box().is_some() {
             let _ = scene.fit_all(4.0 / 3.0);
@@ -159,6 +161,7 @@ impl StudioCoreSession {
             section_offset_ratio: 0.0,
             drawing_mode: false,
             last_fea: None,
+            synced_fea_summary: None,
             raster_scratch: CpuRasterScratch::new(),
         })
     }
@@ -207,6 +210,7 @@ impl StudioCoreSession {
         self.section_offset_ratio = 0.0;
         self.drawing_mode = false;
         self.last_fea = None;
+        self.synced_fea_summary = None;
         self.revision = self.revision.saturating_add(1);
         Ok(self.summary())
     }
@@ -251,6 +255,24 @@ impl StudioCoreSession {
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Returns whether ISO A3 2D engineering drawing sheet mode is currently active.
+    #[must_use]
+    pub fn is_drawing_mode(&self) -> bool {
+        self.drawing_mode || self.scene.drawing_sheet.is_some()
+    }
+
+    /// Returns the current HiDPI UI/HUD scale factor.
+    #[must_use]
+    pub fn dpi_scale(&self) -> f32 {
+        self.dpi_scale
+    }
+
+    /// Serializes the active CST document to canonical `.calibr` text for Worker transfer.
+    #[must_use]
+    pub fn cst_source(&self) -> String {
+        self.history.doc().to_string()
     }
 
     /// Updates or inserts a named parameter expression, re-evaluates the part, and syncs the scene.
@@ -491,6 +513,7 @@ impl StudioCoreSession {
             load_n,
         )?;
         let summary = cached.summary.clone();
+        self.synced_fea_summary = Some(summary.clone());
         self.last_fea = Some(cached);
         Ok(summary)
     }
@@ -518,7 +541,95 @@ impl StudioCoreSession {
     /// Clears active FEA results, vertex scalars, and colorbar legend from the scene.
     pub fn clear_fea(&mut self) {
         self.last_fea = None;
+        self.synced_fea_summary = None;
         clear_fea_scene(&mut self.scene);
+    }
+
+    /// Exports active FEA vertex scalars, colorbar legend, and summary for Worker-to-main transfer.
+    #[must_use]
+    pub fn export_fea_snapshot(&self) -> Option<FeaTransferSnapshot> {
+        let summary = self
+            .last_fea
+            .as_ref()
+            .map(|c| &c.summary)
+            .or(self.synced_fea_summary.as_ref())?
+            .clone();
+        let scalar_legend = self.scene.scalar_legend.clone()?;
+        let preferred_bid = self.last_fea.as_ref().map(|c| c.body_id);
+        let (bid, scalars) = preferred_bid
+            .and_then(|id| {
+                self.scene
+                    .bodies
+                    .get(&id)
+                    .and_then(|b| b.vertex_scalars.as_ref().map(|s| (id, s)))
+            })
+            .or_else(|| {
+                self.scene
+                    .bodies
+                    .iter()
+                    .find_map(|(&id, b)| b.vertex_scalars.as_ref().map(|s| (id, s)))
+            })?;
+        Some(FeaTransferSnapshot {
+            body_id: bid.0,
+            vertex_scalars: scalars.clone(),
+            scalar_legend,
+            fea_post: self.scene.fea_post,
+            summary,
+        })
+    }
+
+    /// Applies an exported [`FeaTransferSnapshot`] directly to the live scene without re-solving.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudioCoreError::InvalidInput`] if the target body is missing or vertex count mismatches.
+    pub fn apply_fea_snapshot(
+        &mut self,
+        snapshot: &FeaTransferSnapshot,
+    ) -> Result<(), StudioCoreError> {
+        let target_id = BodyId(snapshot.body_id);
+        let Some(target_len) = self
+            .scene
+            .bodies
+            .get(&target_id)
+            .map(|b| b.mesh.welded_positions.len())
+        else {
+            return Err(StudioCoreError::InvalidInput(format!(
+                "FEA target body {} not found in scene",
+                snapshot.body_id
+            )));
+        };
+        if snapshot.vertex_scalars.len() != target_len {
+            return Err(StudioCoreError::InvalidInput(format!(
+                "FEA vertex scalar length {} does not match body {} vertex count {target_len}",
+                snapshot.vertex_scalars.len(),
+                snapshot.body_id
+            )));
+        }
+        self.last_fea = None;
+        for (&bid, body) in &mut self.scene.bodies {
+            if bid == target_id {
+                body.set_vertex_scalars(Some(snapshot.vertex_scalars.clone()));
+            } else {
+                body.set_vertex_scalars(None);
+            }
+        }
+        self.scene.fea_post = snapshot.fea_post;
+        self.scene.scalar_legend = Some(snapshot.scalar_legend.clone());
+        self.synced_fea_summary = Some(snapshot.summary.clone());
+        Ok(())
+    }
+
+    /// Returns the active projected ISO A3 drawing sheet when drawing mode is enabled.
+    #[must_use]
+    pub fn export_drawing_sheet(&self) -> Option<&DrawingSheetRender> {
+        self.scene.drawing_sheet.as_ref()
+    }
+
+    /// Installs or clears a pre-projected [`DrawingSheetRender`] transferred from a Web Worker.
+    pub fn apply_drawing_sheet(&mut self, sheet: Option<DrawingSheetRender>) {
+        self.drawing_mode = sheet.is_some();
+        self.scene.drawing_sheet = sheet;
     }
 
     /// Switches between 3D viewport mode (`false`) and projected ISO A3 2D engineering drawing
@@ -663,9 +774,14 @@ impl StudioCoreSession {
             ThemeMode::Dark => "dark",
             ThemeMode::Light => "light",
         };
-        let (fea, fea_plot_mode) = match self.last_fea {
-            Some(ref cached) => (
-                Some(cached.summary.clone()),
+        let active_fea = self
+            .last_fea
+            .as_ref()
+            .map(|cached| &cached.summary)
+            .or(self.synced_fea_summary.as_ref());
+        let (fea, fea_plot_mode) = match active_fea {
+            Some(summary) => (
+                Some(summary.clone()),
                 Some(fea_plot_mode_name(self.scene.fea_post.plot_mode).to_string()),
             ),
             None => (None, None),
@@ -1378,6 +1494,48 @@ mod tests {
         assert_eq!(buf, expected_b);
         assert_eq!(buf.capacity(), cap);
         assert_eq!(buf.as_ptr(), ptr);
+        Ok(())
+    }
+
+    #[test]
+    fn studio_core_defaults_to_light_theme_and_roundtrips_worker_snapshots()
+    -> Result<(), StudioCoreError> {
+        let mut worker = StudioCoreSession::new_bracket()?;
+        assert_eq!(worker.theme(), ThemeMode::Light);
+        assert!(!worker.is_drawing_mode());
+        let _ = worker.load_sample("fea-l-bracket")?;
+        assert_eq!(worker.theme(), ThemeMode::Light);
+
+        let fea_summary = worker.run_fea("von_mises", 900.0)?;
+        let fea_snap = worker
+            .export_fea_snapshot()
+            .ok_or(StudioCoreError::EmptyScene)?;
+        assert_eq!(fea_snap.summary, fea_summary);
+
+        worker.set_drawing_mode(true)?;
+        assert!(worker.is_drawing_mode());
+        let sheet = worker
+            .export_drawing_sheet()
+            .cloned()
+            .ok_or(StudioCoreError::EmptyScene)?;
+
+        let mut main_session = StudioCoreSession::from_cst(&worker.cst_source())?;
+        assert_eq!(main_session.theme(), ThemeMode::Light);
+        main_session.apply_fea_snapshot(&fea_snap)?;
+        assert_eq!(main_session.summary().fea, Some(fea_summary));
+        assert!(
+            main_session
+                .scene()
+                .bodies
+                .values()
+                .any(|b| b.vertex_scalars.is_some())
+        );
+
+        main_session.apply_drawing_sheet(Some(sheet));
+        assert!(main_session.is_drawing_mode());
+        assert!(main_session.scene().drawing_sheet.is_some());
+        main_session.apply_drawing_sheet(None);
+        assert!(!main_session.is_drawing_mode());
         Ok(())
     }
 }

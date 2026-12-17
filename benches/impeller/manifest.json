@@ -1,0 +1,227 @@
+{
+  "width": 1440,
+  "height": 900,
+  "count": 22,
+  "shots": [
+    {
+      "slug": "01-impeller-3d-pbr",
+      "source_shot_id": "01-impeller-3d-pbr",
+      "title": "Impeller Parametric B-Rep (PBR)",
+      "theme": "dark",
+      "path": "dark/01-impeller-3d-pbr.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1598057
+    },
+    {
+      "slug": "01-impeller-3d-pbr",
+      "source_shot_id": "01-impeller-3d-pbr",
+      "title": "Impeller Parametric B-Rep (PBR)",
+      "theme": "light",
+      "path": "light/01-impeller-3d-pbr.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1733341
+    },
+    {
+      "slug": "02-assembly-section-clearance",
+      "source_shot_id": "02-assembly-section-clearance",
+      "title": "Pump Assembly Cutaway & Clearances",
+      "theme": "dark",
+      "path": "dark/02-assembly-section-clearance.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 456112
+    },
+    {
+      "slug": "02-assembly-section-clearance",
+      "source_shot_id": "02-assembly-section-clearance",
+      "title": "Pump Assembly Cutaway & Clearances",
+      "theme": "light",
+      "path": "light/02-assembly-section-clearance.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 458798
+    },
+    {
+      "slug": "03-assembly-exploded",
+      "source_shot_id": "03-assembly-exploded",
+      "title": "Exploded Centrifugal Pump Assembly",
+      "theme": "dark",
+      "path": "dark/03-assembly-exploded.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 2000281
+    },
+    {
+      "slug": "03-assembly-exploded",
+      "source_shot_id": "03-assembly-exploded",
+      "title": "Exploded Centrifugal Pump Assembly",
+      "theme": "light",
+      "path": "light/03-assembly-exploded.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 2138470
+    },
+    {
+      "slug": "04-impeller-curvature-combs",
+      "source_shot_id": "04-impeller-curvature-combs",
+      "title": "Zebra Stripes & Blade Camber Curvature Combs",
+      "theme": "dark",
+      "path": "dark/04-impeller-curvature-combs.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 510210
+    },
+    {
+      "slug": "04-impeller-curvature-combs",
+      "source_shot_id": "04-impeller-curvature-combs",
+      "title": "Zebra Stripes & Blade Camber Curvature Combs",
+      "theme": "light",
+      "path": "light/04-impeller-curvature-combs.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 518046
+    },
+    {
+      "slug": "05-drawing-a3-sheet",
+      "source_shot_id": "05-drawing-a3-sheet",
+      "title": "Associative A3 Shop Drawing (Top / Section / Detail)",
+      "theme": "dark",
+      "path": "dark/05-drawing-a3-sheet.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 338856
+    },
+    {
+      "slug": "05-drawing-a3-sheet",
+      "source_shot_id": "05-drawing-a3-sheet",
+      "title": "Associative A3 Shop Drawing (Top / Section / Detail)",
+      "theme": "light",
+      "path": "light/05-drawing-a3-sheet.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 332315
+    },
+    {
+      "slug": "06-fea-impeller-stress-step1",
+      "source_shot_id": "06-fea-impeller-stress-step1",
+      "title": "Tet10 Static Von Mises Stress (Step 1 Baseline)",
+      "theme": "dark",
+      "path": "dark/06-fea-impeller-stress-step1.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1665957
+    },
+    {
+      "slug": "06-fea-impeller-stress-step1",
+      "source_shot_id": "06-fea-impeller-stress-step1",
+      "title": "Tet10 Static Von Mises Stress (Step 1 Baseline)",
+      "theme": "light",
+      "path": "light/06-fea-impeller-stress-step1.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1742188
+    },
+    {
+      "slug": "07-fea-impeller-stress-step3",
+      "source_shot_id": "07-fea-impeller-stress-step3",
+      "title": "Tet10 Stress Reduction Iteration (t=3.8, R2.5)",
+      "theme": "dark",
+      "path": "dark/07-fea-impeller-stress-step3.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1708631
+    },
+    {
+      "slug": "07-fea-impeller-stress-step3",
+      "source_shot_id": "07-fea-impeller-stress-step3",
+      "title": "Tet10 Stress Reduction Iteration (t=3.8, R2.5)",
+      "theme": "light",
+      "path": "light/07-fea-impeller-stress-step3.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1786036
+    },
+    {
+      "slug": "08-fea-modal-mode1",
+      "source_shot_id": "08-fea-modal-mode1",
+      "title": "Modal Vibration Mode 1 (Tet10 Lanczos)",
+      "theme": "dark",
+      "path": "dark/08-fea-modal-mode1.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1701728
+    },
+    {
+      "slug": "08-fea-modal-mode1",
+      "source_shot_id": "08-fea-modal-mode1",
+      "title": "Modal Vibration Mode 1 (Tet10 Lanczos)",
+      "theme": "light",
+      "path": "light/08-fea-modal-mode1.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1776504
+    },
+    {
+      "slug": "09-fea-bolted-flange-preload",
+      "source_shot_id": "09-fea-bolted-flange-preload",
+      "title": "Multi-Material Bolted Flange Preload + Contact",
+      "theme": "dark",
+      "path": "dark/09-fea-bolted-flange-preload.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 2023326
+    },
+    {
+      "slug": "09-fea-bolted-flange-preload",
+      "source_shot_id": "09-fea-bolted-flange-preload",
+      "title": "Multi-Material Bolted Flange Preload + Contact",
+      "theme": "light",
+      "path": "light/09-fea-bolted-flange-preload.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 2149335
+    },
+    {
+      "slug": "10-cam-toolpath-3plus2",
+      "source_shot_id": "10-cam-toolpath-3plus2",
+      "title": "3+2 Indexed CAM Toolpaths (Rough + Ball Finish)",
+      "theme": "dark",
+      "path": "dark/10-cam-toolpath-3plus2.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 2170907
+    },
+    {
+      "slug": "10-cam-toolpath-3plus2",
+      "source_shot_id": "10-cam-toolpath-3plus2",
+      "title": "3+2 Indexed CAM Toolpaths (Rough + Ball Finish)",
+      "theme": "light",
+      "path": "light/10-cam-toolpath-3plus2.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 2227568
+    },
+    {
+      "slug": "11-assoc-regen-diff",
+      "source_shot_id": "11-assoc-regen-diff",
+      "title": "Associative Parametric Diff (6->7 Blades, Ø24->Ø26)",
+      "theme": "dark",
+      "path": "dark/11-assoc-regen-diff.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 1984005
+    },
+    {
+      "slug": "11-assoc-regen-diff",
+      "source_shot_id": "11-assoc-regen-diff",
+      "title": "Associative Parametric Diff (6->7 Blades, Ø24->Ø26)",
+      "theme": "light",
+      "path": "light/11-assoc-regen-diff.png",
+      "viewport_area_ratio": 0.6403703703703704,
+      "top_bar_px": 74,
+      "bytes": 2033991
+    }
+  ]
+}

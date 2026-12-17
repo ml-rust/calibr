@@ -8,8 +8,9 @@ use calibr_io::{IgesConfig, IoColorRgba, IoMesh, export_iges, export_stl_binary}
 use calibr_model::{CstDocument, CstItem, CstPatch, ParameterTable, PatchOp};
 use calibr_step::{StepBody, StepBodyKind, StepExportConfig, StepPlacement, StepRgb, export_step};
 use calibr_view::{
-    CadScene, DisplayMaterial, OrbitCamera, ProjectionMode, RenderConfig, SectionPlane,
-    ShadingMode, StandardView, ThemeMode, hit_test_viewcube_region, render_scene,
+    CadScene, CpuRasterScratch, DisplayMaterial, OrbitCamera, ProjectionMode, RenderConfig,
+    SectionPlane, ShadingMode, StandardView, ThemeMode, hit_test_viewcube_region, render_scene,
+    render_scene_rgba8_into,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -114,6 +115,7 @@ pub struct StudioCoreSession {
     section_offset_ratio: f64,
     drawing_mode: bool,
     last_fea: Option<CachedFeaState>,
+    raster_scratch: CpuRasterScratch,
 }
 
 impl StudioCoreSession {
@@ -157,6 +159,7 @@ impl StudioCoreSession {
             section_offset_ratio: 0.0,
             drawing_mode: false,
             last_fea: None,
+            raster_scratch: CpuRasterScratch::new(),
         })
     }
 
@@ -562,6 +565,31 @@ impl StudioCoreSession {
                     fallback.extend_from_slice(&[24, 27, 33, 255]);
                 }
                 fallback
+            }
+        }
+    }
+
+    /// Rasterizes the live [`CadScene`] on CPU into `out` (tightly packed row-major RGBA8 of
+    /// length `4 * width.max(1) * height.max(1)`), reusing internal [`CpuRasterScratch`] and `out`
+    /// allocations across frames.
+    pub fn render_rgba8_into(&mut self, width: u32, height: u32, out: &mut Vec<u8>) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let cfg = RenderConfig {
+            width: w,
+            height: h,
+            supersample: 1,
+            dpi_scale: self.dpi_scale,
+        };
+        if render_scene_rgba8_into(&self.scene, None, &cfg, &mut self.raster_scratch, out).is_err()
+        {
+            let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            out.clear();
+            out.resize(needed, 255);
+            for px in out.as_chunks_mut::<4>().0 {
+                px[0] = 24;
+                px[1] = 27;
+                px[2] = 33;
             }
         }
     }
@@ -1328,6 +1356,28 @@ mod tests {
 
         session.set_drawing_mode(false)?;
         assert!(session.scene().drawing_sheet.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn render_rgba8_into_matches_render_rgba8_and_reuses_capacity() -> Result<(), StudioCoreError> {
+        let mut session = StudioCoreSession::new_bracket()?;
+        session.orbit(0.25, 0.15);
+
+        let expected_a = session.render_rgba8(160, 120);
+        let mut buf = Vec::new();
+        session.render_rgba8_into(160, 120, &mut buf);
+        assert_eq!(buf, expected_a);
+
+        let cap = buf.capacity();
+        let ptr = buf.as_ptr();
+
+        session.orbit(0.15, -0.05);
+        let expected_b = session.render_rgba8(160, 120);
+        session.render_rgba8_into(160, 120, &mut buf);
+        assert_eq!(buf, expected_b);
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
         Ok(())
     }
 }

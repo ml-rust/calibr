@@ -747,31 +747,34 @@ fn fs_grid(in: GridVertexOut) -> GridFragOut {
 
     let plane_z_rte = -grid.rte_origin_fade.z;
     let denom = dir.z;
-    if (abs(denom) < 1e-6) {
-        discard;
-    }
-    let t = (plane_z_rte - near_rte.z) / denom;
-    if (t <= 0.0 || t >= 1.0) {
-        discard;
-    }
-
+    let hit_denom_ok = abs(denom) >= 1e-6;
+    let safe_denom = select(1.0, denom, hit_denom_ok);
+    let t = (plane_z_rte - near_rte.z) / safe_denom;
     let hit_rte = near_rte + dir * t;
     let world_xy = hit_rte.xy + grid.rte_origin_fade.xy;
 
     let step_minor = max(grid.eye_offset_step.w, 0.1);
     let step_major = step_minor * 10.0;
 
+    // Evaluate screen-space derivatives in uniform control flow prior to discard branches.
     let coord_minor = world_xy / step_minor;
     let fw_minor = max(fwidth(coord_minor), vec2<f32>(1e-5, 1e-5));
-    let grid_m = abs(fract(coord_minor - 0.5) - 0.5) / fw_minor;
-    let minor_line = 1.0 - min(min(grid_m.x, grid_m.y), 1.0);
 
     let coord_major = world_xy / step_major;
     let fw_major = max(fwidth(coord_major), vec2<f32>(1e-5, 1e-5));
+
+    let fw_world = max(fwidth(world_xy), vec2<f32>(1e-5, 1e-5));
+
+    if (!hit_denom_ok || t <= 0.0 || t >= 1.0) {
+        discard;
+    }
+
+    let grid_m = abs(fract(coord_minor - 0.5) - 0.5) / fw_minor;
+    let minor_line = 1.0 - min(min(grid_m.x, grid_m.y), 1.0);
+
     let grid_M = abs(fract(coord_major - 0.5) - 0.5) / fw_major;
     let major_line = 1.0 - min(min(grid_M.x, grid_M.y), 1.0);
 
-    let fw_world = max(fwidth(world_xy), vec2<f32>(1e-5, 1e-5));
     let x_axis = 1.0 - clamp(abs(world_xy.y) / (fw_world.y * 1.4), 0.0, 1.0);
     let y_axis = 1.0 - clamp(abs(world_xy.x) / (fw_world.x * 1.4), 0.0, 1.0);
 
